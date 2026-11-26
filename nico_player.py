@@ -1,6 +1,8 @@
 import os
 import sys
+import glob
 import shutil
+import tempfile
 import threading
 import time
 
@@ -61,6 +63,10 @@ class MainSignals(QObject):
     login_checked = Signal(str)
     error = Signal(str)
     download_done = Signal(str)
+    # 📦 安定再生（一時キャッシュ再生）: 進捗 / 準備完了 / 失敗
+    cache_progress = Signal(str)
+    cache_ready = Signal(int, object, str, str, str, object, float, bool)
+    cache_failed = Signal(int, str)
     # mpv の property_observer は libmpv の別スレッドから呼ばれるため、
     # そこから Qt のタイマーを直接張らず、メインスレッドへシグナルで渡す
     resume_requested = Signal(float)
@@ -134,6 +140,9 @@ class NicoPlayerWindow(QMainWindow):
         self.signals.error.connect(self.on_error)
         self.signals.download_done.connect(self.on_download_done)
         self.signals.resume_requested.connect(self._on_resume_requested)
+        self.signals.cache_progress.connect(self.on_cache_progress)
+        self.signals.cache_ready.connect(self.on_cache_ready)
+        self.signals.cache_failed.connect(self.on_cache_failed)
 
         self.duration_sec = 0.0
         self.current_pos = None
@@ -157,6 +166,15 @@ class NicoPlayerWindow(QMainWindow):
         self._video_retry_count = 0
         self.config = nico_api.load_config()
         self.ass_path = os.path.join(BASE_DIR, "_danmaku_temp.ass")
+        # 実際に mpv へ渡している ASS（一時キャッシュ再生中はキャッシュ側を指す）
+        self._play_ass_path = self.ass_path
+        # 📦 安定再生（一時キャッシュ再生）用の状態
+        self.cache_dir = os.path.join(tempfile.gettempdir(), "nico_player_cache")
+        self._temp_video_path = None
+        self._temp_ass_path = None
+        self._playing_local = False
+        self._cache_busy = False
+        self._cache_token = 0
 
         # WebEngine 永続プロファイル & Cookie キャプチャ
         self.web_profile = QWebEngineProfile("nico_profile", self)
@@ -187,6 +205,14 @@ class NicoPlayerWindow(QMainWindow):
         self.play_btn = QPushButton("▶ 読込・再生")
         self.play_btn.clicked.connect(lambda: self.load_video(self.url_input.text()))
 
+        self.cache_play_btn = QPushButton("📦 安定再生")
+        self.cache_play_btn.setToolTip(
+            "ストリーミングが途中で止まる動画向け：\n"
+            "一時フォルダに高速ダウンロードしてからローカル再生するよ\n"
+            "（別の動画に切り替えるか、アプリを閉じると自動で消える）"
+        )
+        self.cache_play_btn.clicked.connect(self.play_cached_video)
+
         self.dl_btn = QPushButton("⬇ 保存")
         self.dl_btn.clicked.connect(self.download_video)
 
@@ -205,6 +231,7 @@ class NicoPlayerWindow(QMainWindow):
 
         top_bar.addWidget(self.url_input, 1)
         top_bar.addWidget(self.play_btn)
+        top_bar.addWidget(self.cache_play_btn)
         top_bar.addWidget(self.dl_btn)
         top_bar.addWidget(self.danmaku_btn)
         top_bar.addWidget(QLabel("🔊"))
@@ -349,7 +376,8 @@ class NicoPlayerWindow(QMainWindow):
             # このコールバックは libmpv のスレッドから来る。
             # QTimer.singleShot をここで張ってもイベントループが無く発火しないので、
             # メインスレッド側のスロットへシグナルで渡す。
-            if val and self.current_url and self.duration_sec > 15:
+            if (val and self.current_url and self.duration_sec > 15
+                    and not self._playing_local):
                 pos = self.current_pos or 0.0
                 if 3.0 < pos < self.duration_sec - 5.0 and self._retry_count < 3:
                     self._retry_count += 1
@@ -369,6 +397,8 @@ class NicoPlayerWindow(QMainWindow):
         # 起動時ログイン状態チェック & テーマ適用
         self.apply_theme(self.config.get("theme", "light"))
         QTimer.singleShot(800, self.refresh_login_status)
+        # 前回の一時キャッシュが残っていたら掃除する（24時間より古いものだけ）
+        threading.Thread(target=self._cleanup_old_cache, daemon=True).start()
 
     def _on_cookie_added(self, cookie):
         domain = cookie.domain()
@@ -554,6 +584,8 @@ class NicoPlayerWindow(QMainWindow):
             return
         self.url_input.setText(url)
         self.current_url = url
+        # 準備中の「📦 安定再生」があれば、その結果はもう古いので捨てる
+        self._cache_token += 1
         # 新規読込時はフリーズ監視の基準をリセット
         self._last_tick_pos = None
         self._last_progress_time = time.monotonic()
@@ -597,6 +629,9 @@ class NicoPlayerWindow(QMainWindow):
 
     def _resume_at(self, sec: float):
         if not self.current_url:
+            return
+        if self._playing_local:
+            # ローカル一時キャッシュ再生中はストリーミングへ戻さない
             return
         try:
             sec = max(0.0, float(sec))
@@ -654,6 +689,10 @@ class NicoPlayerWindow(QMainWindow):
         self.play_btn.setEnabled(True)
         self.play_btn.setText("▶ 読込・再生")
         self.setWindowTitle(f"{detail.get('title', '')} - ニコ動プレイヤー")
+        # ストリーミング再生へ戻ったので、前の一時キャッシュは手放す
+        self._playing_local = False
+        self._play_ass_path = ass_path
+        self._release_temp_cache(2.0)
 
         self.panel.set_video_detail(detail)
         self.panel.set_comments(comments)
@@ -697,6 +736,9 @@ class NicoPlayerWindow(QMainWindow):
         self.play_btn.setText("▶ 読込・再生")
         self.dl_btn.setEnabled(True)
         self.dl_btn.setText("⬇ 保存")
+        if not self._cache_busy:
+            self.cache_play_btn.setEnabled(True)
+            self.cache_play_btn.setText("📦 安定再生")
         QMessageBox.warning(self, "エラー", msg)
 
     def download_video(self):
@@ -729,6 +771,273 @@ class NicoPlayerWindow(QMainWindow):
         self.dl_btn.setEnabled(True)
         self.dl_btn.setText("⬇ 保存")
         QMessageBox.information(self, "保存完了", f"動画を保存したよ！\n{save_dir}")
+
+    # --- 📦 安定再生（ローカル一時キャッシュ再生） ---
+    def _cleanup_old_cache(self):
+        """24時間以上前の一時キャッシュを起動時に掃除する"""
+        try:
+            if not os.path.isdir(self.cache_dir):
+                return
+            now = time.time()
+            for path in glob.glob(os.path.join(self.cache_dir, "*")):
+                try:
+                    if now - os.path.getmtime(path) > 86400:
+                        os.remove(path)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _schedule_delete(self, path: str, delay: float = 2.0):
+        """mpv がファイルを掴んでいる間は消せないので、切り替え後に少し待ってから消す"""
+        if not path:
+            return
+
+        def worker():
+            try:
+                if delay > 0:
+                    time.sleep(delay)
+                if os.path.exists(path):
+                    os.remove(path)
+            except Exception:
+                # Windows でまだ掴まれている場合など。起動時の掃除に任せる
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _release_temp_cache(self, delay: float = 2.0):
+        """今の一時キャッシュ（動画・ASS）を手放して削除予約する"""
+        vid_path, ass_path = self._temp_video_path, self._temp_ass_path
+        self._temp_video_path = None
+        self._temp_ass_path = None
+        if vid_path:
+            self._schedule_delete(vid_path, delay)
+        if ass_path:
+            self._schedule_delete(ass_path, delay)
+
+    def _make_cache_progress_hook(self):
+        """yt-dlp の進捗を 0〜99% にしてボタン文言へ流す"""
+        state = {"last": -1}
+
+        def hook(d):
+            try:
+                if d.get("status") != "downloading":
+                    return
+                info = d.get("info_dict") or {}
+                vcodec, acodec = info.get("vcodec"), info.get("acodec")
+                # bestvideo+bestaudio は映像 → 音声の2段階で走るので、
+                # 音声だけの段階は 85〜99% に割り当てて自然に見せる
+                audio_only = vcodec in (None, "none") and acodec not in (None, "none")
+                base, span = (85.0, 14.0) if audio_only else (0.0, 85.0)
+                frac = None
+                total = d.get("total_bytes") or d.get("total_bytes_estimate")
+                done = d.get("downloaded_bytes") or 0
+                if total:
+                    frac = float(done) / float(total)
+                else:
+                    fi, fc = d.get("fragment_index"), d.get("fragment_count")
+                    if fi and fc:
+                        frac = float(fi) / float(fc)
+                if frac is None:
+                    return
+                pct = int(base + span * max(0.0, min(1.0, frac)))
+                # 段階が戻っても表示が逆行しないように単調増加にする
+                pct = max(0, min(99, max(pct, state["last"])))
+                if pct != state["last"]:
+                    state["last"] = pct
+                    self.signals.cache_progress.emit(str(pct))
+            except Exception:
+                pass
+
+        return hook
+
+    @staticmethod
+    def _cached_file_from_info(info, cache_dir: str, vid: str) -> str:
+        """yt-dlp の結果から、実際に出来上がった一時ファイルのパスを拾う"""
+        cands = []
+        if isinstance(info, dict):
+            for req in (info.get("requested_downloads") or []):
+                if isinstance(req, dict):
+                    for key in ("filepath", "_filename"):
+                        if req.get(key):
+                            cands.append(req[key])
+            for key in ("filepath", "_filename"):
+                if info.get(key):
+                    cands.append(info[key])
+        cands += glob.glob(os.path.join(cache_dir, f"{vid}_*"))
+        cands = [p for p in cands
+                 if p and os.path.exists(p) and not p.endswith((".part", ".ytdl", ".ass"))]
+        if not cands:
+            return ""
+        mp4s = [p for p in cands if p.lower().endswith(".mp4")]
+        pool = mp4s or cands
+        pool.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        return pool[0]
+
+    def play_cached_video(self):
+        """📦 安定再生: yt-dlp で一時フォルダへ落としてからローカル再生する"""
+        if self._cache_busy:
+            return
+        url = nico_api.normalize_url(self.url_input.text()) or self.current_url
+        if not url:
+            return
+
+        # 同じ動画を途中まで観ているなら、その位置から再開する
+        same_video = bool(
+            url == self.current_url
+            and self._play_ass_path
+            and os.path.exists(self._play_ass_path)
+            and self.duration_sec > 0
+        )
+        resume_pos = 0.0
+        if same_video and self.current_pos is not None:
+            try:
+                pos = float(self.current_pos)
+            except (TypeError, ValueError):
+                pos = 0.0
+            if 2.0 < pos < (self.duration_sec - 5.0):
+                resume_pos = pos
+
+        self._cache_token += 1
+        token = self._cache_token
+        self._cache_busy = True
+        self.cache_play_btn.setEnabled(False)
+        self.cache_play_btn.setText("準備中...")
+
+        cache_dir = self.cache_dir
+        vid = nico_api.extract_video_id(url) or "video"
+        prog_hook = self._make_cache_progress_hook()
+        cur_ass = self._play_ass_path if same_video else ""
+
+        def worker():
+            try:
+                os.makedirs(cache_dir, exist_ok=True)
+                if not same_video:
+                    self.signals.cache_progress.emit("")
+                opts = {
+                    "outtmpl": os.path.join(
+                        cache_dir, f"{vid}_{int(time.time() * 1000)}.%(ext)s"
+                    ),
+                    "format": "bestvideo+bestaudio/best",
+                    "merge_output_format": "mp4",
+                    "concurrent_fragment_downloads": 4,
+                    "quiet": True,
+                    "noprogress": True,
+                    "progress_hooks": [prog_hook],
+                }
+                if os.path.exists(nico_api.COOKIES_TXT_PATH):
+                    opts["cookiefile"] = nico_api.COOKIES_TXT_PATH
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                local_path = self._cached_file_from_info(info, cache_dir, vid)
+                if not local_path or not os.path.exists(local_path):
+                    raise RuntimeError(
+                        "一時ファイルの作成に失敗したよ（ffmpeg が入っているか確認してね）"
+                    )
+
+                if same_video:
+                    detail, comments, ass_path = None, None, cur_ass
+                else:
+                    self.signals.cache_progress.emit("")
+                    detail, comments = nico_api.fetch_video_detail_and_comments(url)
+                    ass_path = os.path.join(cache_dir, f"{vid}_{int(time.time() * 1000)}.ass")
+                    nico_api.build_ass_file(comments, ass_path)
+                self.signals.cache_ready.emit(
+                    token, detail, url, local_path, ass_path, comments, resume_pos,
+                    not same_video,
+                )
+            except Exception as e:
+                self.signals.cache_failed.emit(token, str(e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_cache_progress(self, pct: str):
+        if not self._cache_busy:
+            return
+        self.cache_play_btn.setText(f"準備中 {pct}%" if pct else "準備中")
+
+    def on_cache_failed(self, token: int, msg: str):
+        self._cache_busy = False
+        self.cache_play_btn.setEnabled(True)
+        self.cache_play_btn.setText("📦 安定再生")
+        if token != self._cache_token:
+            return
+        self.signals.error.emit(f"安定再生の準備に失敗: {msg}")
+
+    def on_cache_ready(self, token: int, detail, url: str, local_path: str,
+                       ass_path: str, comments, resume_pos: float, is_new: bool):
+        self._cache_busy = False
+        self.cache_play_btn.setEnabled(True)
+        self.cache_play_btn.setText("📦 安定再生")
+
+        if token != self._cache_token:
+            # 準備中に別の動画へ切り替わっていたら、作ったファイルは捨てる
+            self._schedule_delete(local_path, 1.0)
+            if is_new and ass_path:
+                self._schedule_delete(ass_path, 1.0)
+            return
+        if not local_path or not os.path.exists(local_path):
+            self.signals.error.emit("安定再生の一時ファイルが見つからなかったよ")
+            return
+
+        old_video, old_ass = self._temp_video_path, self._temp_ass_path
+        self._temp_video_path = local_path
+        if is_new:
+            self._temp_ass_path = ass_path
+            self._play_ass_path = ass_path
+            self.current_url = url
+            self.setWindowTitle(f"{detail.get('title', '')} - ニコ動プレイヤー")
+            self.panel.set_video_detail(detail)
+            self.panel.set_comments(comments or [])
+            self.panel.switch_to_comment_tab()
+            self.duration_sec = float(detail.get("duration") or 0.0)
+            self.current_pos = None
+
+        # ローカルファイルなのでフリーズ監視・自動復帰は止める
+        self._retry_count = 0
+        self._avsync_retry_count = 0
+        self._video_retry_count = 0
+        self._video_dry_since = None
+        self._desync_since = None
+        self._last_tick_pos = None
+        self._last_progress_time = time.monotonic()
+        self._is_resuming = False
+
+        resume_from = float(resume_pos or 0.0)
+        if resume_from <= 2.0:
+            resume_from = 0.0
+        try:
+            self.player["start"] = f"{resume_from:.2f}" if resume_from > 0 else "none"
+        except Exception:
+            pass
+        self.player["sub-files"] = [self._play_ass_path]
+        self.player.sub_visibility = self.danmaku_btn.isChecked()
+        self._playing_local = True
+        self.player.play(local_path)
+        self.player.pause = False
+        if resume_from > 0:
+            self.current_pos = resume_from
+
+        # 前の一時ファイルは、新しいファイルへ切り替えた後で消す
+        if old_video and old_video != local_path:
+            self._schedule_delete(old_video, 2.0)
+        if old_ass and old_ass != self._play_ass_path:
+            self._schedule_delete(old_ass, 2.0)
+
+        def after_open():
+            try:
+                self.player.wait_until_playing(timeout=20)
+                self.player.sid = 1
+            except Exception:
+                pass
+            finally:
+                # start が残ると次の再生も途中から始まってしまうので戻す
+                try:
+                    self.player["start"] = "none"
+                except Exception:
+                    pass
+
+        threading.Thread(target=after_open, daemon=True).start()
 
     def sync_tick(self):
         dur = self.duration_sec or 0.0
@@ -779,7 +1088,8 @@ class NicoPlayerWindow(QMainWindow):
             limit = (dur - 4.0) if dur > 10 else 999999
             if (now - self._last_progress_time >= 4.0
                     and 2.0 < pos < limit
-                    and self._retry_count < 3):
+                    and self._retry_count < 3
+                    and not self._playing_local):
                 self._retry_count += 1
                 self._last_progress_time = now
                 print(f"[stall-resume] {pos:.1f}s で再生が止まったため再接続するよ ({self._retry_count}/3)")
@@ -793,7 +1103,7 @@ class NicoPlayerWindow(QMainWindow):
         if paused or self._is_resuming or self.is_seeking:
             # 一時停止・復帰シーク・スライダー操作中は判定しない（誤検知防止）
             self._desync_since = None
-        elif pos > 1.0:
+        elif pos > 1.0 and not self._playing_local:
             try:
                 raw = self.player.avsync
                 if raw is not None:
@@ -821,7 +1131,7 @@ class NicoPlayerWindow(QMainWindow):
         # 音声は十分あるのに映像だけ尽きていたら自動復帰させる。
         video_dur = None
         audio_dur = None
-        if paused or self._is_resuming or self.is_seeking:
+        if paused or self._is_resuming or self.is_seeking or self._playing_local:
             self._video_dry_since = None
         elif pos > 1.0:
             cache_state = None
@@ -922,6 +1232,19 @@ class NicoPlayerWindow(QMainWindow):
             self.player.terminate()
         except Exception:
             pass
+        # 一時キャッシュは終了時に消しておく（掴まれていたら少し待って再試行）
+        for path in (self._temp_video_path, self._temp_ass_path):
+            if not path:
+                continue
+            for _ in range(5):
+                try:
+                    if os.path.exists(path):
+                        os.remove(path)
+                    break
+                except Exception:
+                    time.sleep(0.2)
+        self._temp_video_path = None
+        self._temp_ass_path = None
         event.accept()
 
 
