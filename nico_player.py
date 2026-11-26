@@ -443,6 +443,9 @@ class NicoPlayerWindow(QMainWindow):
         # 映像ストリーム枯渇（映像だけキャッシュ切れ）検知用の状態
         self._video_dry_since = None
         self._video_retry_count = 0
+        # 音声ストリーム枯渇（音声だけキャッシュ切れ）検知用の状態
+        self._audio_dry_since = None
+        self._audio_retry_count = 0
         self.config = nico_api.load_config()
         # コメント欄の文字サイズ（⚙ 設定で変更。未保存なら 13pt）
         try:
@@ -1044,6 +1047,8 @@ class NicoPlayerWindow(QMainWindow):
         self._avsync_retry_count = 0
         self._video_dry_since = None
         self._video_retry_count = 0
+        self._audio_dry_since = None
+        self._audio_retry_count = 0
         self.play_btn.setEnabled(False)
         self.play_btn.setText("読込中...")
         self._apply_mpv_ytdl_options()
@@ -1091,6 +1096,7 @@ class NicoPlayerWindow(QMainWindow):
         self._is_resuming = True
         self._desync_since = None
         self._video_dry_since = None
+        self._audio_dry_since = None
         # 再接続時も yt-dlp のオプション（Cookie 等）を効かせ直す
         self._apply_mpv_ytdl_options()
         # play() してから seek する方式だと、映像トラックだけ 0 秒から開かれて
@@ -1154,6 +1160,8 @@ class NicoPlayerWindow(QMainWindow):
         self._avsync_retry_count = 0
         self._video_dry_since = None
         self._video_retry_count = 0
+        self._audio_dry_since = None
+        self._audio_retry_count = 0
         self._last_tick_pos = None
         self._last_progress_time = time.monotonic()
         self._is_resuming = False
@@ -1495,6 +1503,8 @@ class NicoPlayerWindow(QMainWindow):
         self._avsync_retry_count = 0
         self._video_retry_count = 0
         self._video_dry_since = None
+        self._audio_retry_count = 0
+        self._audio_dry_since = None
         self._desync_since = None
         self._last_tick_pos = None
         self._last_progress_time = time.monotonic()
@@ -1623,14 +1633,15 @@ class NicoPlayerWindow(QMainWindow):
                 # ズレが戻ったら状態をクリア（1.5〜2.5 はヒステリシスで保持）
                 self._desync_since = None
 
-        # --- 映像ストリーム枯渇（映像バッファ切れ）検知ウォッチドッグ ---
-        # avsync が更新されないまま映像だけ止まるケースがあるため、
+        # --- ストリーム枯渇（映像／音声バッファ切れ）検知ウォッチドッグ ---
+        # avsync が更新されないまま片側だけ止まるケースがあるため、
         # demuxer-cache-state の ts-per-stream からストリーム別のキャッシュ残量を見て、
-        # 音声は十分あるのに映像だけ尽きていたら自動復帰させる。
+        # 片側は十分あるのに他方だけ尽きていたら自動復帰させる。
         video_dur = None
         audio_dur = None
         if paused or self._is_resuming or self.is_seeking or self._playing_local:
             self._video_dry_since = None
+            self._audio_dry_since = None
         elif pos > 1.0:
             cache_state = None
             try:
@@ -1662,9 +1673,23 @@ class NicoPlayerWindow(QMainWindow):
                     self._resume_at(pos)
             else:
                 self._video_dry_since = None
+            # 音声ストリームだけ枯渇するケース（音声が途中で聞こえなくなる）
+            if video_dur >= 5.0 and audio_dur <= 0.3:
+                if self._audio_dry_since is None:
+                    self._audio_dry_since = now
+                elif (now - self._audio_dry_since >= 2.0
+                        and self._audio_retry_count < 3):
+                    self._audio_retry_count += 1
+                    self._audio_dry_since = None
+                    self._last_progress_time = now
+                    print(f"[audio-dry-resume] pos={pos:.1f}s v_cache={video_dur:.2f}s a_cache={audio_dur:.2f}s", flush=True)
+                    self._resume_at(pos)
+            else:
+                self._audio_dry_since = None
         else:
             # キャッシュ状態が取れないときは判定せず、古い計測を残さない
             self._video_dry_since = None
+            self._audio_dry_since = None
 
         self.panel.highlight_comment_at(pos)
         pm, ps = divmod(int(pos), 60)
