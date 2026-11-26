@@ -62,6 +62,36 @@ def _find_ffmpeg():
     return None
 
 
+class YtdlLogger:
+    """yt-dlp のログをターミナルへ控えめに流す
+
+    quiet のままだと「リトライ中」「結合中」「固まっている」の区別が
+    ターミナルから一切見えないので、情報行だけを通す。
+    進捗パーセント行（[download] ...）は大量に出るため捨てる。
+    """
+
+    # 大量に出る進捗・デバッグ行は捨てる
+    _SKIP_PREFIXES = ("[download]", "[debug]")
+
+    def debug(self, msg):
+        try:
+            line = str(msg).strip()
+        except Exception:
+            return
+        if not line or line.startswith(self._SKIP_PREFIXES):
+            return
+        print(f"[yt-dlp] {line}", flush=True)
+
+    def info(self, msg):
+        self.debug(msg)
+
+    def warning(self, msg):
+        print(f"[yt-dlp:warn] {msg}", flush=True)
+
+    def error(self, msg):
+        print(f"[yt-dlp:err] {msg}", flush=True)
+
+
 class ExitFsOverlay(QWidget):
     """動画全画面時に右上へ薄く浮かぶ戻すボタン"""
     exit_requested = Signal()
@@ -952,6 +982,17 @@ class NicoPlayerWindow(QMainWindow):
         prog_hook = self._make_cache_progress_hook()
         cur_ass = self._play_ass_path if same_video else ""
 
+        def pp_hook(d):
+            """映像+音声の結合（ffmpeg）に入ったらボタンへ知らせる"""
+            try:
+                if d.get("status") != "started":
+                    return
+                name = d.get("postprocessor") or "postprocessor"
+                print(f"[yt-dlp] {name} 開始", flush=True)
+                self.signals.cache_progress.emit("結合中...")
+            except Exception:
+                pass
+
         def worker():
             try:
                 os.makedirs(cache_dir, exist_ok=True)
@@ -966,7 +1007,9 @@ class NicoPlayerWindow(QMainWindow):
                     "concurrent_fragment_downloads": 4,
                     "quiet": True,
                     "noprogress": True,
+                    "logger": YtdlLogger(),
                     "progress_hooks": [prog_hook],
+                    "postprocessor_hooks": [pp_hook],
                 }
                 opts["ffmpeg_location"] = ffmpeg_path
                 if os.path.exists(nico_api.COOKIES_TXT_PATH):
@@ -982,7 +1025,7 @@ class NicoPlayerWindow(QMainWindow):
                 if same_video:
                     detail, comments, ass_path = None, None, cur_ass
                 else:
-                    self.signals.cache_progress.emit("")
+                    self.signals.cache_progress.emit("情報取得中...")
                     detail, comments = nico_api.fetch_video_detail_and_comments(url)
                     ass_path = os.path.join(cache_dir, f"{vid}_{int(time.time() * 1000)}.ass")
                     nico_api.build_ass_file(comments, ass_path)
@@ -995,10 +1038,17 @@ class NicoPlayerWindow(QMainWindow):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def on_cache_progress(self, pct: str):
+    def on_cache_progress(self, msg: str):
+        """"85" のような数字は進捗率、それ以外の文言はそのまま出す"""
         if not self._cache_busy:
             return
-        self.cache_play_btn.setText(f"準備中 {pct}%" if pct else "準備中")
+        msg = (msg or "").strip()
+        if not msg:
+            self.cache_play_btn.setText("準備中...")
+        elif msg.isdigit():
+            self.cache_play_btn.setText(f"準備中 {msg}%")
+        else:
+            self.cache_play_btn.setText(msg)
 
     def on_cache_failed(self, token: int, msg: str):
         self._cache_busy = False
