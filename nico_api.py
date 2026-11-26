@@ -91,22 +91,76 @@ def make_requests_session() -> requests.Session:
     return sess
 
 
+def _json_has_premium_flag(obj) -> bool:
+    """JSON(dict/list)を再帰的に走査して isPremium: true があるか調べる"""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "isPremium" and v is True:
+                return True
+            if _json_has_premium_flag(v):
+                return True
+    elif isinstance(obj, list):
+        return any(_json_has_premium_flag(v) for v in obj)
+    return False
+
+
 def check_login_status() -> str:
-    """'premium' / 'normal' / 'guest' を判定する"""
+    """'premium' / 'normal' / 'guest' を判定する
+
+    1) nvapi.nicovideo.jp/v1/users/me でユーザー情報を取り、isPremium を見る
+    2) 失敗時は動画ページ(sm9)の server-response から premium フラグを探す
+    """
     sess = make_requests_session()
     if not any("user_session" in c.name for c in sess.cookies):
         return "guest"
+
+    # 1) API ベースの判定（HTMLの文字列揺れに依存しない）
     try:
-        res = sess.get("https://www.nicovideo.jp/my", timeout=10, allow_redirects=True)
-        if "login" in res.url and "nicovideo.jp/my" not in res.url:
+        res = sess.get(
+            "https://nvapi.nicovideo.jp/v1/users/me",
+            headers={"X-Frontend-Id": "6", "X-Frontend-Version": "0"},
+            timeout=10,
+        )
+        if res.status_code == 200:
+            raw = res.text or ""
+            is_premium = False
+            try:
+                data = res.json()
+            except Exception:
+                data = None
+            if _json_has_premium_flag(data):
+                is_premium = True
+            elif isinstance(data, dict):
+                user = data.get("user")
+                if not isinstance(user, dict) and isinstance(data.get("data"), dict):
+                    user = data["data"].get("user")
+                if isinstance(user, dict) and user.get("isPremium") is True:
+                    is_premium = True
+                elif data.get("isPremium") is True:
+                    is_premium = True
+            if not is_premium and ('"isPremium":true' in raw or '"isPremium": true' in raw):
+                is_premium = True
+            return "premium" if is_premium else "normal"
+        if res.status_code == 401:
             return "guest"
-        text = res.text
-        if '"premium":{"isEnabled":true' in text or '"isPremium":true' in text:
+    except Exception:
+        pass
+
+    # 2) フォールバック: 動画ページの server-response を見る
+    try:
+        res = sess.get("https://www.nicovideo.jp/watch/sm9", timeout=10)
+        text = res.text or ""
+        if '"isPremium":true' in text or '"isPremium": true' in text:
             return "premium"
-        if '"isLogin":true' in text or "user_session" in str(sess.cookies):
+        if '"premium":{"isEnabled":true' in text or '"premium": {"isEnabled": true' in text:
+            return "premium"
+        if res.status_code == 200 and ('"isLogin":true' in text or '"isLogin": true' in text):
+            return "normal"
+        if res.status_code == 200:
             return "normal"
     except Exception:
         pass
+
     return "guest"
 
 
