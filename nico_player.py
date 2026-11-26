@@ -147,6 +147,11 @@ class NicoPlayerWindow(QMainWindow):
         self._last_tick_pos = None
         self._last_progress_time = 0.0
         self._is_resuming = False
+        # 映像フリーズ（A/V デシンク）検知用の状態
+        # ニコ動（domand）は映像と音声が別ストリームなので、音声だけ先読みが
+        # 完了して進み続けると time_pos は止まらず上のウォッチドッグが効かない。
+        self._desync_since = None
+        self._avsync_retry_count = 0
         self.config = nico_api.load_config()
         self.ass_path = os.path.join(BASE_DIR, "_danmaku_temp.ass")
 
@@ -292,7 +297,7 @@ class NicoPlayerWindow(QMainWindow):
             "input_vo_keyboard": True,
             "cache": "yes",
             "cache_on_disk": "no",
-            "demuxer_max_bytes": "150MiB",
+            "demuxer_max_bytes": "500MiB",
             "demuxer_readahead_secs": 120,
             "network_timeout": 30,
             "demuxer_lavf_o": "max_reload=1000",
@@ -542,6 +547,8 @@ class NicoPlayerWindow(QMainWindow):
         self._last_tick_pos = None
         self._last_progress_time = time.monotonic()
         self._is_resuming = False
+        self._desync_since = None
+        self._avsync_retry_count = 0
         self.play_btn.setEnabled(False)
         self.play_btn.setText("読込中...")
         self._apply_mpv_ytdl_options()
@@ -569,6 +576,7 @@ class NicoPlayerWindow(QMainWindow):
             return
         # 復帰処理中はウォッチドッグを止める（シーク中の時間停止を誤検知しない）
         self._is_resuming = True
+        self._desync_since = None
         # 再接続時も yt-dlp のオプション（Cookie 等）を効かせ直す
         self._apply_mpv_ytdl_options()
         self.player.play(self.current_url)
@@ -599,9 +607,11 @@ class NicoPlayerWindow(QMainWindow):
 
         self.current_pos = None
         self._retry_count = 0
+        self._avsync_retry_count = 0
         self._last_tick_pos = None
         self._last_progress_time = time.monotonic()
         self._is_resuming = False
+        self._desync_since = None
         self.duration_sec = float(detail.get("duration") or 0.0)
         if self.duration_sec > 0:
             dm, ds = divmod(int(self.duration_sec), 60)
@@ -713,6 +723,36 @@ class NicoPlayerWindow(QMainWindow):
                 self._last_progress_time = now
                 print(f"[stall-resume] {pos:.1f}s で再生が止まったため再接続するよ ({self._retry_count}/3)")
                 self._resume_at(pos)
+
+        # --- 映像フリーズ（A/V デシンク）検知ウォッチドッグ ---
+        # 音声だけが進み続けると time_pos は動くので上の stall-resume では拾えない。
+        # mpv の avsync（音声と映像の同期ずれ秒）が 2.5 秒以上の状態が 2 秒続いたら、
+        # 映像だけ止まって音だけ進んでいるとみなして自動復帰させる。
+        avsync = None
+        if paused or self._is_resuming or self.is_seeking:
+            # 一時停止・復帰シーク・スライダー操作中は判定しない（誤検知防止）
+            self._desync_since = None
+        elif pos > 1.0:
+            try:
+                raw = self.player.avsync
+                if raw is not None:
+                    avsync = float(raw)
+            except Exception:
+                avsync = None
+        if avsync is not None:
+            if abs(avsync) >= 2.5:
+                if self._desync_since is None:
+                    self._desync_since = now
+                elif (now - self._desync_since >= 2.0
+                        and self._avsync_retry_count < 3):
+                    self._avsync_retry_count += 1
+                    self._desync_since = None
+                    self._last_progress_time = now
+                    print(f"[avsync-resume] pos={pos:.1f}s avsync={avsync:.2f}s", flush=True)
+                    self._resume_at(pos)
+            elif abs(avsync) < 1.5:
+                # ズレが戻ったら状態をクリア（1.5〜2.5 はヒステリシスで保持）
+                self._desync_since = None
 
         self.panel.highlight_comment_at(pos)
         pm, ps = divmod(int(pos), 60)
