@@ -37,12 +37,22 @@ FFMPEG_MISSING_MSG = (
 )
 
 
+def _ffmpeg_bin_cache_dir():
+    """imageio-ffmpeg のバイナリを ffmpeg(.exe) 名で置くフォルダ"""
+    return os.path.join(tempfile.gettempdir(), "nico_player_cache", "bin")
+
+
 def _find_ffmpeg():
     """yt-dlp が結合に使う ffmpeg を探す（見つからなければ None）
 
     1. PATH 上の ffmpeg
     2. アプリと同じフォルダの ffmpeg.exe / ffmpeg
     3. imageio-ffmpeg 同梱のバイナリ（pip install imageio-ffmpeg で入る）
+
+    3 のファイル名は「ffmpeg-win-x86_64-v7.1.exe」のように ffmpeg.exe ではない。
+    そのままだと yt-dlp が ffmpeg を見つけられず、暗号化ストリーム（AES-128）の
+    復号がネイティブ実装になって極端に遅くなるので、ffmpeg.exe の名前で
+    一時フォルダにコピーしてから渡す。
     """
     exe = shutil.which("ffmpeg")
     if exe:
@@ -53,9 +63,29 @@ def _find_ffmpeg():
             return cand
     try:
         import imageio_ffmpeg
-        exe = imageio_ffmpeg.get_ffmpeg_exe()
-        if exe and os.path.isfile(exe):
-            return exe
+        src = imageio_ffmpeg.get_ffmpeg_exe()
+        if src and os.path.isfile(src):
+            target_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+            if os.path.basename(src).lower() == target_name:
+                return src
+            try:
+                dst_dir = _ffmpeg_bin_cache_dir()
+                os.makedirs(dst_dir, exist_ok=True)
+                dst = os.path.join(dst_dir, target_name)
+                need_copy = True
+                if os.path.isfile(dst):
+                    try:
+                        need_copy = os.path.getsize(dst) != os.path.getsize(src)
+                    except OSError:
+                        need_copy = True
+                if need_copy:
+                    shutil.copy2(src, dst)
+                if os.path.isfile(dst):
+                    return dst
+            except Exception:
+                # コピーできなくても元のパスを渡しておく（結合はできる）
+                pass
+            return src
     except Exception:
         # imageio-ffmpeg 未導入・取得失敗時は「見つからない」扱いにする
         pass
@@ -858,6 +888,9 @@ class NicoPlayerWindow(QMainWindow):
             now = time.time()
             for path in glob.glob(os.path.join(self.cache_dir, "*")):
                 try:
+                    # bin ディレクトリ（ffmpeg.exe 置き場）は消さない
+                    if not os.path.isfile(path):
+                        continue
                     if now - os.path.getmtime(path) > 86400:
                         os.remove(path)
                 except Exception:
