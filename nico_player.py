@@ -152,6 +152,9 @@ class NicoPlayerWindow(QMainWindow):
         # 完了して進み続けると time_pos は止まらず上のウォッチドッグが効かない。
         self._desync_since = None
         self._avsync_retry_count = 0
+        # 映像ストリーム枯渇（映像だけキャッシュ切れ）検知用の状態
+        self._video_dry_since = None
+        self._video_retry_count = 0
         self.config = nico_api.load_config()
         self.ass_path = os.path.join(BASE_DIR, "_danmaku_temp.ass")
 
@@ -307,11 +310,19 @@ class NicoPlayerWindow(QMainWindow):
                 "reconnect_on_http_error=[4xx,5xx],reconnect_delay_max=10"
             ),
             "log_handler": self._on_mpv_log,
+            # 上の log_handler には warn 以上だけを流す（info/debug は出さない）
+            "loglevel": "warn",
         }
         if os.path.exists(ytdlp_path):
             mpv_kwargs["script_opts"] = f"ytdl_hook-ytdl_path={ytdlp_path}"
 
         self.player = mpv.MPV(**mpv_kwargs)
+        # HTTP/3 (QUIC) 起因で映像ストリームだけ切れるのを避けるため HTTP/2 を試す。
+        # 対応していない libmpv ビルドでも落ちないように best-effort で設定する。
+        try:
+            self.player["curl-http-version"] = "2"
+        except Exception:
+            pass
         self.player.volume = 80
         self._apply_mpv_ytdl_options()
 
@@ -549,6 +560,8 @@ class NicoPlayerWindow(QMainWindow):
         self._is_resuming = False
         self._desync_since = None
         self._avsync_retry_count = 0
+        self._video_dry_since = None
+        self._video_retry_count = 0
         self.play_btn.setEnabled(False)
         self.play_btn.setText("読込中...")
         self._apply_mpv_ytdl_options()
@@ -564,8 +577,13 @@ class NicoPlayerWindow(QMainWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_mpv_log(self, level, component, message):
-        if level in ("fatal", "error", "warn"):
-            print(f"[mpv:{level}] {component}: {message.strip()}")
+        # ログは fatal/error/warn のみ。info 以下はノイズになるので捨てる
+        if level not in ("fatal", "error", "warn"):
+            return
+        text = (message or "").strip()
+        if not text:
+            return
+        print(f"[mpv:{level}] {component}: {text}", flush=True)
 
     def _on_resume_requested(self, sec: float):
         """メインスレッド上で自動復帰をスケジュールする（_obs_eof からシグナル経由で呼ばれる）"""
@@ -577,6 +595,7 @@ class NicoPlayerWindow(QMainWindow):
         # 復帰処理中はウォッチドッグを止める（シーク中の時間停止を誤検知しない）
         self._is_resuming = True
         self._desync_since = None
+        self._video_dry_since = None
         # 再接続時も yt-dlp のオプション（Cookie 等）を効かせ直す
         self._apply_mpv_ytdl_options()
         self.player.play(self.current_url)
@@ -608,6 +627,8 @@ class NicoPlayerWindow(QMainWindow):
         self.current_pos = None
         self._retry_count = 0
         self._avsync_retry_count = 0
+        self._video_dry_since = None
+        self._video_retry_count = 0
         self._last_tick_pos = None
         self._last_progress_time = time.monotonic()
         self._is_resuming = False
@@ -753,6 +774,49 @@ class NicoPlayerWindow(QMainWindow):
             elif abs(avsync) < 1.5:
                 # ズレが戻ったら状態をクリア（1.5〜2.5 はヒステリシスで保持）
                 self._desync_since = None
+
+        # --- 映像ストリーム枯渇（映像バッファ切れ）検知ウォッチドッグ ---
+        # avsync が更新されないまま映像だけ止まるケースがあるため、
+        # demuxer-cache-state の ts-per-stream からストリーム別のキャッシュ残量を見て、
+        # 音声は十分あるのに映像だけ尽きていたら自動復帰させる。
+        video_dur = None
+        audio_dur = None
+        if paused or self._is_resuming or self.is_seeking:
+            self._video_dry_since = None
+        elif pos > 1.0:
+            cache_state = None
+            try:
+                cache_state = self.player.demuxer_cache_state
+            except Exception:
+                cache_state = None
+            if isinstance(cache_state, dict):
+                for st in (cache_state.get("ts-per-stream") or []):
+                    if not isinstance(st, dict):
+                        continue
+                    try:
+                        cdur = float(st.get("cache-duration"))
+                    except (TypeError, ValueError):
+                        continue
+                    if st.get("type") == "video" and video_dur is None:
+                        video_dur = cdur
+                    elif st.get("type") == "audio" and audio_dur is None:
+                        audio_dur = cdur
+        if video_dur is not None and audio_dur is not None:
+            if audio_dur >= 5.0 and video_dur <= 0.3:
+                if self._video_dry_since is None:
+                    self._video_dry_since = now
+                elif (now - self._video_dry_since >= 2.0
+                        and self._video_retry_count < 3):
+                    self._video_retry_count += 1
+                    self._video_dry_since = None
+                    self._last_progress_time = now
+                    print(f"[video-dry-resume] pos={pos:.1f}s v_cache={video_dur:.2f}s a_cache={audio_dur:.2f}s", flush=True)
+                    self._resume_at(pos)
+            else:
+                self._video_dry_since = None
+        else:
+            # キャッシュ状態が取れないときは判定せず、古い計測を残さない
+            self._video_dry_since = None
 
         self.panel.highlight_comment_at(pos)
         pm, ps = divmod(int(pos), 60)
