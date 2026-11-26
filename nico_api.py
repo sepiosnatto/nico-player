@@ -1,0 +1,461 @@
+import os
+import sys
+import json
+import re
+import html
+import time
+import requests
+
+BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
+COOKIES_TXT_PATH = os.path.join(BASE_DIR, "nico_cookies.txt")
+PROFILE_DIR = os.path.join(BASE_DIR, "web_profile")
+DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
+CONFIG_PATH = os.path.join(BASE_DIR, "nico_config.json")
+
+
+def load_config() -> dict:
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"theme": "light"}
+
+
+def save_config(cfg: dict):
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+
+NICO_COLORS = {
+    "white": "#FFFFFF", "red": "#FF0000", "pink": "#FF8080",
+    "orange": "#FFC000", "yellow": "#FFFF00", "green": "#00FF00",
+    "cyan": "#00FFFF", "blue": "#0000FF", "purple": "#C000FF",
+    "black": "#000000", "white2": "#CCCC99", "red2": "#CC0033",
+    "orange2": "#FF6600", "yellow2": "#999900", "green2": "#00CC66",
+    "cyan2": "#00CCCC", "blue2": "#3399FF", "purple2": "#6633CC",
+}
+
+
+def normalize_url(text: str) -> str:
+    text = text.strip()
+    if re.fullmatch(r"(sm|nm|so)\d+", text):
+        return f"https://www.nicovideo.jp/watch/{text}"
+    return text
+
+
+def extract_video_id(text: str) -> str:
+    m = re.search(r"((?:sm|nm|so)\d+)", text)
+    return m.group(1) if m else ""
+
+
+def save_netscape_cookies(cookies: list, path: str = COOKIES_TXT_PATH):
+    """QNetworkCookie から抽出した辞書リストを Netscape cookies.txt 形式で保存する"""
+    lines = ["# Netscape HTTP Cookie File\n"]
+    now = int(time.time()) + 86400 * 30
+    for c in cookies:
+        domain = c.get("domain", "")
+        if "nicovideo.jp" not in domain:
+            continue
+        flag = "TRUE" if domain.startswith(".") else "FALSE"
+        cpath = c.get("path", "/")
+        secure = "TRUE" if c.get("secure", False) else "FALSE"
+        exp = int(c.get("expires") or now)
+        if exp <= 0:
+            exp = now
+        name = c.get("name", "")
+        value = c.get("value", "")
+        lines.append(f"{domain}\t{flag}\t{cpath}\t{secure}\t{exp}\t{name}\t{value}\n")
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+
+
+def make_requests_session() -> requests.Session:
+    """nico_cookies.txt を読み込んだ requests.Session を返す"""
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": UA})
+    if os.path.exists(COOKIES_TXT_PATH):
+        with open(COOKIES_TXT_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip() or line.startswith("#"):
+                    continue
+                parts = line.rstrip("\r\n").split("\t")
+                if len(parts) >= 7:
+                    domain, _, cpath, _, _, name, value = parts[:7]
+                    sess.cookies.set(name, value, domain=domain, path=cpath)
+    return sess
+
+
+def check_login_status() -> str:
+    """'premium' / 'normal' / 'guest' を判定する"""
+    sess = make_requests_session()
+    if not any("user_session" in c.name for c in sess.cookies):
+        return "guest"
+    try:
+        res = sess.get("https://www.nicovideo.jp/my", timeout=10, allow_redirects=True)
+        if "login" in res.url and "nicovideo.jp/my" not in res.url:
+            return "guest"
+        text = res.text
+        if '"premium":{"isEnabled":true' in text or '"isPremium":true' in text:
+            return "premium"
+        if '"isLogin":true' in text or "user_session" in str(sess.cookies):
+            return "normal"
+    except Exception:
+        pass
+    return "guest"
+
+
+def hex_to_ass_bgr(hex_color: str) -> str:
+    h = hex_color.lstrip("#")
+    if len(h) != 6:
+        return "&HFFFFFF&"
+    return f"&H{h[4:6]}{h[2:4]}{h[0:2]}&"
+
+
+def ms_to_ass_time(ms: int) -> str:
+    ms = max(0, int(ms))
+    cs = (ms % 1000) // 10
+    total_sec = ms // 1000
+    h, rem = divmod(total_sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def estimate_text_width(text: str, font_px: int) -> int:
+    w = 0.0
+    for ch in text:
+        w += font_px if ord(ch) > 127 else font_px * 0.56
+    return max(20, int(w))
+
+
+def build_ass_file(comments: list, out_path: str):
+    """コメント一覧から mpv 用 ASS 弾幕ファイルを生成する"""
+    play_w, play_h = 1280, 720
+    flow_ms = 4000
+    fixed_ms = 3000
+
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {play_w}
+PlayResY: {play_h}
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Danmaku,Yu Gothic UI,38,&H1AFFFFFF,&H1AFFFFFF,&H1A000000,&H00000000,-1,0,0,0,100,100,0,0,1,2.2,0,5,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    naka_lanes = [0] * 13
+    ue_lanes = [0] * 6
+    shita_lanes = [0] * 6
+    lines = [header]
+
+    for c in comments:
+        t = c["vposMs"]
+        pos = c["pos"]
+        body = c["body"].replace("\\", "＼").replace("{", "｛").replace("}", "｝")
+        fs = 50 if c["size"] == "big" else (30 if c["size"] == "small" else 38)
+        color_tag = f"\\c{hex_to_ass_bgr(c['color'])}" if c["color"] != "#FFFFFF" else ""
+        size_tag = f"\\fs{fs}" if fs != 38 else ""
+
+        if pos == "ue":
+            chosen = 0
+            for i, end_t in enumerate(ue_lanes):
+                if t >= end_t:
+                    chosen = i
+                    break
+            ue_lanes[chosen] = t + fixed_ms
+            y = 18 + (chosen % 6) * 44
+            tag = f"{{\\an8\\pos({play_w // 2},{y}){size_tag}{color_tag}}}"
+            lines.append(f"Dialogue: 1,{ms_to_ass_time(t)},{ms_to_ass_time(t + fixed_ms)},Danmaku,,0,0,0,,{tag}{body}\n")
+        elif pos == "shita":
+            chosen = 0
+            for i, end_t in enumerate(shita_lanes):
+                if t >= end_t:
+                    chosen = i
+                    break
+            shita_lanes[chosen] = t + fixed_ms
+            y = play_h - 18 - (chosen % 6) * 44
+            tag = f"{{\\an2\\pos({play_w // 2},{y}){size_tag}{color_tag}}}"
+            lines.append(f"Dialogue: 1,{ms_to_ass_time(t)},{ms_to_ass_time(t + fixed_ms)},Danmaku,,0,0,0,,{tag}{body}\n")
+        else:
+            chosen = 0
+            for i, ready_t in enumerate(naka_lanes):
+                if t >= ready_t:
+                    chosen = i
+                    break
+            gap = max(750, min(2200, len(c["body"]) * 100))
+            naka_lanes[chosen] = t + gap
+            y = 36 + (chosen % 13) * 46
+            tw = estimate_text_width(c["body"], fs)
+            x1 = play_w + tw // 2 + 20
+            x2 = -(tw // 2 + 20)
+            tag = f"{{\\an5\\move({x1},{y},{x2},{y}){size_tag}{color_tag}}}"
+            lines.append(f"Dialogue: 0,{ms_to_ass_time(t)},{ms_to_ass_time(t + flow_ms)},Danmaku,,0,0,0,,{tag}{body}\n")
+
+    with open(out_path, "w", encoding="utf-8-sig") as f:
+        f.writelines(lines)
+
+
+def fetch_video_detail_and_comments(watch_url: str):
+    """動画の詳細情報（タイトル・概要・タグ・投稿者）とコメント一覧を取得する"""
+    sess = make_requests_session()
+    res = sess.get(watch_url, timeout=15)
+    res.raise_for_status()
+
+    m = re.search(r'<meta name="server-response" content="([^"]+)"', res.text)
+    if not m:
+        raise ValueError("動画ページのメタ情報が見つかりませんでした")
+
+    data = json.loads(html.unescape(m.group(1)))
+    w4 = data["data"]["response"]["$watchV4"]["data"]
+
+    v = w4["video"]
+    owner_raw = w4.get("owner") or {}
+    tags_raw = (w4.get("tags") or w4.get("tag") or {}).get("items") or []
+
+    owner_id = str(owner_raw.get("id") or "")
+    owner_name = owner_raw.get("nickname") or ""
+    if not owner_id and v.get("id"):
+        try:
+            t_res = requests.get(f"https://ext.nicovideo.jp/api/getthumbinfo/{v['id']}", timeout=5)
+            m_uid = re.search(r"<user_id>([^<]+)</user_id>", t_res.text)
+            m_uname = re.search(r"<user_nickname>([^<]+)</user_nickname>", t_res.text)
+            if m_uid:
+                owner_id = m_uid.group(1)
+            if m_uname:
+                owner_name = html.unescape(m_uname.group(1))
+        except Exception:
+            pass
+
+    detail = {
+        "id": v.get("id", ""),
+        "title": v.get("title", ""),
+        "duration": int(v.get("duration") or 0),
+        "description": v.get("description", ""),
+        "viewCount": (v.get("count") or {}).get("view", 0),
+        "commentCount": (v.get("count") or {}).get("comment", 0),
+        "mylistCount": (v.get("count") or {}).get("mylist", 0),
+        "registeredAt": (v.get("registeredAt") or "")[:10],
+        "tags": [t.get("name", "") for t in tags_raw if t.get("name")],
+        "owner": {
+            "id": owner_id,
+            "name": owner_name or "投稿者不明",
+        },
+    }
+
+    nv = w4["comment"]["nvComment"]
+    c_res = sess.post(
+        f"{nv['server']}/v1/threads",
+        json={"params": nv["params"], "threadKey": nv["threadKey"], "additionals": {}},
+        headers={"X-Frontend-Id": "6", "X-Frontend-Version": "0", "Content-Type": "application/json"},
+        timeout=15,
+    )
+    c_res.raise_for_status()
+    threads = c_res.json().get("data", {}).get("threads", [])
+
+    comments = []
+    for th in threads:
+        for c in th.get("comments", []):
+            body = (c.get("body") or "").replace("\n", " ")
+            if not body:
+                continue
+            cmds = c.get("commands") or []
+            pos, color, size = "naka", "#FFFFFF", "medium"
+            for cmd in cmds:
+                if cmd in ("ue", "shita"):
+                    pos = cmd
+                elif cmd in ("big", "small"):
+                    size = cmd
+                elif cmd in NICO_COLORS:
+                    color = NICO_COLORS[cmd]
+                elif re.fullmatch(r"#[0-9a-fA-F]{6}", cmd):
+                    color = cmd
+            comments.append({"vposMs": c.get("vposMs", 0), "body": body, "pos": pos, "color": color, "size": size})
+
+    comments.sort(key=lambda x: x["vposMs"])
+    return detail, comments
+
+
+def fetch_home_videos(kind: str = "recommend") -> list:
+    """おすすめ動画 / フォロー中の新着動画を取得する"""
+    sess = make_requests_session()
+    headers = {"X-Frontend-Id": "6", "X-Frontend-Version": "0"}
+    items = []
+    if kind == "recommend":
+        url = "https://nvapi.nicovideo.jp/v1/recommend?recipeId=video_top_recommend&site=nicovideo"
+        res = sess.get(url, headers=headers, timeout=15)
+        res.raise_for_status()
+        for it in res.json().get("data", {}).get("items", []):
+            c = it.get("content") or {}
+            vid = c.get("id", "")
+            if not vid:
+                continue
+            cnt = c.get("count") or {}
+            th = c.get("thumbnail") or {}
+            items.append({
+                "id": vid,
+                "title": c.get("title", ""),
+                "owner": (c.get("owner") or {}).get("name", ""),
+                "view": cnt.get("view", 0),
+                "comment": cnt.get("comment", 0),
+                "date": (c.get("registeredAt") or "")[:10],
+                "thumb": th.get("middleUrl") or th.get("url") or "",
+            })
+    else:
+        url = "https://api.feed.nicovideo.jp/v1/activities/followings/video?context=my_timeline"
+        res = sess.get(url, headers=headers, timeout=15)
+        res.raise_for_status()
+        for act in res.json().get("activities", []):
+            c = act.get("content") or {}
+            vid = c.get("id", "")
+            if not vid:
+                continue
+            actor = act.get("actor") or {}
+            th = c.get("thumbnail") or act.get("thumbnail") or {}
+            thumb = (
+                th.get("middleUrl") or th.get("url") or th.get("largeUrl")
+                or c.get("thumbnailUrl") or act.get("thumbnailUrl") or ""
+            )
+            items.append({
+                "id": vid,
+                "title": c.get("title", ""),
+                "owner": actor.get("name", ""),
+                "view": 0,
+                "comment": 0,
+                "date": (act.get("createdAt") or "")[:10],
+                "thumb": thumb,
+            })
+    return items
+
+
+def fetch_thumb_url_fallback(video_id: str) -> str:
+    """サムネイルURLが空のときに getthumbinfo から補完する"""
+    try:
+        res = requests.get(f"https://ext.nicovideo.jp/api/getthumbinfo/{video_id}", timeout=6)
+        m = re.search(r"<thumbnail_url>([^<]+)</thumbnail_url>", res.text)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+
+def fetch_watch_history(page: int = 1, page_size: int = 50) -> list:
+    """アカウントの視聴履歴を取得する（要ログイン・v2優先）"""
+    sess = make_requests_session()
+    headers = {"X-Frontend-Id": "6", "X-Frontend-Version": "0"}
+    raw_items = []
+    try:
+        url_v2 = f"https://nvapi.nicovideo.jp/v2/users/me/watch/history?selectContentType=long&limit={page_size}"
+        res = sess.get(url_v2, headers=headers, timeout=15)
+        res.raise_for_status()
+        raw_items = res.json().get("data", {}).get("items", [])
+    except Exception:
+        url_v1 = f"https://nvapi.nicovideo.jp/v1/users/me/watch/history?page={page}&pageSize={page_size}"
+        res = sess.get(url_v1, headers=headers, timeout=15)
+        res.raise_for_status()
+        raw_items = res.json().get("data", {}).get("items", [])
+
+    items = []
+    for it in raw_items:
+        v = it.get("video") or {}
+        vid = v.get("id") or it.get("watchId") or ""
+        if not vid:
+            continue
+        cnt = v.get("count") or {}
+        th = v.get("thumbnail") or {}
+        viewed = (it.get("viewedAt") or it.get("lastViewedAt") or "")[:16].replace("T", " ")
+        items.append({
+            "id": vid,
+            "title": v.get("title", ""),
+            "owner": (v.get("owner") or {}).get("name", ""),
+            "view": cnt.get("view", 0),
+            "comment": cnt.get("comment", 0),
+            "date": viewed or (v.get("registeredAt") or "")[:10],
+            "thumb": th.get("middleUrl") or th.get("url") or th.get("largeUrl") or "",
+        })
+    return items
+
+
+def search_videos(query: str, is_tag: bool = False, sort_key: str = "-viewCounter", page: int = 1):
+    """スナップショット検索API v2 で動画を検索する（100件ずつ）"""
+    limit = 100
+    offset = max(0, (page - 1) * limit)
+    params = {
+        "q": query,
+        "targets": "tagsExact" if is_tag else "title,description,tags",
+        "fields": "contentId,title,viewCounter,commentCounter,startTime,lengthSeconds,thumbnailUrl",
+        "_sort": sort_key,
+        "_offset": offset,
+        "_limit": limit,
+        "_context": "nico_player",
+    }
+    res = requests.get("https://snapshot.search.nicovideo.jp/api/v2/snapshot/video/contents/search", params=params, timeout=15)
+    res.raise_for_status()
+    j = res.json()
+    total = j.get("meta", {}).get("totalCount", 0)
+    items = []
+    for v in j.get("data", []):
+        items.append({
+            "id": v.get("contentId", ""),
+            "title": v.get("title", ""),
+            "owner": "",
+            "view": v.get("viewCounter", 0),
+            "comment": v.get("commentCounter", 0),
+            "date": (v.get("startTime") or "")[:10],
+            "thumb": v.get("thumbnailUrl") or "",
+        })
+    return total, items
+
+
+def fetch_user_videos(user_id: str, page: int = 1):
+    sess = make_requests_session()
+    url = f"https://nvapi.nicovideo.jp/v3/users/{user_id}/videos?sortKey=registeredAt&sortOrder=desc&pageSize=50&page={page}"
+    res = sess.get(url, headers={"X-Frontend-Id": "6", "X-Frontend-Version": "0"}, timeout=15)
+    res.raise_for_status()
+    data = res.json().get("data", {})
+    total = data.get("totalCount", 0)
+    items = []
+    for it in data.get("items", []):
+        e = it.get("essential") or {}
+        cnt = e.get("count") or {}
+        th = e.get("thumbnail") or {}
+        items.append({
+            "id": e.get("id", ""),
+            "title": e.get("title", ""),
+            "owner": (e.get("owner") or {}).get("name", ""),
+            "view": cnt.get("view", 0),
+            "comment": cnt.get("comment", 0),
+            "date": (e.get("registeredAt") or "")[:10],
+            "thumb": th.get("middleUrl") or th.get("url") or "",
+        })
+    return total, items
+
+
+def fetch_mylist_videos(mylist_id: str):
+    sess = make_requests_session()
+    url = f"https://nvapi.nicovideo.jp/v2/mylists/{mylist_id}?pageSize=100&page=1"
+    res = sess.get(url, headers={"X-Frontend-Id": "6", "X-Frontend-Version": "0"}, timeout=15)
+    res.raise_for_status()
+    ml = res.json().get("data", {}).get("mylist", {})
+    items = []
+    for it in ml.get("items", []):
+        v = it.get("video") or {}
+        cnt = v.get("count") or {}
+        th = v.get("thumbnail") or {}
+        items.append({
+            "id": v.get("id", ""),
+            "title": v.get("title", ""),
+            "owner": (v.get("owner") or {}).get("name", ""),
+            "view": cnt.get("view", 0),
+            "comment": cnt.get("comment", 0),
+            "date": (v.get("registeredAt") or "")[:10],
+            "thumb": th.get("middleUrl") or th.get("url") or "",
+        })
+    return ml.get("name", f"mylist/{mylist_id}"), items

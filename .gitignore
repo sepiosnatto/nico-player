@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+nico_cookies.txt
+nico_config.json
+web_profile/
+downloads/
+_danmaku_temp.ass
+*.dll
+*.exe
+build/
+dist/
+*.spec

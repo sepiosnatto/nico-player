@@ -1,0 +1,643 @@
+import re
+import bisect
+import webbrowser
+import threading
+import requests
+from concurrent.futures import ThreadPoolExecutor
+from PySide6.QtCore import Qt, Signal, QObject, QSize
+from PySide6.QtGui import QPixmap, QIcon
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QPushButton,
+    QListWidget, QListWidgetItem, QLineEdit, QComboBox, QLabel,
+    QTextBrowser, QCheckBox, QMainWindow, QScrollArea, QGridLayout,
+    QAbstractItemView, QStackedWidget
+)
+import nico_api
+
+
+class PanelSignals(QObject):
+    home_loaded = Signal(list)
+    history_loaded = Signal(list)
+    search_loaded = Signal(int, list, str)
+    thumb_ready = Signal(object, str, bytes)
+    error = Signal(str)
+
+
+class DetachedPanelWindow(QMainWindow):
+    """コメント・情報パネルを別ウィンドウに分離したときの受け皿"""
+    closed_to_dock = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("ニコ動 パネル")
+        self.resize(400, 680)
+
+    def closeEvent(self, event):
+        event.ignore()
+        self.closed_to_dock.emit()
+
+
+class SidePanelWidget(QWidget):
+    play_requested = Signal(str)
+    seek_requested = Signal(float)
+    detach_toggled = Signal(bool)
+    magnet_toggled = Signal(bool)
+    on_top_toggled = Signal(bool)
+    maximize_toggled = Signal()
+    theme_toggled = Signal()
+    login_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.signals = PanelSignals()
+        self.signals.home_loaded.connect(self._on_home_loaded)
+        self.signals.history_loaded.connect(self._on_history_loaded)
+        self.signals.search_loaded.connect(self._on_search_loaded)
+        self.signals.thumb_ready.connect(self._on_thumb_ready)
+        self.signals.error.connect(self._on_error)
+
+        self.is_detached = False
+        self.home_kind = "recommend"
+        self.history_loaded_once = False
+        self.search_mode = "keyword"
+        self.search_query = ""
+        self.search_page = 1
+        self.search_total = 0
+        self.current_owner_id = ""
+        self._last_desc_html = ""
+        self._current_theme = "light"
+
+        self.comment_times = []
+        self.last_highlighted_row = -1
+        self.thumb_cache = {}
+        self.thumb_pool = ThreadPoolExecutor(max_workers=4)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(4)
+
+        # 最上段コントロールバー
+        bar = QHBoxLayout()
+        bar.setSpacing(4)
+
+        self.detach_btn = QPushButton("🪟 分離")
+        self.detach_btn.setToolTip("パネルを別ウィンドウに分離 / 合体")
+        self.detach_btn.clicked.connect(self._toggle_detach)
+
+        self.magnet_chk = QCheckBox("🧲 追従")
+        self.magnet_chk.setChecked(True)
+        self.magnet_chk.setToolTip("分離中、動画窓の横にピタッとくっついて追従")
+        self.magnet_chk.toggled.connect(self.magnet_toggled.emit)
+        self.magnet_chk.setVisible(False)
+
+        self.ontop_chk = QCheckBox("📌")
+        self.ontop_chk.setToolTip("常に最前面に固定")
+        self.ontop_chk.toggled.connect(self.on_top_toggled.emit)
+
+        self.theme_btn = QPushButton("🌙")
+        self.theme_btn.setFixedWidth(32)
+        self.theme_btn.setToolTip("ライト / ダークテーマ切り替え")
+        self.theme_btn.clicked.connect(self.theme_toggled.emit)
+
+        self.login_btn = QPushButton("🔑")
+        self.login_btn.setToolTip("ログイン・プレミアム状態")
+        self.login_btn.clicked.connect(self.login_requested.emit)
+
+        bar.addWidget(self.detach_btn)
+        bar.addWidget(self.magnet_chk)
+        bar.addWidget(self.ontop_chk)
+        bar.addStretch(1)
+        bar.addWidget(self.theme_btn)
+        bar.addWidget(self.login_btn)
+        root.addLayout(bar)
+
+        # 常設検索バー（どのタブからでもすぐ検索できる）
+        s_bar = QHBoxLayout()
+        s_bar.setSpacing(4)
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("🔍 キーワード・タグで検索...")
+        self.search_input.returnPressed.connect(lambda: self.run_keyword_search(False))
+
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItems(["キーワード", "タグ"])
+
+        self.search_btn = QPushButton("検索")
+        self.search_btn.setFixedWidth(48)
+        self.search_btn.clicked.connect(lambda: self.run_keyword_search(False))
+
+        s_bar.addWidget(self.search_input, 1)
+        s_bar.addWidget(self.mode_combo)
+        s_bar.addWidget(self.search_btn)
+        root.addLayout(s_bar)
+
+        # 4タブ
+        self.tabs = QTabWidget()
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        root.addWidget(self.tabs, 1)
+
+        self._build_home_tab()
+        self._build_comment_info_tab()
+        self._build_history_tab()
+        self._build_search_tab()
+
+    def set_theme_icon(self, theme: str):
+        self._current_theme = theme
+        self.theme_btn.setText("☀️" if theme == "dark" else "🌙")
+        css = "a { color: #66b2ff; }" if theme == "dark" else "a { color: #0066cc; }"
+        self.desc_browser.document().setDefaultStyleSheet(css)
+        if self._last_desc_html:
+            self.desc_browser.setHtml(self._last_desc_html)
+
+    def set_login_badge(self, status: str):
+        if status == "premium":
+            self.login_btn.setText("👑 プレ")
+        elif status == "normal":
+            self.login_btn.setText("🟢 一般")
+        else:
+            self.login_btn.setText("🔑 ログイン")
+
+    def set_detached_state(self, detached: bool):
+        self.is_detached = detached
+        self.detach_btn.setText("🔗 合体" if detached else "🪟 分離")
+        self.magnet_chk.setVisible(detached)
+
+    def _toggle_detach(self):
+        self.detach_toggled.emit(not self.is_detached)
+
+    def _on_tab_changed(self, idx: int):
+        if idx == 2 and not self.history_loaded_once:
+            self.load_history()
+
+    def switch_to_comment_tab(self):
+        self.tabs.setCurrentIndex(1)
+        self._set_sub_view(0)
+
+    def _queue_thumb(self, item: QListWidgetItem, url: str, video_id: str = ""):
+        if not url and not video_id:
+            return
+        cache_key = url or f"vid:{video_id}"
+        if cache_key in self.thumb_cache:
+            item.setIcon(self.thumb_cache[cache_key])
+            return
+
+        def fetch():
+            try:
+                target_url = url or nico_api.fetch_thumb_url_fallback(video_id)
+                if not target_url:
+                    return
+                r = requests.get(target_url, timeout=8)
+                if r.status_code == 200 and r.content:
+                    self.signals.thumb_ready.emit(item, cache_key, r.content)
+            except Exception:
+                pass
+
+        self.thumb_pool.submit(fetch)
+
+    def _on_thumb_ready(self, item: QListWidgetItem, url: str, data: bytes):
+        pix = QPixmap()
+        if not pix.loadFromData(data):
+            return
+        icon = QIcon(pix.scaled(112, 63, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+        if len(self.thumb_cache) > 400:
+            self.thumb_cache.clear()
+        self.thumb_cache[url] = icon
+        try:
+            item.setIcon(icon)
+        except RuntimeError:
+            pass
+
+    # --- 1. ホームタブ ---
+    def _build_home_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(4, 4, 4, 4)
+
+        top = QHBoxLayout()
+        self.btn_rec = QPushButton("✨ おすすめ")
+        self.btn_fol = QPushButton("🔔 フォロー新着")
+        self.btn_ref = QPushButton("🔄")
+        self.btn_ref.setFixedWidth(36)
+
+        self.btn_rec.clicked.connect(lambda: self.load_home("recommend"))
+        self.btn_fol.clicked.connect(lambda: self.load_home("follow"))
+        self.btn_ref.clicked.connect(lambda: self.load_home(self.home_kind))
+
+        top.addWidget(self.btn_rec)
+        top.addWidget(self.btn_fol)
+        top.addWidget(self.btn_ref)
+        lay.addLayout(top)
+
+        self.home_status = QLabel("「おすすめ」や「フォロー新着」を押して読み込み")
+        self.home_status.setStyleSheet("color: #888; font-size: 11px;")
+        lay.addWidget(self.home_status)
+
+        self.home_list = QListWidget()
+        self.home_list.setIconSize(QSize(112, 63))
+        self.home_list.setWordWrap(True)
+        self.home_list.setSpacing(3)
+        self.home_list.itemClicked.connect(self._on_video_item_activated)
+        lay.addWidget(self.home_list, 1)
+        self.tabs.addTab(w, "🏠 ホーム")
+
+    def load_home(self, kind: str):
+        self.home_kind = kind
+        self.home_status.setText("読み込み中...")
+        self.home_list.clear()
+
+        def worker():
+            try:
+                items = nico_api.fetch_home_videos(kind)
+                self.signals.home_loaded.emit(items)
+            except Exception as e:
+                self.signals.error.emit(f"ホーム取得エラー（フォロー新着はログインが必要です）: {e}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_home_loaded(self, items: list):
+        self.home_list.clear()
+        self.home_status.setText(f"{len(items)}件表示中（クリックで再生）")
+        for v in items:
+            meta = f"{v['owner']}  {v['date']}" if v["owner"] else v["date"]
+            if v["view"]:
+                meta += f"  ▶{v['view']:,} 💬{v['comment']:,}"
+            item = QListWidgetItem(f"{v['title']}\n{meta}")
+            item.setData(Qt.UserRole, v["id"])
+            self.home_list.addItem(item)
+            self._queue_thumb(item, v.get("thumb", ""), v.get("id", ""))
+
+    # --- 2. コメント＆概要・タグ統合タブ ---
+    def _build_comment_info_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(4)
+
+        sub_bar = QHBoxLayout()
+        sub_bar.setSpacing(4)
+        self.sub_cmt_btn = QPushButton("💬 コメント")
+        self.sub_info_btn = QPushButton("📝 概要・タグ")
+        self.sub_cmt_btn.setCheckable(True)
+        self.sub_info_btn.setCheckable(True)
+        self.sub_cmt_btn.setChecked(True)
+        self.sub_cmt_btn.clicked.connect(lambda: self._set_sub_view(0))
+        self.sub_info_btn.clicked.connect(lambda: self._set_sub_view(1))
+        sub_bar.addWidget(self.sub_cmt_btn)
+        sub_bar.addWidget(self.sub_info_btn)
+        lay.addLayout(sub_bar)
+
+        self.sub_stack = QStackedWidget()
+        lay.addWidget(self.sub_stack, 1)
+
+        # ページ0: コメント一覧
+        cmt_page = QWidget()
+        c_lay = QVBoxLayout(cmt_page)
+        c_lay.setContentsMargins(0, 0, 0, 0)
+        self.comment_count_lbl = QLabel("コメント: 0件（クリックでその時間へ移動）")
+        self.comment_count_lbl.setStyleSheet("color: #888; font-size: 11px;")
+        c_lay.addWidget(self.comment_count_lbl)
+
+        self.comment_list = QListWidget()
+        self.comment_list.itemClicked.connect(self._on_comment_clicked)
+        c_lay.addWidget(self.comment_list, 1)
+        self.sub_stack.addWidget(cmt_page)
+
+        # ページ1: 概要・タグ
+        info_page = QWidget()
+        i_lay = QVBoxLayout(info_page)
+        i_lay.setContentsMargins(2, 2, 2, 2)
+        i_lay.setSpacing(6)
+
+        self.info_title = QLabel("動画を読み込むと詳細が表示されます")
+        self.info_title.setWordWrap(True)
+        self.info_title.setStyleSheet("font-weight: bold; font-size: 13px;")
+        i_lay.addWidget(self.info_title)
+
+        self.info_stats = QLabel("")
+        self.info_stats.setStyleSheet("color: #888; font-size: 11px;")
+        i_lay.addWidget(self.info_stats)
+
+        owner_row = QHBoxLayout()
+        self.owner_lbl = QLabel("投稿者: -")
+        self.owner_videos_btn = QPushButton("📹 投稿動画")
+        self.owner_videos_btn.setEnabled(False)
+        self.owner_videos_btn.clicked.connect(self._open_owner_videos)
+        self.owner_profile_btn = QPushButton("🌐 プロフ")
+        self.owner_profile_btn.setEnabled(False)
+        self.owner_profile_btn.clicked.connect(self._open_owner_profile)
+
+        owner_row.addWidget(self.owner_lbl, 1)
+        owner_row.addWidget(self.owner_videos_btn)
+        owner_row.addWidget(self.owner_profile_btn)
+        i_lay.addLayout(owner_row)
+
+        self.desc_browser = QTextBrowser()
+        self.desc_browser.setOpenLinks(False)
+        self.desc_browser.anchorClicked.connect(self._on_desc_link_clicked)
+        i_lay.addWidget(self.desc_browser, 1)
+
+        i_lay.addWidget(QLabel("🏷 タグ（クリックで検索）"))
+        self.tag_scroll = QScrollArea()
+        self.tag_scroll.setWidgetResizable(True)
+        self.tag_scroll.setMaximumHeight(120)
+        self.tag_container = QWidget()
+        self.tag_grid = QGridLayout(self.tag_container)
+        self.tag_grid.setContentsMargins(2, 2, 2, 2)
+        self.tag_grid.setSpacing(4)
+        self.tag_scroll.setWidget(self.tag_container)
+        i_lay.addWidget(self.tag_scroll)
+        self.sub_stack.addWidget(info_page)
+
+        self.tabs.addTab(w, "💬 コメント")
+
+    def _set_sub_view(self, idx: int):
+        self.sub_stack.setCurrentIndex(idx)
+        self.sub_cmt_btn.setChecked(idx == 0)
+        self.sub_info_btn.setChecked(idx == 1)
+
+    def set_comments(self, comments: list):
+        self.comment_list.clear()
+        self.comment_times = [c["vposMs"] / 1000.0 for c in comments]
+        self.last_highlighted_row = -1
+        self.comment_count_lbl.setText(f"コメント: {len(comments):,}件（クリックで移動）")
+        for c in comments:
+            sec = c["vposMs"] // 1000
+            mm, ss = divmod(sec, 60)
+            item = QListWidgetItem(f"[{mm:02d}:{ss:02d}] {c['body']}")
+            item.setData(Qt.UserRole, c["vposMs"] / 1000.0)
+            self.comment_list.addItem(item)
+
+    def highlight_comment_at(self, sec: float):
+        """今流れたコメントが一番下になるようにスクロール追従させる"""
+        if not self.comment_times:
+            return
+        idx = bisect.bisect_right(self.comment_times, sec) - 1
+        if idx < 0:
+            idx = 0
+        if idx != self.last_highlighted_row and idx < self.comment_list.count():
+            self.last_highlighted_row = idx
+            item = self.comment_list.item(idx)
+            self.comment_list.setCurrentRow(idx)
+            self.comment_list.scrollToItem(item, QAbstractItemView.PositionAtBottom)
+
+    def _on_comment_clicked(self, item: QListWidgetItem):
+        t = item.data(Qt.UserRole)
+        if t is not None:
+            self.seek_requested.emit(float(t))
+
+    def set_video_detail(self, detail: dict):
+        self.info_title.setText(detail.get("title", ""))
+        self.info_stats.setText(
+            f"📅 {detail.get('registeredAt', '')}   ▶ {detail.get('viewCount', 0):,}   "
+            f"💬 {detail.get('commentCount', 0):,}   📁 {detail.get('mylistCount', 0):,}"
+        )
+
+        owner = detail.get("owner") or {}
+        self.current_owner_id = owner.get("id", "")
+        self.owner_lbl.setText(f"👤 {owner.get('name', '不明')}")
+        has_owner = bool(self.current_owner_id)
+        self.owner_videos_btn.setEnabled(has_owner)
+        self.owner_profile_btn.setEnabled(has_owner)
+
+        desc = detail.get("description") or ""
+        parts = re.split(r'(<a\b[^>]*>.*?</a>|<[^>]+>)', desc, flags=re.IGNORECASE | re.DOTALL)
+        out_parts = []
+        for p in parts:
+            if p.startswith("<"):
+                out_parts.append(p)
+            else:
+                p = re.sub(r'(https?://[^\s<>"\']+)', r'<a href="\1">\1</a>', p)
+                p = re.sub(r'(?<![/\w])((?:sm|nm|so)\d+)', r'<a href="nico://video/\1">\1</a>', p)
+                p = re.sub(r'mylist/(\d+)', r'<a href="nico://mylist/\1">mylist/\1</a>', p)
+                out_parts.append(p)
+        self._last_desc_html = "".join(out_parts)
+        self.desc_browser.setHtml(self._last_desc_html)
+
+        while self.tag_grid.count():
+            child = self.tag_grid.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+
+        tags = detail.get("tags") or []
+        for idx, tag in enumerate(tags):
+            btn = QPushButton(tag)
+            btn.setStyleSheet("padding: 2px 6px; font-size: 11px;")
+            btn.clicked.connect(lambda checked=False, t=tag: self.run_tag_search(t))
+            self.tag_grid.addWidget(btn, idx // 2, idx % 2)
+
+    def _on_desc_link_clicked(self, qurl):
+        s = qurl.toString()
+        if s.startswith("nico://video/"):
+            self.play_requested.emit(s.replace("nico://video/", ""))
+        elif s.startswith("nico://mylist/"):
+            ml_id = s.replace("nico://mylist/", "")
+            self.load_mylist(ml_id)
+        elif re.search(r'(?:nicovideo\.jp/watch/|nico\.ms/)((?:sm|nm|so)\d+)', s):
+            m = re.search(r'((?:sm|nm|so)\d+)', s)
+            if m:
+                self.play_requested.emit(m.group(1))
+        elif re.search(r'nicovideo\.jp/(?:my/)?mylist/(\d+)', s):
+            m = re.search(r'mylist/(\d+)', s)
+            if m:
+                self.load_mylist(m.group(1))
+        else:
+            webbrowser.open(s)
+
+    def _open_owner_videos(self):
+        if not self.current_owner_id:
+            return
+        self.search_mode = "user"
+        self.search_query = self.current_owner_id
+        self.search_page = 1
+        self.tabs.setCurrentIndex(3)
+        self._execute_search()
+
+    def _open_owner_profile(self):
+        if self.current_owner_id:
+            webbrowser.open(f"https://www.nicovideo.jp/user/{self.current_owner_id}")
+
+    # --- 3. 視聴履歴タブ ---
+    def _build_history_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(4, 4, 4, 4)
+
+        top = QHBoxLayout()
+        self.history_status = QLabel("アカウントの視聴履歴（要ログイン）")
+        self.history_status.setStyleSheet("color: #888; font-size: 11px;")
+        self.hist_ref_btn = QPushButton("🔄 更新")
+        self.hist_ref_btn.setFixedWidth(70)
+        self.hist_ref_btn.clicked.connect(self.load_history)
+        top.addWidget(self.history_status, 1)
+        top.addWidget(self.hist_ref_btn)
+        lay.addLayout(top)
+
+        self.history_list = QListWidget()
+        self.history_list.setIconSize(QSize(112, 63))
+        self.history_list.setWordWrap(True)
+        self.history_list.setSpacing(3)
+        self.history_list.itemClicked.connect(self._on_video_item_activated)
+        lay.addWidget(self.history_list, 1)
+        self.tabs.addTab(w, "🕒 履歴")
+
+    def load_history(self):
+        self.history_loaded_once = True
+        self.history_status.setText("視聴履歴を読み込み中...")
+        self.history_list.clear()
+
+        def worker():
+            try:
+                items = nico_api.fetch_watch_history(page=1, page_size=50)
+                self.signals.history_loaded.emit(items)
+            except Exception as e:
+                self.signals.error.emit(f"視聴履歴の取得エラー（ログインを確認してね）: {e}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_history_loaded(self, items: list):
+        self.history_list.clear()
+        self.history_status.setText(f"直近 {len(items)}件の視聴履歴（クリックで再生）")
+        for v in items:
+            meta = f"{v['owner']}  {v['date']}" if v["owner"] else v["date"]
+            if v["view"]:
+                meta += f"  ▶{v['view']:,} 💬{v['comment']:,}"
+            item = QListWidgetItem(f"{v['title']}\n{meta}")
+            item.setData(Qt.UserRole, v["id"])
+            self.history_list.addItem(item)
+            self._queue_thumb(item, v.get("thumb", ""), v.get("id", ""))
+
+    # --- 4. 検索結果タブ ---
+    def _build_search_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(4)
+
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("並び替え:"))
+        self.sort_combo = QComboBox()
+        self.sort_combo.addItem("再生数が多い順", "-viewCounter")
+        self.sort_combo.addItem("投稿日時が新しい順", "-startTime")
+        self.sort_combo.addItem("コメントが多い順", "-commentCounter")
+        self.sort_combo.addItem("マイリストが多い順", "-mylistCounter")
+        self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
+        row2.addWidget(self.sort_combo, 1)
+        lay.addLayout(row2)
+
+        self.search_status = QLabel("上の検索バーから検索してね")
+        self.search_status.setStyleSheet("color: #888; font-size: 11px;")
+        lay.addWidget(self.search_status)
+
+        self.search_list = QListWidget()
+        self.search_list.setIconSize(QSize(112, 63))
+        self.search_list.setWordWrap(True)
+        self.search_list.setSpacing(3)
+        self.search_list.itemClicked.connect(self._on_video_item_activated)
+        lay.addWidget(self.search_list, 1)
+
+        pager = QHBoxLayout()
+        self.prev_btn = QPushButton("◀ 前へ")
+        self.page_lbl = QLabel("1ページ")
+        self.page_lbl.setAlignment(Qt.AlignCenter)
+        self.next_btn = QPushButton("次へ ▶")
+
+        self.prev_btn.clicked.connect(lambda: self._change_page(-1))
+        self.next_btn.clicked.connect(lambda: self._change_page(1))
+
+        pager.addWidget(self.prev_btn)
+        pager.addWidget(self.page_lbl, 1)
+        pager.addWidget(self.next_btn)
+        lay.addLayout(pager)
+
+        self.tabs.addTab(w, "🔍 検索")
+
+    def run_keyword_search(self, is_tag: bool = False):
+        q = self.search_input.text().strip()
+        if not q:
+            return
+        self.search_mode = "tag" if (is_tag or self.mode_combo.currentIndex() == 1) else "keyword"
+        self.search_query = q
+        self.search_page = 1
+        self.tabs.setCurrentIndex(3)
+        self._execute_search()
+
+    def run_tag_search(self, tag: str):
+        self.search_input.setText(tag)
+        self.mode_combo.setCurrentIndex(1)
+        self.search_mode = "tag"
+        self.search_query = tag
+        self.search_page = 1
+        self.tabs.setCurrentIndex(3)
+        self._execute_search()
+
+    def load_mylist(self, mylist_id: str):
+        self.search_mode = "mylist"
+        self.search_query = mylist_id
+        self.search_page = 1
+        self.tabs.setCurrentIndex(3)
+        self._execute_search()
+
+    def _on_sort_changed(self):
+        if self.search_mode in ("keyword", "tag") and self.search_query:
+            self.search_page = 1
+            self._execute_search()
+
+    def _change_page(self, delta: int):
+        new_page = self.search_page + delta
+        if new_page < 1:
+            return
+        self.search_page = new_page
+        self._execute_search()
+
+    def _execute_search(self):
+        self.search_status.setText("検索中...")
+        self.search_list.clear()
+        mode = self.search_mode
+        query = self.search_query
+        page = self.search_page
+        sort_key = self.sort_combo.currentData()
+
+        def worker():
+            try:
+                if mode == "user":
+                    total, items = nico_api.fetch_user_videos(query, page)
+                    label = f"投稿者の動画 全{total:,}件（{page}ページ目）"
+                elif mode == "mylist":
+                    name, items = nico_api.fetch_mylist_videos(query)
+                    total = len(items)
+                    label = f"マイリスト「{name}」 {total:,}件"
+                else:
+                    total, items = nico_api.search_videos(query, is_tag=(mode == "tag"), sort_key=sort_key, page=page)
+                    label = f"「{query}」 全{total:,}件（{page}ページ目）"
+                self.signals.search_loaded.emit(total, items, label)
+            except Exception as e:
+                self.signals.error.emit(f"検索エラー: {e}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_search_loaded(self, total: int, items: list, label: str):
+        self.search_total = total
+        self.search_status.setText(label)
+        self.page_lbl.setText(f"{self.search_page}ページ")
+        self.prev_btn.setEnabled(self.search_page > 1)
+        self.next_btn.setEnabled(len(items) >= 50)
+
+        self.search_list.clear()
+        for v in items:
+            meta = f"{v['date']}  ▶{v['view']:,}  💬{v['comment']:,}"
+            if v["owner"]:
+                meta = f"{v['owner']}  " + meta
+            item = QListWidgetItem(f"{v['title']}\n{meta}")
+            item.setData(Qt.UserRole, v["id"])
+            self.search_list.addItem(item)
+            self._queue_thumb(item, v.get("thumb", ""))
+
+    def _on_video_item_activated(self, item: QListWidgetItem):
+        vid = item.data(Qt.UserRole)
+        if vid:
+            self.play_requested.emit(vid)
+
+    def _on_error(self, msg: str):
+        self.home_status.setText(msg)
+        self.history_status.setText(msg)
+        self.search_status.setText(msg)
+        print(msg)

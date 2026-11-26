@@ -1,0 +1,675 @@
+import os
+import sys
+import shutil
+import threading
+
+BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
+os.chdir(BASE_DIR)
+os.environ["PATH"] = BASE_DIR + os.pathsep + os.environ.get("PATH", "")
+if hasattr(os, "add_dll_directory"):
+    os.add_dll_directory(BASE_DIR)
+
+import mpv
+import yt_dlp
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QUrl
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QLineEdit, QPushButton, QSlider, QLabel, QSplitter, QMessageBox,
+    QDialog
+)
+from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
+from PySide6.QtWebEngineWidgets import QWebEngineView
+
+import nico_api
+from nico_panel import SidePanelWidget, DetachedPanelWindow
+
+
+class ExitFsOverlay(QWidget):
+    """動画全画面時に右上へ薄く浮かぶ戻すボタン"""
+    exit_requested = Signal()
+
+    def __init__(self):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        btn = QPushButton("↙ 戻す")
+        btn.setStyleSheet("""
+            QPushButton {
+                background-color: rgba(20, 20, 20, 110);
+                color: rgba(255, 255, 255, 190);
+                border: 1px solid rgba(255, 255, 255, 70);
+                border-radius: 6px;
+                padding: 5px 10px;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                background-color: rgba(20, 20, 20, 220);
+                color: #ffffff;
+                border-color: rgba(255, 255, 255, 180);
+            }
+        """)
+        btn.clicked.connect(self.exit_requested.emit)
+        lay.addWidget(btn)
+        self.adjustSize()
+
+
+class MainSignals(QObject):
+    video_loaded = Signal(dict, str, str, list)
+    login_checked = Signal(str)
+    error = Signal(str)
+    download_done = Signal(str)
+
+
+class LoginDialog(QDialog):
+    """アプリ内完結のログイン専用ブラウザウィンドウ"""
+    cookies_updated = Signal()
+
+    def __init__(self, profile: QWebEngineProfile, captured_cookies: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("ニコニコ動画 ログイン（完了したら✕で閉じてね）")
+        self.resize(900, 700)
+        self.captured_cookies = captured_cookies
+
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        info = QLabel("ログイン後、右上✕で閉じるとプレミアム機能・高画質がすぐ反映されるよ！")
+        done_btn = QPushButton("✅ ログイン完了（閉じる）")
+        done_btn.clicked.connect(self.accept)
+        top.addWidget(info, 1)
+        top.addWidget(done_btn)
+        lay.addLayout(top)
+
+        self.web = QWebEngineView(self)
+        page = QWebEnginePage(profile, self.web)
+        self.web.setPage(page)
+        self._saw_login_page = False
+        self.web.urlChanged.connect(self._on_url_changed)
+        self.web.setUrl(QUrl("https://account.nicovideo.jp/login"))
+        lay.addWidget(self.web, 1)
+
+    def _on_url_changed(self, qurl: QUrl):
+        u = qurl.toString()
+        if "account.nicovideo.jp" in u:
+            self._saw_login_page = True
+            return
+        if self._saw_login_page and "nicovideo.jp" in u:
+            has_session = any("user_session" in k[2] for k in self.captured_cookies)
+            if has_session:
+                QTimer.singleShot(500, self.accept)
+
+    def closeEvent(self, event):
+        nico_api.save_netscape_cookies(list(self.captured_cookies.values()))
+        self.cookies_updated.emit()
+        super().closeEvent(event)
+
+    def accept(self):
+        nico_api.save_netscape_cookies(list(self.captured_cookies.values()))
+        self.cookies_updated.emit()
+        super().accept()
+
+
+class NicoPlayerWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("ニコ動 ASS弾幕プレイヤー（統合版）")
+        self.resize(1220, 700)
+
+        self.signals = MainSignals()
+        self.signals.video_loaded.connect(self.on_video_loaded)
+        self.signals.login_checked.connect(self.on_login_checked)
+        self.signals.error.connect(self.on_error)
+        self.signals.download_done.connect(self.on_download_done)
+
+        self.duration_sec = 0.0
+        self.current_pos = None
+        self.is_seeking = False
+        self.is_fullscreen_mode = False
+        self._was_maximized_before_fs = False
+        self.current_url = ""
+        self._retry_count = 0
+        self.config = nico_api.load_config()
+        self.ass_path = os.path.join(BASE_DIR, "_danmaku_temp.ass")
+
+        # WebEngine 永続プロファイル & Cookie キャプチャ
+        self.web_profile = QWebEngineProfile("nico_profile", self)
+        self.web_profile.setPersistentStoragePath(nico_api.PROFILE_DIR)
+        self.web_profile.setPersistentCookiesPolicy(QWebEngineProfile.ForcePersistentCookies)
+        self.captured_cookies = {}
+
+        store = self.web_profile.cookieStore()
+        store.cookieAdded.connect(self._on_cookie_added)
+        store.loadAllCookies()
+
+        # --- UI 構築 ---
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(6)
+
+        # 上部バー
+        self.top_bar_widget = QWidget()
+        top_bar = QHBoxLayout(self.top_bar_widget)
+        top_bar.setContentsMargins(0, 0, 0, 0)
+        self.url_input = QLineEdit()
+        self.url_input.setPlaceholderText("ニコニコ動画のURL または sm番号（例: sm41250626）")
+        self.url_input.returnPressed.connect(lambda: self.load_video(self.url_input.text()))
+
+        self.play_btn = QPushButton("▶ 読込・再生")
+        self.play_btn.clicked.connect(lambda: self.load_video(self.url_input.text()))
+
+        self.dl_btn = QPushButton("⬇ 保存")
+        self.dl_btn.clicked.connect(self.download_video)
+
+        self.danmaku_btn = QPushButton("💬")
+        self.danmaku_btn.setFixedWidth(36)
+        self.danmaku_btn.setToolTip("弾幕コメントの表示 ON / OFF")
+        self.danmaku_btn.setCheckable(True)
+        self.danmaku_btn.setChecked(True)
+        self.danmaku_btn.clicked.connect(self.toggle_danmaku)
+
+        self.vol_slider = QSlider(Qt.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(80)
+        self.vol_slider.setFixedWidth(90)
+        self.vol_slider.valueChanged.connect(self.change_volume)
+
+        top_bar.addWidget(self.url_input, 1)
+        top_bar.addWidget(self.play_btn)
+        top_bar.addWidget(self.dl_btn)
+        top_bar.addWidget(self.danmaku_btn)
+        top_bar.addWidget(QLabel("🔊"))
+        top_bar.addWidget(self.vol_slider)
+        root.addWidget(self.top_bar_widget)
+
+        # 中央スプリッター（左: 動画、右: 4タブパネル）
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.video_container = QWidget()
+        self.video_container.setStyleSheet("background-color: #000000;")
+        self.video_container.setMinimumSize(480, 320)
+
+        self.panel = SidePanelWidget()
+        self.panel.setMinimumWidth(300)
+        self.panel.play_requested.connect(self.load_video)
+        self.panel.seek_requested.connect(self.seek_to)
+        self.panel.detach_toggled.connect(self.set_panel_detached)
+        self.panel.magnet_toggled.connect(self._on_magnet_toggled)
+        self.panel.on_top_toggled.connect(self.set_always_on_top)
+        self.panel.maximize_toggled.connect(self.toggle_maximize)
+        self.panel.theme_toggled.connect(self.toggle_theme)
+        self.panel.login_requested.connect(self.open_login_dialog)
+
+        self.detached_win = DetachedPanelWindow()
+        self.detached_win.closed_to_dock.connect(lambda: self.set_panel_detached(False))
+
+        self.fs_overlay = ExitFsOverlay()
+        self.fs_overlay.exit_requested.connect(self.exit_video_fullscreen)
+
+        self.splitter.addWidget(self.video_container)
+        self.splitter.addWidget(self.panel)
+        self.splitter.setSizes([840, 360])
+        root.addWidget(self.splitter, 1)
+
+        # 下部操作バー
+        self.ctrl_bar_widget = QWidget()
+        ctrl_bar = QHBoxLayout(self.ctrl_bar_widget)
+        ctrl_bar.setContentsMargins(0, 0, 0, 0)
+        self.pause_btn = QPushButton("⏯ 一時停止/再生")
+        self.pause_btn.clicked.connect(self.toggle_pause)
+
+        self.back10_btn = QPushButton("⏪ 10秒")
+        self.back10_btn.clicked.connect(lambda: self.seek_relative(-10))
+        self.fwd10_btn = QPushButton("10秒 ⏩")
+        self.fwd10_btn.clicked.connect(lambda: self.seek_relative(10))
+
+        self.seek_slider = QSlider(Qt.Horizontal)
+        self.seek_slider.setRange(0, 1000)
+        self.seek_slider.sliderPressed.connect(self.on_seek_start)
+        self.seek_slider.sliderReleased.connect(self.on_seek_end)
+
+        self.time_label = QLabel("00:00 / 00:00")
+
+        self.panel_toggle_btn = QPushButton("💬 パネル")
+        self.panel_toggle_btn.setCheckable(True)
+        self.panel_toggle_btn.setChecked(True)
+        self.panel_toggle_btn.setToolTip("右パネルの表示 / 非表示を切り替え（最大化中でも動画だけにできるよ）")
+        self.panel_toggle_btn.toggled.connect(self.toggle_panel_visible)
+
+        self.win_max_btn = QPushButton("⛶ 窓最大化")
+        self.win_max_btn.setToolTip("ウィンドウ全体を最大化 / 元に戻す")
+        self.win_max_btn.clicked.connect(self.toggle_maximize)
+
+        self.full_btn = QPushButton("📺 全画面")
+        self.full_btn.setToolTip("動画だけ全画面にする（Esc または F11 で戻る）")
+        self.full_btn.clicked.connect(self.toggle_video_fullscreen)
+
+        ctrl_bar.addWidget(self.pause_btn)
+        ctrl_bar.addWidget(self.back10_btn)
+        ctrl_bar.addWidget(self.fwd10_btn)
+        ctrl_bar.addWidget(self.seek_slider, 1)
+        ctrl_bar.addWidget(self.time_label)
+        ctrl_bar.addWidget(self.panel_toggle_btn)
+        ctrl_bar.addWidget(self.win_max_btn)
+        ctrl_bar.addWidget(self.full_btn)
+        root.addWidget(self.ctrl_bar_widget)
+
+        QShortcut(QKeySequence("Escape"), self, activated=self.exit_video_fullscreen)
+        QShortcut(QKeySequence("F11"), self, activated=self.toggle_video_fullscreen)
+
+        # mpv 初期化
+        ytdlp_path = shutil.which("yt-dlp") or os.path.join(os.path.dirname(sys.executable), "Scripts", "yt-dlp.exe")
+        mpv_kwargs = {
+            "wid": str(int(self.video_container.winId())),
+            "keep_open": "yes",
+            "ytdl": True,
+            "sub_auto": "no",
+            "input_default_bindings": True,
+            "cache": "yes",
+            "cache_on_disk": "no",
+            "demuxer_max_bytes": "150MiB",
+            "demuxer_readahead_secs": 120,
+            "network_timeout": 30,
+            "demuxer_lavf_o": "max_reload=1000",
+            "log_handler": self._on_mpv_log,
+        }
+        if os.path.exists(ytdlp_path):
+            mpv_kwargs["script_opts"] = f"ytdl_hook-ytdl_path={ytdlp_path}"
+
+        self.player = mpv.MPV(**mpv_kwargs)
+        self.player.volume = 80
+        self._apply_mpv_ytdl_options()
+
+        @self.player.on_key_press("MBTN_LEFT")
+        def _on_left_click():
+            self.toggle_pause()
+
+        @self.player.on_key_press("MBTN_LEFT_DBL")
+        def _on_double_click():
+            pass
+
+        @self.player.property_observer("time-pos")
+        def _obs_time_pos(_name, val):
+            if val is not None:
+                self.current_pos = float(val)
+
+        @self.player.property_observer("duration")
+        def _obs_duration(_name, val):
+            if val is not None and val > 0:
+                self.duration_sec = float(val)
+
+        @self.player.property_observer("eof-reached")
+        def _obs_eof(_name, val):
+            if val and self.current_url and self.duration_sec > 15:
+                pos = self.current_pos or 0.0
+                if 3.0 < pos < self.duration_sec - 5.0 and self._retry_count < 2:
+                    self._retry_count += 1
+                    print(f"[auto-resume] {pos:.1f}s で途中停止したため再接続するよ ({self._retry_count}/2)")
+                    QTimer.singleShot(200, lambda p=pos: self._resume_at(p))
+
+        # UI同期タイマー
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.sync_tick)
+        self.timer.start(200)
+
+        # 起動時ログイン状態チェック & テーマ適用
+        self.apply_theme(self.config.get("theme", "light"))
+        QTimer.singleShot(800, self.refresh_login_status)
+
+    def _on_cookie_added(self, cookie):
+        domain = cookie.domain()
+        if "nicovideo.jp" not in domain:
+            return
+        name = bytes(cookie.name()).decode("utf-8", "ignore")
+        value = bytes(cookie.value()).decode("utf-8", "ignore")
+        exp = cookie.expirationDate().toSecsSinceEpoch() if cookie.expirationDate().isValid() else 0
+        key = (domain, cookie.path(), name)
+        self.captured_cookies[key] = {
+            "domain": domain,
+            "path": cookie.path(),
+            "secure": cookie.isSecure(),
+            "expires": exp,
+            "name": name,
+            "value": value,
+        }
+
+    def _apply_mpv_ytdl_options(self):
+        opts = "sub-langs=-all"
+        if os.path.exists(nico_api.COOKIES_TXT_PATH):
+            opts += ",cookies=nico_cookies.txt"
+        self.player["ytdl-raw-options"] = opts
+
+    def refresh_login_status(self):
+        if self.captured_cookies:
+            nico_api.save_netscape_cookies(list(self.captured_cookies.values()))
+        self._apply_mpv_ytdl_options()
+
+        def worker():
+            st = nico_api.check_login_status()
+            self.signals.login_checked.emit(st)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_login_checked(self, status: str):
+        self.panel.set_login_badge(status)
+
+    def open_login_dialog(self):
+        dlg = LoginDialog(self.web_profile, self.captured_cookies, self)
+        dlg.cookies_updated.connect(self.refresh_login_status)
+        dlg.exec()
+
+    # --- 窓分離・マグネット・最前面・最大化 ---
+    def set_panel_detached(self, detach: bool):
+        if detach == self.panel.is_detached:
+            return
+        if detach:
+            self.panel.setParent(None)
+            self.detached_win.setCentralWidget(self.panel)
+            self.panel.set_detached_state(True)
+            self._sync_detached_geometry()
+            self.detached_win.show()
+            self.resize(max(640, self.width() - 360), self.height())
+        else:
+            self.detached_win.hide()
+            self.panel.setParent(None)
+            self.splitter.addWidget(self.panel)
+            self.panel.set_detached_state(False)
+            self.resize(self.width() + 360, self.height())
+            self.splitter.setSizes([max(500, self.width() - 360), 360])
+
+    def _on_magnet_toggled(self, checked: bool):
+        if checked and self.panel.is_detached:
+            self._sync_detached_geometry()
+
+    def _sync_detached_geometry(self):
+        if not self.panel.is_detached or not self.panel.magnet_chk.isChecked():
+            return
+        g = self.geometry()
+        self.detached_win.move(g.x() + g.width() + 8, g.y())
+        self.detached_win.resize(self.detached_win.width(), g.height())
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self._sync_detached_geometry()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_detached_geometry()
+
+    def set_always_on_top(self, on_top: bool):
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, on_top)
+        self.show()
+        self.detached_win.setWindowFlag(Qt.WindowStaysOnTopHint, on_top)
+        if self.panel.is_detached:
+            self.detached_win.show()
+
+    def toggle_theme(self):
+        cur = self.config.get("theme", "light")
+        nxt = "dark" if cur == "light" else "light"
+        self.config["theme"] = nxt
+        nico_api.save_config(self.config)
+        self.apply_theme(nxt)
+
+    def apply_theme(self, theme: str):
+        app = QApplication.instance()
+        self.panel.set_theme_icon(theme)
+        if theme == "dark":
+            app.setStyleSheet("""
+                QWidget { background-color: #1e1f22; color: #e6e6e6; }
+                QLineEdit, QTextBrowser, QListWidget, QComboBox, QScrollArea {
+                    background-color: #2b2d31; color: #f2f3f5; border: 1px solid #3f4147; border-radius: 4px;
+                }
+                QListWidget::item:selected { background-color: #3a5a8c; color: #ffffff; }
+                QPushButton {
+                    background-color: #313338; color: #f2f3f5; border: 1px solid #4e5058; border-radius: 4px; padding: 4px 8px;
+                }
+                QPushButton:hover { background-color: #404249; }
+                QPushButton:checked { background-color: #3a5a8c; border-color: #5b84c4; }
+                QTabWidget::pane { border: 1px solid #3f4147; }
+                QTabBar::tab { background-color: #2b2d31; color: #b5bac1; padding: 5px 8px; border: 1px solid #3f4147; }
+                QTabBar::tab:selected { background-color: #383a40; color: #ffffff; border-bottom: 2px solid #5b84c4; }
+            """)
+        else:
+            app.setStyleSheet("""
+                QPushButton:checked { background-color: #d0e4ff; border: 1px solid #4a90e2; border-radius: 4px; }
+            """)
+
+    def toggle_maximize(self):
+        if self.is_fullscreen_mode:
+            self.exit_video_fullscreen()
+            return
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def toggle_panel_visible(self, visible: bool):
+        if not self.panel.is_detached:
+            self.panel.setVisible(visible)
+
+    def toggle_video_fullscreen(self):
+        if self.is_fullscreen_mode:
+            self.exit_video_fullscreen()
+        else:
+            self.is_fullscreen_mode = True
+            self._was_maximized_before_fs = self.isMaximized()
+            self.top_bar_widget.hide()
+            self.ctrl_bar_widget.hide()
+            if not self.panel.is_detached:
+                self.panel.hide()
+            self.centralWidget().layout().setContentsMargins(0, 0, 0, 0)
+            self.showFullScreen()
+            QTimer.singleShot(80, self._position_fs_overlay)
+
+    def _position_fs_overlay(self):
+        if not self.is_fullscreen_mode:
+            return
+        scr = self.screen().geometry()
+        self.fs_overlay.move(scr.right() - self.fs_overlay.width() - 18, scr.top() + 18)
+        self.fs_overlay.show()
+        self.fs_overlay.raise_()
+
+    def exit_video_fullscreen(self):
+        if not self.is_fullscreen_mode:
+            return
+        self.is_fullscreen_mode = False
+        self.fs_overlay.hide()
+        self.centralWidget().layout().setContentsMargins(6, 6, 6, 6)
+        self.top_bar_widget.show()
+        self.ctrl_bar_widget.show()
+        if not self.panel.is_detached:
+            self.panel.setVisible(self.panel_toggle_btn.isChecked())
+        if self._was_maximized_before_fs:
+            self.showMaximized()
+        else:
+            self.showNormal()
+
+    # --- 動画読込・再生・保存 ---
+    def load_video(self, target: str):
+        url = nico_api.normalize_url(target)
+        if not url:
+            return
+        self.url_input.setText(url)
+        self.current_url = url
+        self.play_btn.setEnabled(False)
+        self.play_btn.setText("読込中...")
+        self._apply_mpv_ytdl_options()
+
+        def worker():
+            try:
+                detail, comments = nico_api.fetch_video_detail_and_comments(url)
+                nico_api.build_ass_file(comments, self.ass_path)
+                self.signals.video_loaded.emit(detail, url, self.ass_path, comments)
+            except Exception as e:
+                self.signals.error.emit(str(e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_mpv_log(self, level, component, message):
+        if level in ("fatal", "error", "warn"):
+            print(f"[mpv:{level}] {component}: {message.strip()}")
+
+    def _resume_at(self, sec: float):
+        if not self.current_url:
+            return
+        self.player.play(self.current_url)
+        self.player.pause = False
+
+        def seek_worker():
+            try:
+                self.player.wait_until_playing()
+                self.player.sid = 1
+                self.player.seek(sec, reference="absolute")
+            except Exception:
+                pass
+
+        threading.Thread(target=seek_worker, daemon=True).start()
+
+    def on_video_loaded(self, detail: dict, url: str, ass_path: str, comments: list):
+        self.play_btn.setEnabled(True)
+        self.play_btn.setText("▶ 読込・再生")
+        self.setWindowTitle(f"{detail.get('title', '')} - ニコ動プレイヤー")
+
+        self.panel.set_video_detail(detail)
+        self.panel.set_comments(comments)
+        self.panel.switch_to_comment_tab()
+
+        self.current_pos = None
+        self._retry_count = 0
+        self.duration_sec = float(detail.get("duration") or 0.0)
+        if self.duration_sec > 0:
+            dm, ds = divmod(int(self.duration_sec), 60)
+            self.time_label.setText(f"00:00 / {dm:02d}:{ds:02d}")
+
+        self.player["sub-files"] = [ass_path]
+        self.player.sub_visibility = self.danmaku_btn.isChecked()
+        self.player.play(url)
+        self.player.pause = False
+
+        def select_sub():
+            try:
+                self.player.wait_until_playing()
+                self.player.sid = 1
+            except Exception:
+                pass
+
+        threading.Thread(target=select_sub, daemon=True).start()
+
+    def on_error(self, msg: str):
+        self.play_btn.setEnabled(True)
+        self.play_btn.setText("▶ 読込・再生")
+        self.dl_btn.setEnabled(True)
+        self.dl_btn.setText("⬇ 保存")
+        QMessageBox.warning(self, "エラー", msg)
+
+    def download_video(self):
+        url = nico_api.normalize_url(self.url_input.text()) or self.current_url
+        if not url:
+            return
+        os.makedirs(nico_api.DOWNLOAD_DIR, exist_ok=True)
+        self.dl_btn.setEnabled(False)
+        self.dl_btn.setText("保存中...")
+
+        def worker():
+            try:
+                opts = {
+                    "outtmpl": os.path.join(nico_api.DOWNLOAD_DIR, "%(title)s [%(id)s].%(ext)s"),
+                    "format": "bestvideo+bestaudio/best",
+                    "merge_output_format": "mp4",
+                    "quiet": True,
+                }
+                if os.path.exists(nico_api.COOKIES_TXT_PATH):
+                    opts["cookiefile"] = nico_api.COOKIES_TXT_PATH
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.download([url])
+                self.signals.download_done.emit(nico_api.DOWNLOAD_DIR)
+            except Exception as e:
+                self.signals.error.emit(f"保存エラー: {e}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_download_done(self, save_dir: str):
+        self.dl_btn.setEnabled(True)
+        self.dl_btn.setText("⬇ 保存")
+        QMessageBox.information(self, "保存完了", f"動画を保存したよ！\n{save_dir}")
+
+    def sync_tick(self):
+        dur = self.duration_sec or 0.0
+        try:
+            if not dur:
+                dur = self.player.duration or 0.0
+        except Exception:
+            pass
+        pos = None
+        for prop in ("time_pos", "playback_time"):
+            try:
+                val = getattr(self.player, prop)
+                if val is not None:
+                    pos = float(val)
+                    break
+            except Exception:
+                pass
+        if pos is None:
+            pos = self.current_pos
+        if pos is None and dur > 0:
+            try:
+                pct = self.player.percent_pos
+                if pct is not None:
+                    pos = (float(pct) / 100.0) * dur
+            except Exception:
+                pass
+        if pos is None:
+            return
+        self.panel.highlight_comment_at(pos)
+        pm, ps = divmod(int(pos), 60)
+        if dur and dur > 0:
+            if not self.is_seeking:
+                self.seek_slider.setValue(int(min(1.0, pos / dur) * 1000))
+            dm, ds = divmod(int(dur), 60)
+            self.time_label.setText(f"{pm:02d}:{ps:02d} / {dm:02d}:{ds:02d}")
+        else:
+            self.time_label.setText(f"{pm:02d}:{ps:02d} / --:--")
+
+    def toggle_pause(self):
+        self.player.pause = not bool(self.player.pause)
+
+    def toggle_danmaku(self, checked: bool):
+        self.player.sub_visibility = checked
+        self.danmaku_btn.setText("💬" if checked else "🚫")
+
+    def change_volume(self, val: int):
+        self.player.volume = val
+
+    def seek_to(self, sec: float):
+        self.player.seek(sec, reference="absolute")
+
+    def seek_relative(self, delta: float):
+        self.player.seek(delta, reference="relative")
+
+    def on_seek_start(self):
+        self.is_seeking = True
+
+    def on_seek_end(self):
+        self.is_seeking = False
+        dur = self.player.duration or self.duration_sec
+        if dur and dur > 0:
+            target = (self.seek_slider.value() / 1000.0) * dur
+            self.player.seek(target, reference="absolute")
+
+    def closeEvent(self, event):
+        self.timer.stop()
+        try:
+            self.fs_overlay.hide()
+            self.detached_win.hide()
+            self.player.terminate()
+        except Exception:
+            pass
+        event.accept()
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    win = NicoPlayerWindow()
+    win.show()
+    sys.exit(app.exec())
