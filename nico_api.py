@@ -530,9 +530,19 @@ def fetch_user_videos(user_id: str, page: int = 1):
     return total, items
 
 
-def fetch_mylist_videos(mylist_id: str):
+def fetch_mylist_videos(mylist_id: str, page: int = 1):
+    """公開マイリストの動画を 100 件ずつ取得する
+
+    戻り値: (name, total, has_next, items)
+    - total: マイリストの総件数（API の totalItemCount。無ければ取得できた件数から推定）
+    - has_next: 次のページがあるか（API の hasNext。無ければ total から判定）
+    """
+    try:
+        page = max(1, int(page))
+    except (TypeError, ValueError):
+        page = 1
     sess = make_requests_session()
-    url = f"https://nvapi.nicovideo.jp/v2/mylists/{mylist_id}?pageSize=100&page=1"
+    url = f"https://nvapi.nicovideo.jp/v2/mylists/{mylist_id}?pageSize=100&page={page}"
     res = sess.get(url, headers={"X-Frontend-Id": "6", "X-Frontend-Version": "0"}, timeout=15)
     res.raise_for_status()
     ml = res.json().get("data", {}).get("mylist", {})
@@ -550,4 +560,18 @@ def fetch_mylist_videos(mylist_id: str):
             "date": (v.get("registeredAt") or "")[:10],
             "thumb": th.get("middleUrl") or th.get("url") or "",
         })
-    return ml.get("name", f"mylist/{mylist_id}"), items
+
+    total_raw = ml.get("totalItemCount")
+    try:
+        total = int(total_raw) if total_raw is not None else 0
+    except (TypeError, ValueError):
+        total = 0
+    if total <= 0:
+        # 総件数が返らない環境向けのフォールバック（このページまでの件数）
+        total = (page - 1) * 100 + len(items)
+
+    has_next = ml.get("hasNext")
+    if has_next is None:
+        has_next = page * 100 < total
+
+    return ml.get("name", f"mylist/{mylist_id}"), total, bool(has_next), items

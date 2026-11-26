@@ -18,7 +18,7 @@ import nico_api
 class PanelSignals(QObject):
     home_loaded = Signal(list)
     history_loaded = Signal(list)
-    search_loaded = Signal(int, list, str)
+    search_loaded = Signal(int, list, str, bool)
     thumb_ready = Signal(object, str, bytes)
     error = Signal(str)
 
@@ -610,26 +610,27 @@ class SidePanelWidget(QWidget):
             try:
                 if mode == "user":
                     total, items = nico_api.fetch_user_videos(query, page)
+                    has_next = (page * 50 < total) if total else (len(items) >= 50)
                     label = f"投稿者の動画 全{total:,}件（{page}ページ目）"
                 elif mode == "mylist":
-                    name, items = nico_api.fetch_mylist_videos(query)
-                    total = len(items)
-                    label = f"マイリスト「{name}」 {total:,}件"
+                    name, total, has_next, items = nico_api.fetch_mylist_videos(query, page)
+                    label = f"マイリスト「{name}」 全{total:,}件（{page}ページ目）"
                 else:
                     total, items = nico_api.search_videos(query, is_tag=(mode == "tag"), sort_key=sort_key, page=page)
+                    has_next = (page * 100 < total) if total else (len(items) >= 100)
                     label = f"「{query}」 全{total:,}件（{page}ページ目）"
-                self.signals.search_loaded.emit(total, items, label)
+                self.signals.search_loaded.emit(total, items, label, bool(has_next))
             except Exception as e:
                 self.signals.error.emit(f"検索エラー: {e}")
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_search_loaded(self, total: int, items: list, label: str):
+    def _on_search_loaded(self, total: int, items: list, label: str, has_next: bool = True):
         self.search_total = total
         self.search_status.setText(label)
         self.page_lbl.setText(f"{self.search_page}ページ")
         self.prev_btn.setEnabled(self.search_page > 1)
-        self.next_btn.setEnabled(len(items) >= 50)
+        self.next_btn.setEnabled(bool(has_next))
 
         self.search_list.clear()
         for v in items:
