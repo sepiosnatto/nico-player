@@ -19,7 +19,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLineEdit, QPushButton, QSlider, QLabel, QSplitter, QMessageBox,
-    QDialog, QMenu, QToolButton
+    QDialog, QCheckBox, QSpinBox, QGroupBox
 )
 from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -230,6 +230,183 @@ class LoginDialog(QDialog):
         self.finish_login()
 
 
+class SettingsDialog(QDialog):
+    """⚙ 設定: ログイン・最前面・文字サイズ・テーマを1つの窓にまとめる
+
+    アプリ本体（NicoPlayerWindow）の状態をそのまま読み書きするだけの
+    窓なので、各操作は host（本体）側のメソッドを呼びに行く。
+    """
+
+    def __init__(self, host):
+        super().__init__(host)
+        self.host = host
+        self.setWindowTitle("⚙ 設定")
+        self.setMinimumWidth(440)
+        self.setModal(False)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
+
+        # --- 1. アカウント ---
+        acc_box = QGroupBox("アカウント")
+        acc_lay = QVBoxLayout(acc_box)
+        acc_lay.setSpacing(6)
+        self.account_lbl = QLabel("🔑 未ログイン")
+        self.account_lbl.setStyleSheet("font-weight: bold; font-size: 14px;")
+        self.login_btn = QPushButton("ログイン画面を開く")
+        self.login_btn.setCursor(Qt.PointingHandCursor)
+        self.login_btn.setToolTip(
+            "ニコニコ動画のログイン画面を開くよ\n"
+            "（ログイン後、✕で閉じればプレミアム画質や履歴がすぐ使えるようになる）"
+        )
+        self.login_btn.clicked.connect(self.host.open_login_dialog)
+        acc_lay.addWidget(self.account_lbl)
+        acc_lay.addWidget(self.login_btn)
+        root.addWidget(acc_box)
+
+        # --- 2. ウィンドウ ---
+        win_box = QGroupBox("ウィンドウ")
+        win_lay = QVBoxLayout(win_box)
+        self.ontop_chk = QCheckBox("📌 常に最前面に固定する")
+        self.ontop_chk.setToolTip("ほかのソフトを使っていても、この窓（分離したパネルも）を一番前に出す")
+        self.ontop_chk.toggled.connect(self.host.set_always_on_top)
+        win_lay.addWidget(self.ontop_chk)
+        root.addWidget(win_box)
+
+        # --- 3. コメント文字サイズ ---
+        size_box = QGroupBox("コメント文字サイズ")
+        s_lay = QVBoxLayout(size_box)
+        s_lay.setSpacing(8)
+
+        row1 = QHBoxLayout()
+        row1.addWidget(QLabel("コメント欄の文字サイズ:"))
+        row1.addStretch(1)
+        self.font_spin = QSpinBox()
+        self.font_spin.setRange(10, 24)
+        self.font_spin.setSingleStep(1)
+        self.font_spin.setSuffix(" pt")
+        self.font_spin.setFixedWidth(86)
+        self.font_spin.setValue(getattr(host, "comment_font_size", 13))
+        self.font_spin.valueChanged.connect(self._on_font_changed)
+        row1.addWidget(self.font_spin)
+        s_lay.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("動画上の弾幕サイズ:"))
+        row2.addStretch(1)
+        s_lay.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        # 10%刻みにするため、スライダーは 7〜15（=70%〜150%）で持つ
+        self.scale_slider = QSlider(Qt.Horizontal)
+        self.scale_slider.setRange(7, 15)
+        self.scale_slider.setSingleStep(1)
+        self.scale_slider.setPageStep(1)
+        self.scale_slider.setTickPosition(QSlider.TicksBelow)
+        self.scale_slider.setTickInterval(1)
+        try:
+            self.scale_slider.setValue(int(round(host.danmaku_scale * 10)))
+        except Exception:
+            self.scale_slider.setValue(10)
+        self.scale_slider.valueChanged.connect(self._on_scale_changed)
+        self.scale_lbl = QLabel(f"{self.scale_slider.value() * 10}%")
+        self.scale_lbl.setFixedWidth(48)
+        self.scale_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row3.addWidget(self.scale_slider, 1)
+        row3.addWidget(self.scale_lbl)
+        s_lay.addLayout(row3)
+        root.addWidget(size_box)
+
+        # --- 4. テーマ ---
+        theme_box = QGroupBox("テーマ")
+        t_lay = QVBoxLayout(theme_box)
+        t_lay.setSpacing(6)
+        self.theme_state_lbl = QLabel("現在: ☀ ライト")
+        t_lay.addWidget(self.theme_state_lbl)
+        t_row = QHBoxLayout()
+        self.light_btn = QPushButton("☀ ライト")
+        self.dark_btn = QPushButton("🌙 ダーク")
+        for b in (self.light_btn, self.dark_btn):
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedHeight(28)
+        self.light_btn.clicked.connect(lambda: self.host.set_theme("light"))
+        self.dark_btn.clicked.connect(lambda: self.host.set_theme("dark"))
+        t_row.addWidget(self.light_btn)
+        t_row.addWidget(self.dark_btn)
+        t_lay.addLayout(t_row)
+        root.addWidget(theme_box)
+
+        root.addStretch(1)
+        close_row = QHBoxLayout()
+        close_row.addStretch(1)
+        self.close_btn = QPushButton("閉じる")
+        self.close_btn.setFixedHeight(28)
+        self.close_btn.setCursor(Qt.PointingHandCursor)
+        self.close_btn.clicked.connect(self.hide)
+        close_row.addWidget(self.close_btn)
+        root.addLayout(close_row)
+
+        self.sync_from_host()
+
+    # --- 本体の状態を窓へ反映 ---
+    def sync_from_host(self):
+        self.update_account(getattr(self.host, "_login_status", ""))
+        self.update_theme(self.host.config.get("theme", "light"))
+        try:
+            self.font_spin.blockSignals(True)
+            self.font_spin.setValue(getattr(self.host, "comment_font_size", 13))
+            self.font_spin.blockSignals(False)
+            self.scale_slider.blockSignals(True)
+            self.scale_slider.setValue(max(7, min(15, int(round(self.host.danmaku_scale * 10)))))
+            self.scale_slider.blockSignals(False)
+            self.scale_lbl.setText(f"{self.scale_slider.value() * 10}%")
+        except Exception:
+            pass
+        self.ontop_chk.blockSignals(True)
+        self.ontop_chk.setChecked(bool(getattr(self.host, "_on_top", False)))
+        self.ontop_chk.blockSignals(False)
+
+    def update_account(self, status: str):
+        if status == "premium":
+            self.account_lbl.setText("👑 プレミアム会員")
+            self.account_lbl.setToolTip("プレミアム会員でログイン中（高画質・履歴などが使える）")
+        elif status == "normal":
+            self.account_lbl.setText("🟢 一般会員")
+            self.account_lbl.setToolTip("一般会員でログイン中")
+        elif not status:
+            self.account_lbl.setText("… ログイン状態を確認中...")
+            self.account_lbl.setToolTip("")
+        else:
+            self.account_lbl.setText("🔑 未ログイン")
+            self.account_lbl.setToolTip("ログインするとプレミアム画質・履歴・フォロー新着が使えるよ")
+
+    def update_theme(self, theme: str):
+        dark = theme == "dark"
+        self.theme_state_lbl.setText("現在: 🌙 ダーク" if dark else "現在: ☀ ライト")
+        self.light_btn.blockSignals(True)
+        self.dark_btn.blockSignals(True)
+        self.light_btn.setChecked(not dark)
+        self.dark_btn.setChecked(dark)
+        self.light_btn.blockSignals(False)
+        self.dark_btn.blockSignals(False)
+
+    # --- 操作 ---
+    def _on_font_changed(self, value: int):
+        self.host.set_comment_font_size(value)
+
+    def _on_scale_changed(self, value: int):
+        pct = int(value) * 10
+        self.scale_lbl.setText(f"{pct}%")
+        self.host.set_danmaku_scale(pct)
+
+    def closeEvent(self, event):
+        # ✕ で閉じても破棄せず隠すだけ（次に開くとき同じ窓を使い回す）
+        event.ignore()
+        self.hide()
+
+
 class NicoPlayerWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -267,6 +444,12 @@ class NicoPlayerWindow(QMainWindow):
         self._video_dry_since = None
         self._video_retry_count = 0
         self.config = nico_api.load_config()
+        # コメント欄の文字サイズ（⚙ 設定で変更。未保存なら 13pt）
+        try:
+            self.comment_font_size = int(self.config.get("comment_font_size", 13))
+        except (TypeError, ValueError):
+            self.comment_font_size = 13
+        self.comment_font_size = max(10, min(24, self.comment_font_size))
         self.ass_path = os.path.join(BASE_DIR, "_danmaku_temp.ass")
         # 実際に mpv へ渡している ASS（一時キャッシュ再生中はキャッシュ側を指す）
         self._play_ass_path = self.ass_path
@@ -277,9 +460,13 @@ class NicoPlayerWindow(QMainWindow):
         self._playing_local = False
         self._cache_busy = False
         self._cache_token = 0
-        # ⚙ メニュー（ログイン状態・保存中・テーマ）の表示用状態
+        # ⚙ 設定（ログイン・最前面・文字サイズ・テーマ）の表示用状態
         self._login_status = ""
         self._downloading = False
+        self._on_top = False
+        self.settings_dlg = None
+        # いま再生中の動画のコメント（弾幕サイズ変更で作り直すために保持）
+        self.current_comments = []
 
         # WebEngine 永続プロファイル & Cookie キャプチャ
         self.web_profile = QWebEngineProfile("nico_profile", self)
@@ -319,6 +506,13 @@ class NicoPlayerWindow(QMainWindow):
         )
         self.cache_play_btn.clicked.connect(self.play_cached_video)
 
+        # ⬇ 動画を保存: 上部バーにアイコンだけで置く（保存中は無効化＋…表示）
+        self.save_btn = QPushButton("⬇")
+        self.save_btn.setToolTip("動画を保存 (MP4)")
+        self.save_btn.setFixedWidth(36)
+        self.save_btn.setCursor(Qt.PointingHandCursor)
+        self.save_btn.clicked.connect(self.download_video)
+
         self.danmaku_btn = QPushButton("💬")
         self.danmaku_btn.setFixedWidth(36)
         self.danmaku_btn.setCheckable(True)
@@ -332,35 +526,27 @@ class NicoPlayerWindow(QMainWindow):
         self.vol_slider.setFixedWidth(90)
         self.vol_slider.valueChanged.connect(self.change_volume)
 
-        # ⚙ メニュー: サブ機能（ログイン・保存・テーマ）をここに集約する
-        self.menu = QMenu(self)
-        self.login_action = self.menu.addAction("🔑 ログイン...")
-        self.login_action.triggered.connect(lambda: self.open_login_dialog())
-        self.save_action = self.menu.addAction("⬇ 動画を保存 (MP4)")
-        self.save_action.triggered.connect(lambda: self.download_video())
-        self.menu.addSeparator()
-        self.theme_action = self.menu.addAction("🌙 ダークテーマにする")
-        self.theme_action.triggered.connect(lambda: self.toggle_theme())
+        # ⚙ 設定: アカウント・最前面・文字サイズ・テーマを、
+        # ドロップダウンメニューではなく専用の別ウィンドウにまとめる
+        self.settings_btn = QPushButton("⚙")
+        self.settings_btn.setToolTip("設定を開く（アカウント・最前面・文字サイズ・テーマ）")
+        self.settings_btn.setFixedWidth(34)
+        self.settings_btn.setCursor(Qt.PointingHandCursor)
+        self.settings_btn.clicked.connect(self.open_settings)
 
-        self.menu_btn = QToolButton()
-        self.menu_btn.setText("⚙")
-        self.menu_btn.setToolTip("その他の機能（ログイン・保存・テーマ）")
-        self.menu_btn.setMenu(self.menu)
-        self.menu_btn.setPopupMode(QToolButton.InstantPopup)
-        self.menu_btn.setFixedWidth(34)
-        self.menu_btn.setCursor(Qt.PointingHandCursor)
-
-        for b in (self.play_btn, self.cache_play_btn, self.danmaku_btn, self.menu_btn):
+        for b in (self.play_btn, self.cache_play_btn, self.save_btn,
+                  self.danmaku_btn, self.settings_btn):
             b.setFixedHeight(28)
             b.setCursor(Qt.PointingHandCursor)
 
         top_bar.addWidget(self.url_input, 1)
         top_bar.addWidget(self.play_btn)
         top_bar.addWidget(self.cache_play_btn)
+        top_bar.addWidget(self.save_btn)
         top_bar.addWidget(self.danmaku_btn)
         top_bar.addWidget(QLabel("🔊"))
         top_bar.addWidget(self.vol_slider)
-        top_bar.addWidget(self.menu_btn)
+        top_bar.addWidget(self.settings_btn)
         root.addWidget(self.top_bar_widget)
 
         # 中央スプリッター（左: 動画、右: 4タブパネル）
@@ -379,7 +565,6 @@ class NicoPlayerWindow(QMainWindow):
         self.panel.seek_requested.connect(self.seek_to)
         self.panel.detach_toggled.connect(self.set_panel_detached)
         self.panel.magnet_toggled.connect(self._on_magnet_toggled)
-        self.panel.on_top_toggled.connect(self.set_always_on_top)
         self.panel.maximize_toggled.connect(self.toggle_maximize)
 
         self.detached_win = DetachedPanelWindow()
@@ -525,8 +710,9 @@ class NicoPlayerWindow(QMainWindow):
         self.timer.timeout.connect(self.sync_tick)
         self.timer.start(200)
 
-        # 起動時ログイン状態チェック & テーマ適用
+        # 起動時ログイン状態チェック & テーマ適用 & 保存済みの文字サイズを適用
         self.apply_theme(self.config.get("theme", "light"))
+        self.panel.set_comment_font_size(self.comment_font_size)
         QTimer.singleShot(800, self.refresh_login_status)
         # 前回の一時キャッシュが残っていたら掃除する（24時間より古いものだけ）
         threading.Thread(target=self._cleanup_old_cache, daemon=True).start()
@@ -566,28 +752,101 @@ class NicoPlayerWindow(QMainWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def on_login_checked(self, status: str):
-        # ログイン状態は上部の ⚙ メニューに出す
+        # ログイン状態は ⚙ 設定ウィンドウに出す
         self._login_status = status
-        self._update_login_action()
+        if self.settings_dlg is not None:
+            self.settings_dlg.update_account(status)
 
-    def _update_login_action(self):
-        status = getattr(self, "_login_status", "")
-        if status == "premium":
-            self.login_action.setText("👑 プレミアム（アカウント変更）")
-            self.login_action.setToolTip("プレミアム会員でログイン中。押すとログイン画面を開くよ")
-        elif status == "normal":
-            self.login_action.setText("🟢 一般（アカウント変更）")
-            self.login_action.setToolTip("一般会員でログイン中。押すとログイン画面を開くよ")
-        else:
-            self.login_action.setText("🔑 ログイン...")
-            self.login_action.setToolTip("ニコニコ動画にログインする（プレミアムで高画質）")
+    def open_settings(self):
+        """⚙ ボタン: 専用の設定ウィンドウを開く（既にあれば前面に出す）"""
+        if self.settings_dlg is None:
+            self.settings_dlg = SettingsDialog(self)
+        self.settings_dlg.sync_from_host()
+        self.settings_dlg.show()
+        self.settings_dlg.raise_()
+        self.settings_dlg.activateWindow()
 
-    def _update_theme_action(self, theme: str = ""):
-        cur = theme or self.config.get("theme", "light")
-        if cur == "dark":
-            self.theme_action.setText("☀ ライトテーマにする")
-        else:
-            self.theme_action.setText("🌙 ダークテーマにする")
+    # --- コメント文字サイズ ---
+    @property
+    def danmaku_scale(self) -> float:
+        """nico_config.json の danmaku_scale（弾幕の文字サイズ倍率）を安全に読む"""
+        raw = self.config.get("danmaku_scale", 1.0)
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            val = 1.0
+        # 昔の形式で「100」のようなパーセントが入っていた場合も受け付ける
+        if val > 3.0:
+            val = val / 100.0
+        return max(0.5, min(2.0, val))
+
+    def set_comment_font_size(self, pt: int):
+        """パネルのコメント欄の文字サイズを即反映して設定に保存する"""
+        try:
+            pt = int(pt)
+        except (TypeError, ValueError):
+            return
+        pt = max(10, min(24, pt))
+        self.comment_font_size = pt
+        self.panel.set_comment_font_size(pt)
+        self.config["comment_font_size"] = pt
+        nico_api.save_config(self.config)
+
+    def set_danmaku_scale(self, percent: int):
+        """動画上の弾幕サイズ（%）を保存し、再生中の動画へも即反映する"""
+        try:
+            percent = int(percent)
+        except (TypeError, ValueError):
+            return
+        percent = max(50, min(200, percent))
+        self.config["danmaku_scale"] = round(percent / 100.0, 2)
+        nico_api.save_config(self.config)
+        self._regenerate_danmaku()
+
+    def _regenerate_danmaku(self):
+        """今のコメントで ASS を作り直し、再生中の動画へもすぐ反映する"""
+        comments = self.current_comments or []
+        path = self._play_ass_path
+        if not comments or not path:
+            return
+        tmp = path + ".tmp"
+        try:
+            nico_api.build_ass_file(comments, tmp, font_scale=self.danmaku_scale)
+            os.replace(tmp, path)
+        except Exception as e:
+            _log(f"[danmaku] 弾幕の作り直しに失敗: {e}")
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            return
+        self._reload_sub_titles()
+
+    def _reload_sub_titles(self):
+        """mpv に ASS を読み直させる（sub-reload が使えなければ sub-files 再設定）"""
+        for call in (
+            lambda: self.player.command("sub-reload"),
+            lambda: self.player.sub_reload(),
+        ):
+            try:
+                call()
+                return
+            except Exception:
+                continue
+        try:
+            self.player["sub-files"] = [self._play_ass_path]
+            self.player.sub_visibility = self.danmaku_btn.isChecked()
+            self.player.sid = 1
+        except Exception:
+            pass
+
+    def set_theme(self, theme: str):
+        """テーマを指定して切替（設定にも保存し、設定ウィンドウにも反映）"""
+        theme = "dark" if theme == "dark" else "light"
+        self.config["theme"] = theme
+        nico_api.save_config(self.config)
+        self.apply_theme(theme)
 
     def open_login_dialog(self):
         # exec() のネストイベントループと WebEngine の破棄が競合してアプリが落ちるため、
@@ -642,18 +901,21 @@ class NicoPlayerWindow(QMainWindow):
         self._sync_detached_geometry()
 
     def set_always_on_top(self, on_top: bool):
-        self.setWindowFlag(Qt.WindowStaysOnTopHint, on_top)
+        self._on_top = bool(on_top)
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, self._on_top)
         self.show()
-        self.detached_win.setWindowFlag(Qt.WindowStaysOnTopHint, on_top)
+        self.detached_win.setWindowFlag(Qt.WindowStaysOnTopHint, self._on_top)
         if self.panel.is_detached:
             self.detached_win.show()
+        # フラグ変更で設定ウィンドウが隠れることがあるので前面へ戻す
+        if self.settings_dlg is not None and self.settings_dlg.isVisible():
+            self.settings_dlg.show()
+            self.settings_dlg.raise_()
+            self.settings_dlg.activateWindow()
 
     def toggle_theme(self):
         cur = self.config.get("theme", "light")
-        nxt = "dark" if cur == "light" else "light"
-        self.config["theme"] = nxt
-        nico_api.save_config(self.config)
-        self.apply_theme(nxt)
+        self.set_theme("dark" if cur == "light" else "light")
 
     def apply_theme(self, theme: str):
         app = QApplication.instance()
@@ -661,9 +923,15 @@ class NicoPlayerWindow(QMainWindow):
         if theme == "dark":
             app.setStyleSheet("""
                 QWidget { background-color: #1e1f22; color: #e6e6e6; }
-                QLineEdit, QTextBrowser, QListWidget, QComboBox, QScrollArea {
+                QLineEdit, QTextBrowser, QListWidget, QComboBox, QSpinBox, QScrollArea {
                     background-color: #2b2d31; color: #f2f3f5; border: 1px solid #3f4147; border-radius: 4px;
                 }
+                QGroupBox {
+                    border: 1px solid #3f4147; border-radius: 6px; margin-top: 8px; padding-top: 6px;
+                }
+                QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #b5bac1; }
+                QCheckBox { color: #e6e6e6; }
+                QDialog { background-color: #1e1f22; }
                 QListWidget::item:selected { background-color: #3a5a8c; color: #ffffff; }
                 QPushButton {
                     background-color: #313338; color: #f2f3f5; border: 1px solid #4e5058;
@@ -673,18 +941,6 @@ class NicoPlayerWindow(QMainWindow):
                 QPushButton:pressed { background-color: #2a2c31; }
                 QPushButton:checked { background-color: #3a5a8c; border-color: #5b84c4; }
                 QPushButton:disabled { color: #7a7d85; border-color: #3a3c42; }
-                QToolButton {
-                    background-color: #313338; color: #f2f3f5; border: 1px solid #4e5058;
-                    border-radius: 4px; padding: 4px 8px;
-                }
-                QToolButton:hover { background-color: #404249; }
-                QToolButton:pressed { background-color: #2a2c31; }
-                QToolButton::menu-indicator { image: none; width: 0px; }
-                QMenu { background-color: #2b2d31; color: #f2f3f5; border: 1px solid #3f4147; padding: 4px; }
-                QMenu::item { padding: 6px 18px; border-radius: 4px; }
-                QMenu::item:selected { background-color: #3a5a8c; color: #ffffff; }
-                QMenu::item:disabled { color: #7a7d85; }
-                QMenu::separator { height: 1px; background: #3f4147; margin: 4px 8px; }
                 QSlider::groove:horizontal { height: 4px; background: #3f4147; border-radius: 2px; }
                 QSlider::sub-page:horizontal { background: #5b84c4; border-radius: 2px; }
                 QSlider::handle:horizontal {
@@ -705,25 +961,21 @@ class NicoPlayerWindow(QMainWindow):
                 QPushButton:pressed { background-color: #e1e4e9; }
                 QPushButton:checked { background-color: #d0e4ff; border: 1px solid #4a90e2; }
                 QPushButton:disabled { color: #9aa0a6; }
-                QToolButton {
-                    border: 1px solid #c8ccd2; border-radius: 4px;
-                    background-color: #f7f8fa; padding: 4px 8px;
-                }
-                QToolButton:hover { background-color: #eceff3; }
-                QToolButton:pressed { background-color: #e1e4e9; }
-                QToolButton::menu-indicator { image: none; width: 0px; }
-                QMenu { background-color: #ffffff; color: #1f2328; border: 1px solid #c8ccd2; padding: 4px; }
-                QMenu::item { padding: 6px 18px; border-radius: 4px; }
-                QMenu::item:selected { background-color: #d0e4ff; color: #1f2328; }
-                QMenu::item:disabled { color: #9aa0a6; }
-                QMenu::separator { height: 1px; background: #dcdfe4; margin: 4px 8px; }
                 QSlider::groove:horizontal { height: 4px; background: #dcdfe4; border-radius: 2px; }
                 QSlider::sub-page:horizontal { background: #4a90e2; border-radius: 2px; }
                 QSlider::handle:horizontal {
                     background: #ffffff; border: 1px solid #9aa0a6; width: 12px; margin: -5px 0; border-radius: 6px;
                 }
+                QGroupBox {
+                    border: 1px solid #d4d8de; border-radius: 6px; margin-top: 8px; padding-top: 6px;
+                }
+                QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #4a4f57; }
             """)
-        self._update_theme_action(theme)
+        # QSS を貼り直すとウィジェットのフォントが初期化されることがあるので、
+        # 設定中のコメント文字サイズを掛け直す（テーマ切替でサイズが戻らないように）
+        self.panel.set_comment_font_size(self.comment_font_size)
+        if self.settings_dlg is not None:
+            self.settings_dlg.update_theme(theme)
 
     def toggle_maximize(self):
         if self.is_fullscreen_mode:
@@ -805,7 +1057,7 @@ class NicoPlayerWindow(QMainWindow):
         def worker():
             try:
                 detail, comments = nico_api.fetch_video_detail_and_comments(url)
-                nico_api.build_ass_file(comments, self.ass_path)
+                nico_api.build_ass_file(comments, self.ass_path, font_scale=self.danmaku_scale)
                 self.signals.video_loaded.emit(detail, url, self.ass_path, comments)
             except Exception as e:
                 self.signals.error.emit(str(e))
@@ -890,6 +1142,7 @@ class NicoPlayerWindow(QMainWindow):
         # ストリーミング再生へ戻ったので、前の一時キャッシュは手放す
         self._playing_local = False
         self._play_ass_path = ass_path
+        self.current_comments = comments or []
         self._release_temp_cache(2.0)
 
         self.panel.set_video_detail(detail)
@@ -940,14 +1193,16 @@ class NicoPlayerWindow(QMainWindow):
         QMessageBox.warning(self, "エラー", msg)
 
     def _set_downloading(self, downloading: bool):
-        """⚙ メニューの「動画を保存」を保存中 / 通常に切り替える"""
+        """上部バーの「⬇ 動画を保存」を保存中 / 通常に切り替える"""
         self._downloading = downloading
         if downloading:
-            self.save_action.setEnabled(False)
-            self.save_action.setText("⬇ 保存中...（終わると通知するよ）")
+            self.save_btn.setEnabled(False)
+            self.save_btn.setText("…")
+            self.save_btn.setToolTip("保存中...（終わると通知するよ）")
         else:
-            self.save_action.setEnabled(True)
-            self.save_action.setText("⬇ 動画を保存 (MP4)")
+            self.save_btn.setEnabled(True)
+            self.save_btn.setText("⬇")
+            self.save_btn.setToolTip("動画を保存 (MP4)")
 
     def download_video(self):
         if self._downloading:
@@ -1175,7 +1430,7 @@ class NicoPlayerWindow(QMainWindow):
                     self.signals.cache_progress.emit("情報取得中...")
                     detail, comments = nico_api.fetch_video_detail_and_comments(url)
                     ass_path = os.path.join(cache_dir, f"{vid}_{int(time.time() * 1000)}.ass")
-                    nico_api.build_ass_file(comments, ass_path)
+                    nico_api.build_ass_file(comments, ass_path, font_scale=self.danmaku_scale)
                 self.signals.cache_ready.emit(
                     token, detail, url, local_path, ass_path, comments, resume_pos,
                     not same_video,
@@ -1226,6 +1481,7 @@ class NicoPlayerWindow(QMainWindow):
         if is_new:
             self._temp_ass_path = ass_path
             self._play_ass_path = ass_path
+            self.current_comments = comments or []
             self.current_url = url
             self.setWindowTitle(f"{detail.get('title', '')} - ニコ動プレイヤー")
             self.panel.set_video_detail(detail)

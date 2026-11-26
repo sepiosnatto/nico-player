@@ -42,7 +42,6 @@ class SidePanelWidget(QWidget):
     seek_requested = Signal(float)
     detach_toggled = Signal(bool)
     magnet_toggled = Signal(bool)
-    on_top_toggled = Signal(bool)
     maximize_toggled = Signal()
 
     def __init__(self, parent=None):
@@ -69,14 +68,16 @@ class SidePanelWidget(QWidget):
         self.last_highlighted_row = -1
         self.thumb_cache = {}
         self.thumb_pool = ThreadPoolExecutor(max_workers=4)
+        # コメント一覧の文字サイズ（⚙ 設定から変更できる。テーマ切替では変わらない）
+        self.comment_font_size = 13
 
         root = QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(4)
 
         # 最上段コントロールバー
-        # テーマ切替とログインはメイン窓の ⚙ メニューへ移したので、
-        # ここは「分離 / 追従 / 最前面」だけのスッキリした並びにする
+        # テーマ切替・ログイン・最前面はメイン窓の ⚙ 設定ウィンドウへ移したので、
+        # ここは「分離 / 追従」だけのスッキリした並びにする
         bar = QHBoxLayout()
         bar.setSpacing(4)
 
@@ -91,19 +92,13 @@ class SidePanelWidget(QWidget):
         self.magnet_chk.toggled.connect(self.magnet_toggled.emit)
         self.magnet_chk.setVisible(False)
 
-        self.ontop_btn = QPushButton("📌 最前面")
-        self.ontop_btn.setCheckable(True)
-        self.ontop_btn.setToolTip("常に最前面に固定")
-        self.ontop_btn.toggled.connect(self.on_top_toggled.emit)
-
-        for b in (self.detach_btn, self.magnet_chk, self.ontop_btn):
+        for b in (self.detach_btn, self.magnet_chk):
             b.setFixedHeight(26)
             b.setCursor(Qt.PointingHandCursor)
 
         bar.addWidget(self.detach_btn)
         bar.addWidget(self.magnet_chk)
         bar.addStretch(1)
-        bar.addWidget(self.ontop_btn)
         root.addLayout(bar)
 
         # 常設検索バー（どのタブからでもすぐ検索できる）
@@ -138,7 +133,7 @@ class SidePanelWidget(QWidget):
     def set_theme_icon(self, theme: str):
         """テーマに合わせて概要欄のリンク色を整える
 
-        テーマ切替ボタン自体はメイン窓の ⚙ メニューへ移管したので、
+        テーマ切替ボタン自体はメイン窓の ⚙ 設定ウィンドウへ移管したので、
         ここではパネル内でテーマ依存の見た目だけを更新する。
         """
         self._current_theme = theme
@@ -345,16 +340,40 @@ class SidePanelWidget(QWidget):
         self.sub_cmt_btn.setChecked(idx == 0)
         self.sub_info_btn.setChecked(idx == 1)
 
+    def set_comment_font_size(self, pt: int):
+        """コメント一覧の文字サイズを即座に変える（テーマ切替でもリセットされない）"""
+        try:
+            pt = int(pt)
+        except (TypeError, ValueError):
+            return
+        pt = max(8, min(32, pt))
+        self.comment_font_size = pt
+        font = self.comment_list.font()
+        font.setPointSize(pt)
+        self.comment_list.setFont(font)
+        for i in range(self.comment_list.count()):
+            item = self.comment_list.item(i)
+            if item is not None:
+                item.setFont(font)
+
+    def _comment_item_font(self):
+        """新しく追加するコメント行に使うフォント（設定中の文字サイズ）"""
+        font = self.comment_list.font()
+        font.setPointSize(self.comment_font_size)
+        return font
+
     def set_comments(self, comments: list):
         self.comment_list.clear()
         self.comment_times = [c["vposMs"] / 1000.0 for c in comments]
         self.last_highlighted_row = -1
         self.comment_count_lbl.setText(f"コメント: {len(comments):,}件（クリックで移動）")
+        font = self._comment_item_font()
         for c in comments:
             sec = c["vposMs"] // 1000
             mm, ss = divmod(sec, 60)
             item = QListWidgetItem(f"[{mm:02d}:{ss:02d}] {c['body']}")
             item.setData(Qt.UserRole, c["vposMs"] / 1000.0)
+            item.setFont(font)
             self.comment_list.addItem(item)
 
     def highlight_comment_at(self, sec: float):

@@ -187,11 +187,42 @@ def estimate_text_width(text: str, font_px: int) -> int:
     return max(20, int(w))
 
 
-def build_ass_file(comments: list, out_path: str):
-    """コメント一覧から mpv 用 ASS 弾幕ファイルを生成する"""
+def _scale_px(value: float, font_scale: float, minimum: int = 1) -> int:
+    return max(minimum, int(round(value * font_scale)))
+
+
+def build_ass_file(comments: list, out_path: str, font_scale: float = 1.0):
+    """コメント一覧から mpv 用 ASS 弾幕ファイルを生成する
+
+    font_scale: 弾幕の文字サイズ倍率（1.0 で従来と同じ見た目）。
+                0.7〜1.5 程度を想定。文字サイズに合わせて行間・レーン数・
+                流れる長さも一緒にスケールするので、大小どちらでも
+                コメント同士が上下に重なりにくくなる。
+    """
+    try:
+        font_scale = float(font_scale)
+    except (TypeError, ValueError):
+        font_scale = 1.0
+    font_scale = max(0.3, min(3.0, font_scale))
+
     play_w, play_h = 1280, 720
     flow_ms = 4000
     fixed_ms = 3000
+
+    # 文字サイズ（Danmaku スタイルの基準 + 各コメントの big/small/medium）
+    base_fs = _scale_px(38, font_scale, 10)
+    big_fs = _scale_px(50, font_scale, 10)
+    small_fs = _scale_px(30, font_scale, 8)
+
+    # 行間・余白も文字サイズに合わせる（重なり防止）
+    fixed_lane_h = _scale_px(44, font_scale, 16)
+    flow_lane_h = _scale_px(46, font_scale, 16)
+    fixed_margin = _scale_px(18, font_scale, 6)
+    flow_top = _scale_px(36, font_scale, 8)
+
+    # 画面に収まるレーン数を文字サイズから計算する
+    flow_lanes_n = max(1, min(13, (play_h - flow_top - 16) // flow_lane_h))
+    fixed_lanes_n = max(1, min(6, (play_h // 2 - fixed_margin) // fixed_lane_h))
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -201,23 +232,28 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Danmaku,Yu Gothic UI,38,&H1AFFFFFF,&H1AFFFFFF,&H1A000000,&H00000000,-1,0,0,0,100,100,0,0,1,2.2,0,5,0,0,0,1
+Style: Danmaku,Yu Gothic UI,{base_fs},&H1AFFFFFF,&H1AFFFFFF,&H1A000000,&H00000000,-1,0,0,0,100,100,0,0,1,{max(1.6, 2.2 * font_scale):.1f},0,5,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    naka_lanes = [0] * 13
-    ue_lanes = [0] * 6
-    shita_lanes = [0] * 6
+    naka_lanes = [0] * flow_lanes_n
+    ue_lanes = [0] * fixed_lanes_n
+    shita_lanes = [0] * fixed_lanes_n
     lines = [header]
 
     for c in comments:
         t = c["vposMs"]
         pos = c["pos"]
         body = c["body"].replace("\\", "＼").replace("{", "｛").replace("}", "｝")
-        fs = 50 if c["size"] == "big" else (30 if c["size"] == "small" else 38)
+        if c["size"] == "big":
+            fs = big_fs
+        elif c["size"] == "small":
+            fs = small_fs
+        else:
+            fs = base_fs
         color_tag = f"\\c{hex_to_ass_bgr(c['color'])}" if c["color"] != "#FFFFFF" else ""
-        size_tag = f"\\fs{fs}" if fs != 38 else ""
+        size_tag = f"\\fs{fs}" if fs != base_fs else ""
 
         if pos == "ue":
             chosen = 0
@@ -226,7 +262,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     chosen = i
                     break
             ue_lanes[chosen] = t + fixed_ms
-            y = 18 + (chosen % 6) * 44
+            y = fixed_margin + (chosen % fixed_lanes_n) * fixed_lane_h
             tag = f"{{\\an8\\pos({play_w // 2},{y}){size_tag}{color_tag}}}"
             lines.append(f"Dialogue: 1,{ms_to_ass_time(t)},{ms_to_ass_time(t + fixed_ms)},Danmaku,,0,0,0,,{tag}{body}\n")
         elif pos == "shita":
@@ -236,7 +272,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     chosen = i
                     break
             shita_lanes[chosen] = t + fixed_ms
-            y = play_h - 18 - (chosen % 6) * 44
+            y = play_h - fixed_margin - (chosen % fixed_lanes_n) * fixed_lane_h
             tag = f"{{\\an2\\pos({play_w // 2},{y}){size_tag}{color_tag}}}"
             lines.append(f"Dialogue: 1,{ms_to_ass_time(t)},{ms_to_ass_time(t + fixed_ms)},Danmaku,,0,0,0,,{tag}{body}\n")
         else:
@@ -245,9 +281,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 if t >= ready_t:
                     chosen = i
                     break
+            # 文字が大きいほど横切る時間も長くする（レーン再利用の間隔）
             gap = max(750, min(2200, len(c["body"]) * 100))
+            gap = max(600, min(3000, int(gap * font_scale)))
             naka_lanes[chosen] = t + gap
-            y = 36 + (chosen % 13) * 46
+            y = flow_top + (chosen % flow_lanes_n) * flow_lane_h
             tw = estimate_text_width(c["body"], fs)
             x1 = play_w + tw // 2 + 20
             x2 = -(tw // 2 + 20)
