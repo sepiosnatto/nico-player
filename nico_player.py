@@ -61,6 +61,9 @@ class MainSignals(QObject):
     login_checked = Signal(str)
     error = Signal(str)
     download_done = Signal(str)
+    # mpv の property_observer は libmpv の別スレッドから呼ばれるため、
+    # そこから Qt のタイマーを直接張らず、メインスレッドへシグナルで渡す
+    resume_requested = Signal(float)
 
 
 class LoginDialog(QDialog):
@@ -130,6 +133,7 @@ class NicoPlayerWindow(QMainWindow):
         self.signals.login_checked.connect(self.on_login_checked)
         self.signals.error.connect(self.on_error)
         self.signals.download_done.connect(self.on_download_done)
+        self.signals.resume_requested.connect(self._on_resume_requested)
 
         self.duration_sec = 0.0
         self.current_pos = None
@@ -288,6 +292,11 @@ class NicoPlayerWindow(QMainWindow):
             "demuxer_readahead_secs": 120,
             "network_timeout": 30,
             "demuxer_lavf_o": "max_reload=1000",
+            # HTTP/HLS レベルの自動再接続（値を "4xx,5xx" で渡すため [] で引用）
+            "stream_lavf_o": (
+                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,"
+                "reconnect_on_http_error=[4xx,5xx],reconnect_delay_max=10"
+            ),
             "log_handler": self._on_mpv_log,
         }
         if os.path.exists(ytdlp_path):
@@ -317,12 +326,15 @@ class NicoPlayerWindow(QMainWindow):
 
         @self.player.property_observer("eof-reached")
         def _obs_eof(_name, val):
+            # このコールバックは libmpv のスレッドから来る。
+            # QTimer.singleShot をここで張ってもイベントループが無く発火しないので、
+            # メインスレッド側のスロットへシグナルで渡す。
             if val and self.current_url and self.duration_sec > 15:
                 pos = self.current_pos or 0.0
-                if 3.0 < pos < self.duration_sec - 5.0 and self._retry_count < 2:
+                if 3.0 < pos < self.duration_sec - 5.0 and self._retry_count < 3:
                     self._retry_count += 1
-                    print(f"[auto-resume] {pos:.1f}s で途中停止したため再接続するよ ({self._retry_count}/2)")
-                    QTimer.singleShot(200, lambda p=pos: self._resume_at(p))
+                    print(f"[auto-resume] {pos:.1f}s で途中停止したため再接続するよ ({self._retry_count}/3)")
+                    self.signals.resume_requested.emit(pos)
 
         # UI同期タイマー
         self.timer = QTimer(self)
@@ -535,9 +547,15 @@ class NicoPlayerWindow(QMainWindow):
         if level in ("fatal", "error", "warn"):
             print(f"[mpv:{level}] {component}: {message.strip()}")
 
+    def _on_resume_requested(self, sec: float):
+        """メインスレッド上で自動復帰をスケジュールする（_obs_eof からシグナル経由で呼ばれる）"""
+        QTimer.singleShot(200, lambda s=sec: self._resume_at(s))
+
     def _resume_at(self, sec: float):
         if not self.current_url:
             return
+        # 再接続時も yt-dlp のオプション（Cookie 等）を効かせ直す
+        self._apply_mpv_ytdl_options()
         self.player.play(self.current_url)
         self.player.pause = False
 
