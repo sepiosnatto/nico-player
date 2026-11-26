@@ -19,7 +19,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLineEdit, QPushButton, QSlider, QLabel, QSplitter, QMessageBox,
-    QDialog
+    QDialog, QMenu, QToolButton
 )
 from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -277,6 +277,9 @@ class NicoPlayerWindow(QMainWindow):
         self._playing_local = False
         self._cache_busy = False
         self._cache_token = 0
+        # ⚙ メニュー（ログイン状態・保存中・テーマ）の表示用状態
+        self._login_status = ""
+        self._downloading = False
 
         # WebEngine 永続プロファイル & Cookie キャプチャ
         self.web_profile = QWebEngineProfile("nico_profile", self)
@@ -304,7 +307,8 @@ class NicoPlayerWindow(QMainWindow):
         self.url_input.setPlaceholderText("ニコニコ動画のURL または sm番号（例: sm41250626）")
         self.url_input.returnPressed.connect(lambda: self.load_video(self.url_input.text()))
 
-        self.play_btn = QPushButton("▶ 読込・再生")
+        self.play_btn = QPushButton("▶ 再生")
+        self.play_btn.setToolTip("読込・再生")
         self.play_btn.clicked.connect(lambda: self.load_video(self.url_input.text()))
 
         self.cache_play_btn = QPushButton("📦 安定再生")
@@ -315,15 +319,12 @@ class NicoPlayerWindow(QMainWindow):
         )
         self.cache_play_btn.clicked.connect(self.play_cached_video)
 
-        self.dl_btn = QPushButton("⬇ 保存")
-        self.dl_btn.clicked.connect(self.download_video)
-
         self.danmaku_btn = QPushButton("💬")
         self.danmaku_btn.setFixedWidth(36)
-        self.danmaku_btn.setToolTip("弾幕コメントの表示 ON / OFF")
         self.danmaku_btn.setCheckable(True)
         self.danmaku_btn.setChecked(True)
-        self.danmaku_btn.clicked.connect(self.toggle_danmaku)
+        self.danmaku_btn.setToolTip("弾幕コメント: ON（押すと OFF）")
+        self.danmaku_btn.toggled.connect(self.toggle_danmaku)
 
         self.vol_slider = QSlider(Qt.Horizontal)
         self.vol_slider.setRange(0, 100)
@@ -331,13 +332,35 @@ class NicoPlayerWindow(QMainWindow):
         self.vol_slider.setFixedWidth(90)
         self.vol_slider.valueChanged.connect(self.change_volume)
 
+        # ⚙ メニュー: サブ機能（ログイン・保存・テーマ）をここに集約する
+        self.menu = QMenu(self)
+        self.login_action = self.menu.addAction("🔑 ログイン...")
+        self.login_action.triggered.connect(lambda: self.open_login_dialog())
+        self.save_action = self.menu.addAction("⬇ 動画を保存 (MP4)")
+        self.save_action.triggered.connect(lambda: self.download_video())
+        self.menu.addSeparator()
+        self.theme_action = self.menu.addAction("🌙 ダークテーマにする")
+        self.theme_action.triggered.connect(lambda: self.toggle_theme())
+
+        self.menu_btn = QToolButton()
+        self.menu_btn.setText("⚙")
+        self.menu_btn.setToolTip("その他の機能（ログイン・保存・テーマ）")
+        self.menu_btn.setMenu(self.menu)
+        self.menu_btn.setPopupMode(QToolButton.InstantPopup)
+        self.menu_btn.setFixedWidth(34)
+        self.menu_btn.setCursor(Qt.PointingHandCursor)
+
+        for b in (self.play_btn, self.cache_play_btn, self.danmaku_btn, self.menu_btn):
+            b.setFixedHeight(28)
+            b.setCursor(Qt.PointingHandCursor)
+
         top_bar.addWidget(self.url_input, 1)
         top_bar.addWidget(self.play_btn)
         top_bar.addWidget(self.cache_play_btn)
-        top_bar.addWidget(self.dl_btn)
         top_bar.addWidget(self.danmaku_btn)
         top_bar.addWidget(QLabel("🔊"))
         top_bar.addWidget(self.vol_slider)
+        top_bar.addWidget(self.menu_btn)
         root.addWidget(self.top_bar_widget)
 
         # 中央スプリッター（左: 動画、右: 4タブパネル）
@@ -358,8 +381,6 @@ class NicoPlayerWindow(QMainWindow):
         self.panel.magnet_toggled.connect(self._on_magnet_toggled)
         self.panel.on_top_toggled.connect(self.set_always_on_top)
         self.panel.maximize_toggled.connect(self.toggle_maximize)
-        self.panel.theme_toggled.connect(self.toggle_theme)
-        self.panel.login_requested.connect(self.open_login_dialog)
 
         self.detached_win = DetachedPanelWindow()
         self.detached_win.closed_to_dock.connect(lambda: self.set_panel_detached(False))
@@ -376,7 +397,10 @@ class NicoPlayerWindow(QMainWindow):
         self.ctrl_bar_widget = QWidget()
         ctrl_bar = QHBoxLayout(self.ctrl_bar_widget)
         ctrl_bar.setContentsMargins(0, 0, 0, 0)
-        self.pause_btn = QPushButton("⏯ 一時停止/再生")
+        ctrl_bar.setSpacing(6)
+        self.pause_btn = QPushButton("⏸")
+        self.pause_btn.setToolTip("再生 / 一時停止")
+        self.pause_btn.setFixedWidth(40)
         self.pause_btn.clicked.connect(self.toggle_pause)
 
         self.back10_btn = QPushButton("⏪ 10秒")
@@ -397,13 +421,18 @@ class NicoPlayerWindow(QMainWindow):
         self.panel_toggle_btn.setToolTip("右パネルの表示 / 非表示を切り替え（最大化中でも動画だけにできるよ）")
         self.panel_toggle_btn.toggled.connect(self.toggle_panel_visible)
 
-        self.win_max_btn = QPushButton("⛶ 窓最大化")
+        self.win_max_btn = QPushButton("窓最大化")
         self.win_max_btn.setToolTip("ウィンドウ全体を最大化 / 元に戻す")
         self.win_max_btn.clicked.connect(self.toggle_maximize)
 
         self.full_btn = QPushButton("📺 全画面")
         self.full_btn.setToolTip("動画だけ全画面にする（Esc または F11 で戻る）")
         self.full_btn.clicked.connect(self.toggle_video_fullscreen)
+
+        for b in (self.pause_btn, self.back10_btn, self.fwd10_btn,
+                  self.panel_toggle_btn, self.win_max_btn, self.full_btn):
+            b.setFixedHeight(28)
+            b.setCursor(Qt.PointingHandCursor)
 
         ctrl_bar.addWidget(self.pause_btn)
         ctrl_bar.addWidget(self.back10_btn)
@@ -537,7 +566,28 @@ class NicoPlayerWindow(QMainWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def on_login_checked(self, status: str):
-        self.panel.set_login_badge(status)
+        # ログイン状態は上部の ⚙ メニューに出す
+        self._login_status = status
+        self._update_login_action()
+
+    def _update_login_action(self):
+        status = getattr(self, "_login_status", "")
+        if status == "premium":
+            self.login_action.setText("👑 プレミアム（アカウント変更）")
+            self.login_action.setToolTip("プレミアム会員でログイン中。押すとログイン画面を開くよ")
+        elif status == "normal":
+            self.login_action.setText("🟢 一般（アカウント変更）")
+            self.login_action.setToolTip("一般会員でログイン中。押すとログイン画面を開くよ")
+        else:
+            self.login_action.setText("🔑 ログイン...")
+            self.login_action.setToolTip("ニコニコ動画にログインする（プレミアムで高画質）")
+
+    def _update_theme_action(self, theme: str = ""):
+        cur = theme or self.config.get("theme", "light")
+        if cur == "dark":
+            self.theme_action.setText("☀ ライトテーマにする")
+        else:
+            self.theme_action.setText("🌙 ダークテーマにする")
 
     def open_login_dialog(self):
         # exec() のネストイベントループと WebEngine の破棄が競合してアプリが落ちるため、
@@ -616,18 +666,64 @@ class NicoPlayerWindow(QMainWindow):
                 }
                 QListWidget::item:selected { background-color: #3a5a8c; color: #ffffff; }
                 QPushButton {
-                    background-color: #313338; color: #f2f3f5; border: 1px solid #4e5058; border-radius: 4px; padding: 4px 8px;
+                    background-color: #313338; color: #f2f3f5; border: 1px solid #4e5058;
+                    border-radius: 4px; padding: 4px 8px;
                 }
                 QPushButton:hover { background-color: #404249; }
+                QPushButton:pressed { background-color: #2a2c31; }
                 QPushButton:checked { background-color: #3a5a8c; border-color: #5b84c4; }
+                QPushButton:disabled { color: #7a7d85; border-color: #3a3c42; }
+                QToolButton {
+                    background-color: #313338; color: #f2f3f5; border: 1px solid #4e5058;
+                    border-radius: 4px; padding: 4px 8px;
+                }
+                QToolButton:hover { background-color: #404249; }
+                QToolButton:pressed { background-color: #2a2c31; }
+                QToolButton::menu-indicator { image: none; width: 0px; }
+                QMenu { background-color: #2b2d31; color: #f2f3f5; border: 1px solid #3f4147; padding: 4px; }
+                QMenu::item { padding: 6px 18px; border-radius: 4px; }
+                QMenu::item:selected { background-color: #3a5a8c; color: #ffffff; }
+                QMenu::item:disabled { color: #7a7d85; }
+                QMenu::separator { height: 1px; background: #3f4147; margin: 4px 8px; }
+                QSlider::groove:horizontal { height: 4px; background: #3f4147; border-radius: 2px; }
+                QSlider::sub-page:horizontal { background: #5b84c4; border-radius: 2px; }
+                QSlider::handle:horizontal {
+                    background: #e6e6e6; width: 12px; margin: -5px 0; border-radius: 6px;
+                }
+                QSplitter::handle { background-color: #2b2d31; }
                 QTabWidget::pane { border: 1px solid #3f4147; }
                 QTabBar::tab { background-color: #2b2d31; color: #b5bac1; padding: 5px 8px; border: 1px solid #3f4147; }
                 QTabBar::tab:selected { background-color: #383a40; color: #ffffff; border-bottom: 2px solid #5b84c4; }
             """)
         else:
             app.setStyleSheet("""
-                QPushButton:checked { background-color: #d0e4ff; border: 1px solid #4a90e2; border-radius: 4px; }
+                QPushButton {
+                    border: 1px solid #c8ccd2; border-radius: 4px;
+                    background-color: #f7f8fa; padding: 4px 8px;
+                }
+                QPushButton:hover { background-color: #eceff3; }
+                QPushButton:pressed { background-color: #e1e4e9; }
+                QPushButton:checked { background-color: #d0e4ff; border: 1px solid #4a90e2; }
+                QPushButton:disabled { color: #9aa0a6; }
+                QToolButton {
+                    border: 1px solid #c8ccd2; border-radius: 4px;
+                    background-color: #f7f8fa; padding: 4px 8px;
+                }
+                QToolButton:hover { background-color: #eceff3; }
+                QToolButton:pressed { background-color: #e1e4e9; }
+                QToolButton::menu-indicator { image: none; width: 0px; }
+                QMenu { background-color: #ffffff; color: #1f2328; border: 1px solid #c8ccd2; padding: 4px; }
+                QMenu::item { padding: 6px 18px; border-radius: 4px; }
+                QMenu::item:selected { background-color: #d0e4ff; color: #1f2328; }
+                QMenu::item:disabled { color: #9aa0a6; }
+                QMenu::separator { height: 1px; background: #dcdfe4; margin: 4px 8px; }
+                QSlider::groove:horizontal { height: 4px; background: #dcdfe4; border-radius: 2px; }
+                QSlider::sub-page:horizontal { background: #4a90e2; border-radius: 2px; }
+                QSlider::handle:horizontal {
+                    background: #ffffff; border: 1px solid #9aa0a6; width: 12px; margin: -5px 0; border-radius: 6px;
+                }
             """)
+        self._update_theme_action(theme)
 
     def toggle_maximize(self):
         if self.is_fullscreen_mode:
@@ -789,7 +885,7 @@ class NicoPlayerWindow(QMainWindow):
 
     def on_video_loaded(self, detail: dict, url: str, ass_path: str, comments: list):
         self.play_btn.setEnabled(True)
-        self.play_btn.setText("▶ 読込・再生")
+        self.play_btn.setText("▶ 再生")
         self.setWindowTitle(f"{detail.get('title', '')} - ニコ動プレイヤー")
         # ストリーミング再生へ戻ったので、前の一時キャッシュは手放す
         self._playing_local = False
@@ -835,15 +931,27 @@ class NicoPlayerWindow(QMainWindow):
 
     def on_error(self, msg: str):
         self.play_btn.setEnabled(True)
-        self.play_btn.setText("▶ 読込・再生")
-        self.dl_btn.setEnabled(True)
-        self.dl_btn.setText("⬇ 保存")
+        self.play_btn.setText("▶ 再生")
+        if self._downloading:
+            self._set_downloading(False)
         if not self._cache_busy:
             self.cache_play_btn.setEnabled(True)
             self.cache_play_btn.setText("📦 安定再生")
         QMessageBox.warning(self, "エラー", msg)
 
+    def _set_downloading(self, downloading: bool):
+        """⚙ メニューの「動画を保存」を保存中 / 通常に切り替える"""
+        self._downloading = downloading
+        if downloading:
+            self.save_action.setEnabled(False)
+            self.save_action.setText("⬇ 保存中...（終わると通知するよ）")
+        else:
+            self.save_action.setEnabled(True)
+            self.save_action.setText("⬇ 動画を保存 (MP4)")
+
     def download_video(self):
+        if self._downloading:
+            return
         url = nico_api.normalize_url(self.url_input.text()) or self.current_url
         if not url:
             return
@@ -852,8 +960,7 @@ class NicoPlayerWindow(QMainWindow):
             self.signals.error.emit(FFMPEG_MISSING_MSG)
             return
         os.makedirs(nico_api.DOWNLOAD_DIR, exist_ok=True)
-        self.dl_btn.setEnabled(False)
-        self.dl_btn.setText("保存中...")
+        self._set_downloading(True)
 
         def worker():
             try:
@@ -875,8 +982,7 @@ class NicoPlayerWindow(QMainWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def on_download_done(self, save_dir: str):
-        self.dl_btn.setEnabled(True)
-        self.dl_btn.setText("⬇ 保存")
+        self._set_downloading(False)
         QMessageBox.information(self, "保存完了", f"動画を保存したよ！\n{save_dir}")
 
     # --- 📦 安定再生（ローカル一時キャッシュ再生） ---
@@ -1175,6 +1281,7 @@ class NicoPlayerWindow(QMainWindow):
         threading.Thread(target=after_open, daemon=True).start()
 
     def sync_tick(self):
+        self._sync_pause_button()
         dur = self.duration_sec or 0.0
         try:
             if not dur:
@@ -1333,10 +1440,23 @@ class NicoPlayerWindow(QMainWindow):
 
     def toggle_pause(self):
         self.player.pause = not bool(self.player.pause)
+        self._sync_pause_button()
+
+    def _sync_pause_button(self):
+        """再生中は ⏸、一時停止中は ▶ を下部バーに出す"""
+        try:
+            paused = bool(self.player.pause)
+        except Exception:
+            return
+        text = "▶" if paused else "⏸"
+        if self.pause_btn.text() != text:
+            self.pause_btn.setText(text)
 
     def toggle_danmaku(self, checked: bool):
         self.player.sub_visibility = checked
-        self.danmaku_btn.setText("💬" if checked else "🚫")
+        self.danmaku_btn.setToolTip(
+            "弾幕コメント: ON（押すと OFF）" if checked else "弾幕コメント: OFF（押すと ON）"
+        )
 
     def change_volume(self, val: int):
         self.player.volume = val

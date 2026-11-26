@@ -9,7 +9,7 @@ from PySide6.QtGui import QPixmap, QIcon
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QPushButton,
     QListWidget, QListWidgetItem, QLineEdit, QComboBox, QLabel,
-    QTextBrowser, QCheckBox, QMainWindow, QScrollArea, QGridLayout,
+    QTextBrowser, QMainWindow, QScrollArea, QGridLayout,
     QAbstractItemView, QStackedWidget
 )
 import nico_api
@@ -44,8 +44,6 @@ class SidePanelWidget(QWidget):
     magnet_toggled = Signal(bool)
     on_top_toggled = Signal(bool)
     maximize_toggled = Signal()
-    theme_toggled = Signal()
-    login_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -77,38 +75,35 @@ class SidePanelWidget(QWidget):
         root.setSpacing(4)
 
         # 最上段コントロールバー
+        # テーマ切替とログインはメイン窓の ⚙ メニューへ移したので、
+        # ここは「分離 / 追従 / 最前面」だけのスッキリした並びにする
         bar = QHBoxLayout()
         bar.setSpacing(4)
 
-        self.detach_btn = QPushButton("🪟 分離")
+        self.detach_btn = QPushButton("↗ 分離")
         self.detach_btn.setToolTip("パネルを別ウィンドウに分離 / 合体")
         self.detach_btn.clicked.connect(self._toggle_detach)
 
-        self.magnet_chk = QCheckBox("🧲 追従")
+        self.magnet_chk = QPushButton("🧲 追従")
+        self.magnet_chk.setCheckable(True)
         self.magnet_chk.setChecked(True)
         self.magnet_chk.setToolTip("分離中、動画窓の横にピタッとくっついて追従")
         self.magnet_chk.toggled.connect(self.magnet_toggled.emit)
         self.magnet_chk.setVisible(False)
 
-        self.ontop_chk = QCheckBox("📌")
-        self.ontop_chk.setToolTip("常に最前面に固定")
-        self.ontop_chk.toggled.connect(self.on_top_toggled.emit)
+        self.ontop_btn = QPushButton("📌 最前面")
+        self.ontop_btn.setCheckable(True)
+        self.ontop_btn.setToolTip("常に最前面に固定")
+        self.ontop_btn.toggled.connect(self.on_top_toggled.emit)
 
-        self.theme_btn = QPushButton("🌙")
-        self.theme_btn.setFixedWidth(32)
-        self.theme_btn.setToolTip("ライト / ダークテーマ切り替え")
-        self.theme_btn.clicked.connect(self.theme_toggled.emit)
-
-        self.login_btn = QPushButton("🔑")
-        self.login_btn.setToolTip("ログイン・プレミアム状態")
-        self.login_btn.clicked.connect(self.login_requested.emit)
+        for b in (self.detach_btn, self.magnet_chk, self.ontop_btn):
+            b.setFixedHeight(26)
+            b.setCursor(Qt.PointingHandCursor)
 
         bar.addWidget(self.detach_btn)
         bar.addWidget(self.magnet_chk)
-        bar.addWidget(self.ontop_chk)
         bar.addStretch(1)
-        bar.addWidget(self.theme_btn)
-        bar.addWidget(self.login_btn)
+        bar.addWidget(self.ontop_btn)
         root.addLayout(bar)
 
         # 常設検索バー（どのタブからでもすぐ検索できる）
@@ -141,24 +136,20 @@ class SidePanelWidget(QWidget):
         self._build_search_tab()
 
     def set_theme_icon(self, theme: str):
+        """テーマに合わせて概要欄のリンク色を整える
+
+        テーマ切替ボタン自体はメイン窓の ⚙ メニューへ移管したので、
+        ここではパネル内でテーマ依存の見た目だけを更新する。
+        """
         self._current_theme = theme
-        self.theme_btn.setText("☀️" if theme == "dark" else "🌙")
         css = "a { color: #66b2ff; }" if theme == "dark" else "a { color: #0066cc; }"
         self.desc_browser.document().setDefaultStyleSheet(css)
         if self._last_desc_html:
             self.desc_browser.setHtml(self._last_desc_html)
 
-    def set_login_badge(self, status: str):
-        if status == "premium":
-            self.login_btn.setText("👑 プレ")
-        elif status == "normal":
-            self.login_btn.setText("🟢 一般")
-        else:
-            self.login_btn.setText("🔑 ログイン")
-
     def set_detached_state(self, detached: bool):
         self.is_detached = detached
-        self.detach_btn.setText("🔗 合体" if detached else "🪟 分離")
+        self.detach_btn.setText("↙ 合体" if detached else "↗ 分離")
         self.magnet_chk.setVisible(detached)
 
     def _toggle_detach(self):
