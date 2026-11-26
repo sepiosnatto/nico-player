@@ -143,6 +143,10 @@ class NicoPlayerWindow(QMainWindow):
         self.current_url = ""
         self._retry_count = 0
         self._last_click_toggle = 0.0
+        # 再生フリーズ（時間停止）検知ウォッチドッグ用の状態
+        self._last_tick_pos = None
+        self._last_progress_time = 0.0
+        self._is_resuming = False
         self.config = nico_api.load_config()
         self.ass_path = os.path.join(BASE_DIR, "_danmaku_temp.ass")
 
@@ -335,6 +339,11 @@ class NicoPlayerWindow(QMainWindow):
                     self._retry_count += 1
                     print(f"[auto-resume] {pos:.1f}s で途中停止したため再接続するよ ({self._retry_count}/3)")
                     self.signals.resume_requested.emit(pos)
+
+        @self.player.event_callback("end-file")
+        def _obs_end_file(event):
+            # 終了理由をログに残して、フリーズか停止かを切り分けられるようにする
+            print(f"[mpv:end-file] {event}")
 
         # UI同期タイマー
         self.timer = QTimer(self)
@@ -529,6 +538,10 @@ class NicoPlayerWindow(QMainWindow):
             return
         self.url_input.setText(url)
         self.current_url = url
+        # 新規読込時はフリーズ監視の基準をリセット
+        self._last_tick_pos = None
+        self._last_progress_time = time.monotonic()
+        self._is_resuming = False
         self.play_btn.setEnabled(False)
         self.play_btn.setText("読込中...")
         self._apply_mpv_ytdl_options()
@@ -554,6 +567,8 @@ class NicoPlayerWindow(QMainWindow):
     def _resume_at(self, sec: float):
         if not self.current_url:
             return
+        # 復帰処理中はウォッチドッグを止める（シーク中の時間停止を誤検知しない）
+        self._is_resuming = True
         # 再接続時も yt-dlp のオプション（Cookie 等）を効かせ直す
         self._apply_mpv_ytdl_options()
         self.player.play(self.current_url)
@@ -561,11 +576,15 @@ class NicoPlayerWindow(QMainWindow):
 
         def seek_worker():
             try:
-                self.player.wait_until_playing()
+                self.player.wait_until_playing(timeout=20)
                 self.player.sid = 1
                 self.player.seek(sec, reference="absolute")
             except Exception:
                 pass
+            finally:
+                # シーク完了（または失敗）で監視を再開する
+                self._is_resuming = False
+                self._last_progress_time = time.monotonic()
 
         threading.Thread(target=seek_worker, daemon=True).start()
 
@@ -580,6 +599,9 @@ class NicoPlayerWindow(QMainWindow):
 
         self.current_pos = None
         self._retry_count = 0
+        self._last_tick_pos = None
+        self._last_progress_time = time.monotonic()
+        self._is_resuming = False
         self.duration_sec = float(detail.get("duration") or 0.0)
         if self.duration_sec > 0:
             dm, ds = divmod(int(self.duration_sec), 60)
@@ -664,6 +686,34 @@ class NicoPlayerWindow(QMainWindow):
                 pass
         if pos is None:
             return
+
+        # --- フリーズ（時間停止）検知ウォッチドッグ ---
+        # eof-reached が立たないままバッファ待ち等で止まるケースを、
+        # 進捗が4秒間動かないことで検知して自動復帰させる
+        now = time.monotonic()
+        paused = False
+        try:
+            paused = bool(self.player.pause)
+        except Exception:
+            pass
+        if paused or self._is_resuming:
+            # 一時停止中・自動復帰のシーク中は誤発動させない
+            self._last_progress_time = now
+        elif self._last_tick_pos is None or abs(pos - self._last_tick_pos) > 0.05:
+            # 再生が進んでいる
+            self._last_tick_pos = pos
+            self._last_progress_time = now
+        else:
+            # 再生中なのに時間が進んでいない
+            limit = (dur - 4.0) if dur > 10 else 999999
+            if (now - self._last_progress_time >= 4.0
+                    and 2.0 < pos < limit
+                    and self._retry_count < 3):
+                self._retry_count += 1
+                self._last_progress_time = now
+                print(f"[stall-resume] {pos:.1f}s で再生が止まったため再接続するよ ({self._retry_count}/3)")
+                self._resume_at(pos)
+
         self.panel.highlight_comment_at(pos)
         pm, ps = divmod(int(pos), 60)
         if dur and dur > 0:
