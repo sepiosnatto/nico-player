@@ -280,7 +280,7 @@ class SettingsDialog(QDialog):
         s_lay.setSpacing(8)
 
         row1 = QHBoxLayout()
-        row1.addWidget(QLabel("コメント欄の文字サイズ:"))
+        row1.addWidget(QLabel("コメント欄のサイズ:"))
         row1.addStretch(1)
         self.font_spin = QSpinBox()
         self.font_spin.setRange(10, 24)
@@ -293,7 +293,7 @@ class SettingsDialog(QDialog):
         s_lay.addLayout(row1)
 
         row2 = QHBoxLayout()
-        row2.addWidget(QLabel("動画上の弾幕サイズ:"))
+        row2.addWidget(QLabel("動画上のコメントサイズ:"))
         row2.addStretch(1)
         s_lay.addLayout(row2)
 
