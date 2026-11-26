@@ -565,6 +565,12 @@ class NicoPlayerWindow(QMainWindow):
         self.play_btn.setEnabled(False)
         self.play_btn.setText("読込中...")
         self._apply_mpv_ytdl_options()
+        # 復帰時に設定した start（開始位置）が残っていると通常再生が途中から
+        # 始まってしまうので、新規読み込み時は必ずデフォルトに戻す
+        try:
+            self.player["start"] = "none"
+        except Exception:
+            pass
 
         def worker():
             try:
@@ -592,12 +598,23 @@ class NicoPlayerWindow(QMainWindow):
     def _resume_at(self, sec: float):
         if not self.current_url:
             return
+        try:
+            sec = max(0.0, float(sec))
+        except (TypeError, ValueError):
+            return
         # 復帰処理中はウォッチドッグを止める（シーク中の時間停止を誤検知しない）
         self._is_resuming = True
         self._desync_since = None
         self._video_dry_since = None
         # 再接続時も yt-dlp のオプション（Cookie 等）を効かせ直す
         self._apply_mpv_ytdl_options()
+        # play() してから seek する方式だと、映像トラックだけ 0 秒から開かれて
+        # シークバーだけ先に進む（A/V が別々に開かれる）ことがあるため、
+        # mpv の start オプションで「最初からこの秒数で開く」ように指定する
+        try:
+            self.player["start"] = f"{sec:.2f}"
+        except Exception:
+            pass
         self.player.play(self.current_url)
         self.player.pause = False
 
@@ -605,10 +622,28 @@ class NicoPlayerWindow(QMainWindow):
             try:
                 self.player.wait_until_playing(timeout=20)
                 self.player.sid = 1
-                self.player.seek(sec, reference="absolute")
+                # start 指定が効いていれば time_pos はほぼ sec になっている。
+                # 効いていない / 大きくずれている場合だけ保険でシークする
+                cur = None
+                try:
+                    cur = self.player.time_pos
+                except Exception:
+                    cur = None
+                try:
+                    cur_f = float(cur) if cur is not None else None
+                except (TypeError, ValueError):
+                    cur_f = None
+                if cur_f is None or abs(cur_f - sec) > 5.0:
+                    print(f"[resume-seek-fallback] pos={cur_f} target={sec:.1f}s", flush=True)
+                    self.player.seek(sec, reference="absolute")
             except Exception:
                 pass
             finally:
+                # start を戻さないと次の通常再生もその秒数から始まってしまう
+                try:
+                    self.player["start"] = "none"
+                except Exception:
+                    pass
                 # シーク完了（または失敗）で監視を再開する
                 self._is_resuming = False
                 self._last_progress_time = time.monotonic()
@@ -638,6 +673,11 @@ class NicoPlayerWindow(QMainWindow):
             dm, ds = divmod(int(self.duration_sec), 60)
             self.time_label.setText(f"00:00 / {dm:02d}:{ds:02d}")
 
+        # 前回の復帰処理で設定した start が残っていないようにリセットする
+        try:
+            self.player["start"] = "none"
+        except Exception:
+            pass
         self.player["sub-files"] = [ass_path]
         self.player.sub_visibility = self.danmaku_btn.isChecked()
         self.player.play(url)
