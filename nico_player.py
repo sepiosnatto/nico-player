@@ -28,6 +28,40 @@ import nico_api
 from nico_panel import SidePanelWidget, DetachedPanelWindow
 
 
+# ffmpeg が無いと yt-dlp は映像+音声の結合ができず、
+# 「You have requested merging of multiple formats but ffmpeg is not installed.」で失敗する
+FFMPEG_MISSING_MSG = (
+    "ffmpeg が見つかりませんでした。\n"
+    "ターミナルで「pip install imageio-ffmpeg」を実行するか、\n"
+    "ffmpeg.exe をアプリと同じフォルダに置いてからもう一度試してね！"
+)
+
+
+def _find_ffmpeg():
+    """yt-dlp が結合に使う ffmpeg を探す（見つからなければ None）
+
+    1. PATH 上の ffmpeg
+    2. アプリと同じフォルダの ffmpeg.exe / ffmpeg
+    3. imageio-ffmpeg 同梱のバイナリ（pip install imageio-ffmpeg で入る）
+    """
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    for name in ("ffmpeg.exe", "ffmpeg"):
+        cand = os.path.join(nico_api.BASE_DIR, name)
+        if os.path.isfile(cand):
+            return cand
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.isfile(exe):
+            return exe
+    except Exception:
+        # imageio-ffmpeg 未導入・取得失敗時は「見つからない」扱いにする
+        pass
+    return None
+
+
 class ExitFsOverlay(QWidget):
     """動画全画面時に右上へ薄く浮かぶ戻すボタン"""
     exit_requested = Signal()
@@ -745,6 +779,10 @@ class NicoPlayerWindow(QMainWindow):
         url = nico_api.normalize_url(self.url_input.text()) or self.current_url
         if not url:
             return
+        ffmpeg_path = _find_ffmpeg()
+        if not ffmpeg_path:
+            self.signals.error.emit(FFMPEG_MISSING_MSG)
+            return
         os.makedirs(nico_api.DOWNLOAD_DIR, exist_ok=True)
         self.dl_btn.setEnabled(False)
         self.dl_btn.setText("保存中...")
@@ -757,6 +795,7 @@ class NicoPlayerWindow(QMainWindow):
                     "merge_output_format": "mp4",
                     "quiet": True,
                 }
+                opts["ffmpeg_location"] = ffmpeg_path
                 if os.path.exists(nico_api.COOKIES_TXT_PATH):
                     opts["cookiefile"] = nico_api.COOKIES_TXT_PATH
                 with yt_dlp.YoutubeDL(opts) as ydl:
@@ -881,6 +920,10 @@ class NicoPlayerWindow(QMainWindow):
         url = nico_api.normalize_url(self.url_input.text()) or self.current_url
         if not url:
             return
+        ffmpeg_path = _find_ffmpeg()
+        if not ffmpeg_path:
+            self.signals.error.emit(FFMPEG_MISSING_MSG)
+            return
 
         # 同じ動画を途中まで観ているなら、その位置から再開する
         same_video = bool(
@@ -925,6 +968,7 @@ class NicoPlayerWindow(QMainWindow):
                     "noprogress": True,
                     "progress_hooks": [prog_hook],
                 }
+                opts["ffmpeg_location"] = ffmpeg_path
                 if os.path.exists(nico_api.COOKIES_TXT_PATH):
                     opts["cookiefile"] = nico_api.COOKIES_TXT_PATH
                 with yt_dlp.YoutubeDL(opts) as ydl:
