@@ -2,6 +2,7 @@ import os
 import sys
 import shutil
 import threading
+import time
 
 BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 os.chdir(BASE_DIR)
@@ -11,7 +12,7 @@ if hasattr(os, "add_dll_directory"):
 
 import mpv
 import yt_dlp
-from PySide6.QtCore import Qt, QTimer, Signal, QObject, QUrl
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QUrl, QEvent
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -129,6 +130,7 @@ class NicoPlayerWindow(QMainWindow):
         self._was_maximized_before_fs = False
         self.current_url = ""
         self._retry_count = 0
+        self._last_click_toggle = 0.0
         self.config = nico_api.load_config()
         self.ass_path = os.path.join(BASE_DIR, "_danmaku_temp.ass")
 
@@ -189,6 +191,10 @@ class NicoPlayerWindow(QMainWindow):
         self.video_container = QWidget()
         self.video_container.setStyleSheet("background-color: #000000;")
         self.video_container.setMinimumSize(480, 320)
+        # mpv の映像を貼るため、ネイティブウィンドウを確実に作らせる
+        self.video_container.setAttribute(Qt.WA_DontCreateNativeAncestors)
+        self.video_container.setAttribute(Qt.WA_NativeWindow)
+        self.video_container.installEventFilter(self)
 
         self.panel = SidePanelWidget()
         self.panel.setMinimumWidth(300)
@@ -266,6 +272,7 @@ class NicoPlayerWindow(QMainWindow):
             "ytdl": True,
             "sub_auto": "no",
             "input_default_bindings": True,
+            "input_vo_keyboard": True,
             "cache": "yes",
             "cache_on_disk": "no",
             "demuxer_max_bytes": "150MiB",
@@ -283,7 +290,7 @@ class NicoPlayerWindow(QMainWindow):
 
         @self.player.on_key_press("MBTN_LEFT")
         def _on_left_click():
-            self.toggle_pause()
+            self._toggle_pause_debounced()
 
         @self.player.on_key_press("MBTN_LEFT_DBL")
         def _on_double_click():
@@ -630,6 +637,24 @@ class NicoPlayerWindow(QMainWindow):
             self.time_label.setText(f"{pm:02d}:{ps:02d} / {dm:02d}:{ds:02d}")
         else:
             self.time_label.setText(f"{pm:02d}:{ps:02d} / --:--")
+
+    def _toggle_pause_debounced(self):
+        """クリックが mpv と Qt の両方から届いても二重に切り替えないようにする"""
+        now = time.monotonic()
+        if now - self._last_click_toggle < 0.25:
+            return
+        self._last_click_toggle = now
+        try:
+            self.toggle_pause()
+        except Exception as e:
+            print(f"[click] 再生/一時停止の切り替えに失敗: {e}")
+
+    def eventFilter(self, obj, event):
+        if obj is self.video_container:
+            if (event.type() == QEvent.Type.MouseButtonPress
+                    and event.button() == Qt.LeftButton):
+                self._toggle_pause_debounced()
+        return super().eventFilter(obj, event)
 
     def toggle_pause(self):
         self.player.pause = not bool(self.player.pause)
