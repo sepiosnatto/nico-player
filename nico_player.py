@@ -62,6 +62,14 @@ def _find_ffmpeg():
     return None
 
 
+def _log(line: str):
+    """コンソールを持たない起動（pythonw / コンソール無し exe）でも落ちないように出す"""
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+
+
 class YtdlLogger:
     """yt-dlp のログをターミナルへ控えめに流す
 
@@ -80,16 +88,16 @@ class YtdlLogger:
             return
         if not line or line.startswith(self._SKIP_PREFIXES):
             return
-        print(f"[yt-dlp] {line}", flush=True)
+        _log(f"[yt-dlp] {line}")
 
     def info(self, msg):
         self.debug(msg)
 
     def warning(self, msg):
-        print(f"[yt-dlp:warn] {msg}", flush=True)
+        _log(f"[yt-dlp:warn] {msg}")
 
     def error(self, msg):
-        print(f"[yt-dlp:err] {msg}", flush=True)
+        _log(f"[yt-dlp:err] {msg}")
 
 
 class ExitFsOverlay(QWidget):
@@ -988,7 +996,7 @@ class NicoPlayerWindow(QMainWindow):
                 if d.get("status") != "started":
                     return
                 name = d.get("postprocessor") or "postprocessor"
-                print(f"[yt-dlp] {name} 開始", flush=True)
+                _log(f"[yt-dlp] {name} 開始")
                 self.signals.cache_progress.emit("結合中...")
             except Exception:
                 pass
