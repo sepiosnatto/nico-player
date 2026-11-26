@@ -72,12 +72,13 @@ class LoginDialog(QDialog):
         self.setWindowTitle("ニコニコ動画 ログイン（完了したら✕で閉じてね）")
         self.resize(900, 700)
         self.captured_cookies = captured_cookies
+        self._closing_done = False
 
         lay = QVBoxLayout(self)
         top = QHBoxLayout()
         info = QLabel("ログイン後、右上✕で閉じるとプレミアム機能・高画質がすぐ反映されるよ！")
         done_btn = QPushButton("✅ ログイン完了（閉じる）")
-        done_btn.clicked.connect(self.accept)
+        done_btn.clicked.connect(self.finish_login)
         top.addWidget(info, 1)
         top.addWidget(done_btn)
         lay.addLayout(top)
@@ -97,18 +98,25 @@ class LoginDialog(QDialog):
             return
         if self._saw_login_page and "nicovideo.jp" in u:
             has_session = any("user_session" in k[2] for k in self.captured_cookies)
-            if has_session:
-                QTimer.singleShot(500, self.accept)
+            if has_session and not self._closing_done:
+                QTimer.singleShot(500, self.finish_login)
+
+    def finish_login(self):
+        """クッキーを保存してウィンドウを隠す（破棄しない：WebEngine の破棄でアプリごと落ちるのを避ける）"""
+        if self._closing_done:
+            return
+        self._closing_done = True
+        try:
+            self.web.stop()
+        except Exception:
+            pass
+        nico_api.save_netscape_cookies(list(self.captured_cookies.values()))
+        self.cookies_updated.emit()
+        self.hide()
 
     def closeEvent(self, event):
-        nico_api.save_netscape_cookies(list(self.captured_cookies.values()))
-        self.cookies_updated.emit()
-        super().closeEvent(event)
-
-    def accept(self):
-        nico_api.save_netscape_cookies(list(self.captured_cookies.values()))
-        self.cookies_updated.emit()
-        super().accept()
+        event.ignore()
+        self.finish_login()
 
 
 class NicoPlayerWindow(QMainWindow):
@@ -139,6 +147,7 @@ class NicoPlayerWindow(QMainWindow):
         self.web_profile.setPersistentStoragePath(nico_api.PROFILE_DIR)
         self.web_profile.setPersistentCookiesPolicy(QWebEngineProfile.ForcePersistentCookies)
         self.captured_cookies = {}
+        self._login_dlg = None
 
         store = self.web_profile.cookieStore()
         store.cookieAdded.connect(self._on_cookie_added)
@@ -362,9 +371,18 @@ class NicoPlayerWindow(QMainWindow):
         self.panel.set_login_badge(status)
 
     def open_login_dialog(self):
-        dlg = LoginDialog(self.web_profile, self.captured_cookies, self)
-        dlg.cookies_updated.connect(self.refresh_login_status)
-        dlg.exec()
+        # exec() のネストイベントループと WebEngine の破棄が競合してアプリが落ちるため、
+        # ダイアログは1つだけ作って使い回し、閉じるときは破棄せず隠すだけにする
+        if self._login_dlg is None:
+            self._login_dlg = LoginDialog(self.web_profile, self.captured_cookies, self)
+            self._login_dlg.cookies_updated.connect(self.refresh_login_status)
+        self._login_dlg._closing_done = False
+        self._login_dlg._saw_login_page = False
+        if "account.nicovideo.jp" not in self._login_dlg.web.url().toString():
+            self._login_dlg.web.setUrl(QUrl("https://account.nicovideo.jp/login"))
+        self._login_dlg.show()
+        self._login_dlg.raise_()
+        self._login_dlg.activateWindow()
 
     # --- 窓分離・マグネット・最前面・最大化 ---
     def set_panel_detached(self, detach: bool):
@@ -687,6 +705,8 @@ class NicoPlayerWindow(QMainWindow):
         try:
             self.fs_overlay.hide()
             self.detached_win.hide()
+            if self._login_dlg is not None:
+                self._login_dlg.hide()
             self.player.terminate()
         except Exception:
             pass
