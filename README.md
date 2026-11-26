@@ -64,7 +64,7 @@ pyinstaller --noconsole --onedir --add-binary "libmpv-2.dll;." --collect-all ima
 - `dist\nico_player\nico_player.exe` ができます。
 - **配るのは `nico_player.exe` 単体ではなく `dist\nico_player` フォルダごと** です（`_internal` に DLL や ffmpeg などの部品が入っています）。
 - 受け取った人が迷わないよう、`使い方ガイド.md` と `images\` を `dist\nico_player\` に入れてから zip にまとめると親切です。
-- `pycryptodomex` を入れていない環境では `--collect-all Cryptodome` の部分を外してください（警告が出るだけでビルド自体は通ります）。
+- `--collect-all Cryptodome` は `pycryptodomex` を入れた環境向けの指定です。入れていないときはこの部分を外してください（無くても再生・保存はできます）。
 - 配るフォルダには `nico_cookies.txt` / `web_profile\` / `nico_config.json` / `downloads\` を入れないでください（ログイン情報は相手のアカウントとして使えてしまいます）。
 
 ## ローカルに作られるファイル（Git 管理外）
