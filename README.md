@@ -3,8 +3,6 @@
 ニコニコ動画のコメントを ASS 字幕として mpv に重ねて表示する、デスクトップ向けプレイヤー。
 PySide6 の UI ＋ mpv（python-mpv）での再生 ＋ 右側パネル（ホーム / コメント / 履歴 / 検索）で構成しています。
 
-**ビルドした exe を配るときの詳しい使い方は [使い方ガイド.md](使い方ガイド.md) にまとめています**（画面写真つき・`images/` を一緒に置いてください）。
-
 ## 主な機能
 
 - ニコニコ動画の URL / `sm` 番号を入れるだけで再生（取得は yt-dlp）
@@ -22,7 +20,6 @@ PySide6 の UI ＋ mpv（python-mpv）での再生 ＋ 右側パネル（ホー�
 | `nico_player.py` | エントリポイント。メインウィンドウ・mpv 再生・ASS 弾幕生成・設定ウィンドウ・ログイン |
 | `nico_panel.py` | 右側パネル（ホーム / コメント・概要 / 履歴 / 検索）と分離ウィンドウ |
 | `nico_api.py` | ニコニコ動画 API 呼び出し、Cookie 保存、設定ファイル読み書き、ASS 生成 |
-| `使い方ガイド.md` / `images/` | 配布用の使い方ガイド（画面写真つき） |
 
 ## 必要なもの
 
@@ -53,7 +50,7 @@ python nico_player.py
 4. `💬` ボタンで弾幕コメントの表示を ON / OFF、パネルは `↗ 分離` で分離ウィンドウにも出せます。
 5. 動画が途中で止まってしまうときは `📦 安定再生`。いま観ている動画を残したいときは `⬇` で MP4 保存します。
 
-## ビルド（配布用 exe）
+## exe ビルド
 
 PyInstaller で `--onedir` ビルドします。
 
@@ -62,10 +59,7 @@ pyinstaller --noconsole --onedir --add-binary "libmpv-2.dll;." --collect-all ima
 ```
 
 - `dist\nico_player\nico_player.exe` ができます。
-- **配るのは `nico_player.exe` 単体ではなく `dist\nico_player` フォルダごと** です（`_internal` に DLL や ffmpeg などの部品が入っています）。
-- 受け取った人が迷わないよう、`使い方ガイド.md` と `images\` を `dist\nico_player\` に入れてから zip にまとめると親切です。
 - `--collect-all Cryptodome` は `pycryptodomex` を入れた環境向けの指定です。入れていないときはこの部分を外してください（無くても再生・保存はできます）。
-- 配るフォルダには `nico_cookies.txt` / `web_profile\` / `nico_config.json` / `downloads\` を入れないでください（ログイン情報は相手のアカウントとして使えてしまいます）。
 
 ## ローカルに作られるファイル（Git 管理外）
 
@@ -76,7 +70,7 @@ __pycache__/  *.pyc  nico_cookies.txt  nico_config.json  web_profile/  downloads
 _danmaku_temp.ass  *.dll  *.exe  build/  dist/  *.spec
 ```
 
-- `nico_cookies.txt` … ログイン Cookie（**他人に渡さない**）
+- `nico_cookies.txt` … ログイン Cookie
 - `nico_config.json` … テーマ・文字サイズなどの設定
 - `web_profile/` … ログイン用 WebEngine のプロファイル
 - `downloads/` … `⬇` で保存した MP4
