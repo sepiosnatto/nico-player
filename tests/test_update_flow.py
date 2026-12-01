@@ -428,6 +428,26 @@ class TwoPaneLayoutSourceTest(unittest.TestCase):
         self.assertNotIn("root.addWidget(self.top_bar_widget)", src)
         self.assertNotIn("root.addWidget(self.ctrl_bar_widget)", src)
 
+    def test_volume_control_lives_in_the_panel_top_row(self):
+        """音量は左ペインの上バーではなく、右パネル最上段の右端にある"""
+        player = self._read("nico_player.py")
+        panel = self._read("nico_panel.py")
+        # 左ペインの上バーからは撤去済み
+        self.assertNotIn('top_bar.addWidget(QLabel("🔊"))', player)
+        self.assertNotIn("top_bar.addWidget(self.vol_slider)", player)
+        self.assertNotIn("self.vol_slider = QSlider", player)
+        # 右パネル最上段（分離ボタンの行）に、右寄せで置かれている
+        self.assertIn("volume_changed = Signal(int)", panel)
+        self.assertIn("self.vol_slider = QSlider(Qt.Horizontal)", panel)
+        self.assertIn("self.vol_slider.valueChanged.connect(self.volume_changed.emit)", panel)
+        bar_src = panel[panel.index("bar.addWidget(self.detach_btn)"):]
+        bar_src = bar_src[:bar_src.index("root.addLayout(bar)")]
+        self.assertLess(bar_src.index("bar.addStretch(1)"),
+                        bar_src.index("bar.addWidget(self.vol_slider)"))
+        # メイン窓がパネルのシグナルを mpv の音量変更に繋いている
+        self.assertIn("self.panel.volume_changed.connect(self.change_volume)", player)
+        self.assertIn("self.player.volume = self.panel.vol_slider.value()", player)
+
     def test_notice_is_created_in_the_panel(self):
         player = self._read("nico_player.py")
         panel = self._read("nico_panel.py")

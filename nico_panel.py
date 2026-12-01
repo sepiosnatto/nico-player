@@ -9,6 +9,7 @@ from PySide6.QtGui import QPixmap, QIcon, QFontMetrics
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QPushButton,
     QListWidget, QListWidgetItem, QLineEdit, QComboBox, QLabel,
+    QSlider,
     QTextBrowser, QMainWindow, QScrollArea, QLayout, QSizePolicy,
     QAbstractItemView, QStackedWidget, QToolTip
 )
@@ -316,6 +317,8 @@ class SidePanelWidget(QWidget):
     detach_toggled = Signal(bool)
     magnet_toggled = Signal(bool)
     maximize_toggled = Signal()
+    # 音量（0〜100）。メイン窓側で mpv の音量に反映する
+    volume_changed = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -354,7 +357,7 @@ class SidePanelWidget(QWidget):
 
         # 最上段コントロールバー
         # テーマ切替・ログイン・最前面はメイン窓の ⚙ 設定ウィンドウへ移したので、
-        # ここは「分離 / 追従」だけのスッキリした並びにする
+        # ここは「分離 / 追従」と音量スライダーだけのスッキリした並びにする
         bar = QHBoxLayout()
         bar.setSpacing(4)
 
@@ -373,9 +376,22 @@ class SidePanelWidget(QWidget):
             b.setFixedHeight(26)
             b.setCursor(Qt.PointingHandCursor)
 
+        # 音量: 左ペインの上バーから右パネル最上段の右端へ移動した。
+        # 分離中もこのパネルごと別窓に付いてくるので、どこでも同じ位置で操作できる。
+        self.vol_icon = QLabel("🔊")
+        self.vol_icon.setToolTip("音量")
+        self.vol_slider = QSlider(Qt.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(80)
+        self.vol_slider.setFixedWidth(90)
+        self.vol_slider.setToolTip("音量（0〜100）")
+        self.vol_slider.valueChanged.connect(self.volume_changed.emit)
+
         bar.addWidget(self.detach_btn)
         bar.addWidget(self.magnet_chk)
         bar.addStretch(1)
+        bar.addWidget(self.vol_icon)
+        bar.addWidget(self.vol_slider)
         root.addLayout(bar)
 
         # 常設検索バー（どのタブからでもすぐ検索できる）

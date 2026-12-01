@@ -386,12 +386,6 @@ class NicoPlayerWindow(QMainWindow):
         self.danmaku_btn.setToolTip("弾幕コメント: ON（押すと OFF）")
         self.danmaku_btn.toggled.connect(self.toggle_danmaku)
 
-        self.vol_slider = QSlider(Qt.Horizontal)
-        self.vol_slider.setRange(0, 100)
-        self.vol_slider.setValue(80)
-        self.vol_slider.setFixedWidth(90)
-        self.vol_slider.valueChanged.connect(self.change_volume)
-
         # ⚙ 設定: アカウント・最前面・文字サイズ・テーマを、
         # ドロップダウンメニューではなく専用の別ウィンドウにまとめる
         self.settings_btn = QPushButton("⚙")
@@ -410,8 +404,6 @@ class NicoPlayerWindow(QMainWindow):
         top_bar.addWidget(self.cache_play_btn)
         top_bar.addWidget(self.save_btn)
         top_bar.addWidget(self.danmaku_btn)
-        top_bar.addWidget(QLabel("🔊"))
-        top_bar.addWidget(self.vol_slider)
         top_bar.addWidget(self.settings_btn)
         # URL 欄は余った幅をもらう。狭いときはここが縮み、ボタンは読める幅を保つ
         top_bar.setStretchFactor(self.url_input, 1)
@@ -491,6 +483,8 @@ class NicoPlayerWindow(QMainWindow):
         self.panel.detach_toggled.connect(self.set_panel_detached)
         self.panel.magnet_toggled.connect(self._on_magnet_toggled)
         self.panel.maximize_toggled.connect(self.toggle_maximize)
+        # 音量スライダーは右パネル最上段（分離中もそのまま使える）
+        self.panel.volume_changed.connect(self.change_volume)
         # パネル一番下の更新のお知らせ（新しい版のときだけ出る）
         self.panel.update_notice_btn.clicked.connect(self.on_update_notice_clicked)
 
@@ -545,7 +539,8 @@ class NicoPlayerWindow(QMainWindow):
             self.player["curl-http-version"] = "2"
         except Exception:
             pass
-        self.player.volume = 80
+        # 音量の初期値はパネルのスライダーを正とする（既定80）
+        self.player.volume = self.panel.vol_slider.value()
         self._apply_mpv_ytdl_options()
 
         @self.player.on_key_press("MBTN_LEFT")
