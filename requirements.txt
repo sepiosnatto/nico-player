@@ -1,0 +1,24 @@
+# nico-player の実行に必要なパッケージ
+#   pip install -r requirements.txt
+#
+# libmpv-2.dll は pip では入りません。Windows 版 mpv の libmpv-2.dll を
+# このフォルダ（nico_player.py と同じ場所）に置いてください。詳細は README.md 参照。
+
+# UI（PySide6-WebEngine はログイン用の WebView に使う。PySide6 とバージョンが揃う）
+PySide6>=6.6
+PySide6-WebEngine>=6.6
+
+# 再生（libmpv を ctypes で叩く）
+python-mpv>=1.0
+
+# 動画 URL の取得・ストリーム抽出
+yt-dlp>=2024.1.1
+
+# ニコニコ動画 API 呼び出し
+requests>=2.31
+
+# 安定再生・MP4 保存で使う ffmpeg を同梱してくれる
+imageio-ffmpeg>=0.4.9
+
+# 暗号化ストリーム（AES-128）の復号を高速化（任意だが入れておくと速い）
+pycryptodomex>=3.19

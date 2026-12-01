@@ -1,17 +1,77 @@
 # nico-player
 
-ニコニコ動画のコメントを ASS 字幕として mpv に重ねて表示する、デスクトップ向けプレイヤー。
+ニコニコ動画の動画を、コメントが画面を流れる「弾幕」付きのまま観られる Windows 用のデスクトッププレイヤーです。
 PySide6 の UI ＋ mpv（python-mpv）での再生 ＋ 右側パネル（ホーム / コメント / 履歴 / 検索）で構成しています。
+
+![メイン画面](images/main_window.png)
+
+ブラウザで観るよりコメントが読みやすく、動画を MP4 で保存したり、コメント欄を別ウィンドウに切り離したりもできます。
+ニコニコ動画の非公式なサードパーティ製ツールです（[注意](#注意免責事項)）。
 
 ## 主な機能
 
-- ニコニコ動画の URL / `sm` 番号を入れるだけで再生（取得は yt-dlp）
-- コメントを ASS 字幕として動画の上に重ねて表示。流れるコメント・上下固定コメントに対応
+- ニコニコ動画の URL / `sm` 番号を入れるだけで再生（動画 URL の取得は yt-dlp）
+- コメントを ASS 字幕として動画の上に重ねて表示。流れるコメント・上下固定のコメントに対応
 - 右パネル：`🏠 ホーム`（おすすめ / フォロー新着）、`💬 コメント`（一覧・概要）、`🕒 履歴`、`🔍 検索`
-- `📦 安定再生`：一度ローカルの一時フォルダに落としてから再生。途中で止まる動画向け
+- `📦 安定再生`：一度ローカルの一時フォルダに落としてから再生。途中で止まってしまう動画向け
 - `⬇` で MP4 保存（`downloads/` へ）
-- 右パネルを別ウィンドウに分離（`↗ 分離` / `🧲 追従`）
+- 右パネルを別ウィンドウに分離（`↗ 分離` / `🧲 追従`）。画面共有やデュアルディスプレイ向け
 - `⚙` 設定ウィンドウ：アカウント（ログイン）、常に最前面、コメントの文字サイズ、テーマ
+- ログインすると履歴・フォロー新着・マイリストなどが使える（Cookie はフォルダ内に保存）
+
+## ダウンロードして使う（Windows）
+
+Python のインストールは要りません。
+
+1. [Releases](https://github.com/sepiosnatto/nico-player/releases) から最新版の `nico_player-windows-x64.zip` をダウンロードします。
+2. zip を**解凍**して、できた `nico_player` フォルダを好きな場所に置きます。
+3. フォルダの中の **`nico_player.exe` をダブルクリック**して起動します。
+   - 初回は起動に数秒かかることがあります。
+   - 「Windows によって PC が保護されました」と青い画面が出たら、「詳細情報」→「実行」で起動できます（署名のないアプリでよく出る警告です）。
+4. 動画を見るにはインターネット接続が必要です。ログインすると履歴やフォロー新着も使えます。
+
+> **`nico_player.exe` は `_internal` フォルダとセットで動きます。**
+> `nico_player.exe` だけを別の場所にコピーすると起動できません。移動やバックアップのときは `nico_player` フォルダごと扱ってください。
+
+操作の詳しい説明は、zip に同梱している **[使い方ガイド.md](使い方ガイド.md)**（画面写真つき）を読んでください。
+
+## ソースコードから動かす
+
+Windows で Python 3.10 以上を想定しています（動作確認は Windows ＋ Python 3.12）。
+
+```powershell
+git clone https://github.com/sepiosnatto/nico-player.git
+cd nico-player
+
+python -m venv .venv
+.\.venv\Scripts\activate
+
+pip install -r requirements.txt
+```
+
+**`libmpv-2.dll` をこのフォルダに置きます。** PyPI では入らないので、mpv の Windows 向け配布ビルドから取得してください。
+
+- [shinchiro/mpv-winbuild-cmake の Releases](https://github.com/shinchiro/mpv-winbuild-cmake/releases) から `mpv-dev-x86_64-*.7z` をダウンロード
+- 7-Zip で展開し、中の **`libmpv-2.dll`** を `nico_player.py` と同じフォルダにコピー
+
+起動します。
+
+```powershell
+python nico_player.py
+```
+
+`nico_player.py` は起動時に自分のフォルダを `PATH` と DLL 検索パスへ追加するので、DLL はフォルダに置くだけで見つかります。
+
+### 依存パッケージについて
+
+| パッケージ | 用途 |
+| --- | --- |
+| `PySide6` / `PySide6-WebEngine` | UI と、ログインに使う WebView |
+| `python-mpv` | mpv（`libmpv-2.dll`）での再生 |
+| `yt-dlp` | 動画 URL・ストリームの取得 |
+| `requests` | ニコニコ動画 API の呼び出し |
+| `imageio-ffmpeg` | `📦 安定再生` と `⬇` 保存で使う ffmpeg を同梱。自分で用意した `ffmpeg.exe` を `PATH` かこのフォルダに置いても構いません（その順に探します） |
+| `pycryptodomex` | 暗号化ストリーム（AES-128）の復号を高速化（任意） |
 
 ## ファイル構成
 
@@ -20,35 +80,26 @@ PySide6 の UI ＋ mpv（python-mpv）での再生 ＋ 右側パネル（ホー�
 | `nico_player.py` | エントリポイント。メインウィンドウ・mpv 再生・ASS 弾幕生成・設定ウィンドウ・ログイン |
 | `nico_panel.py` | 右側パネル（ホーム / コメント・概要 / 履歴 / 検索）と分離ウィンドウ |
 | `nico_api.py` | ニコニコ動画 API 呼び出し、Cookie 保存、設定ファイル読み書き、ASS 生成 |
+| `requirements.txt` | 依存パッケージ |
+| `使い方ガイド.md` | 画面写真つきの操作ガイド（配布 zip にも同梱） |
+| `images/` | README・ガイドで使うスクリーンショット |
+| `.github/workflows/release.yml` | Windows 用 zip の自動ビルド（タグ push で Releases に添付） |
+| `LICENSE` / `THIRD_PARTY_NOTICES.md` | 本体の MIT ライセンスと、同梱ライブラリのライセンス |
 
-## 必要なもの
+### リリースビルド
 
-- Python 3.10 以上（動作確認は Windows）
-- 依存パッケージ
+`v1.0.0` のようなタグを push すると、GitHub Actions が Windows 用の `nico_player-windows-x64.zip` を組み立てて Releases に添付します。手元でビルドする場合:
 
-```
-pip install PySide6 PySide6-WebEngine python-mpv yt-dlp requests imageio-ffmpeg
-```
-
-- **`imageio-ffmpeg`**: `📦 安定再生` と `⬇` 保存で使う ffmpeg（映像+音声の結合に必要）を同梱してくれます。
-  自分で用意した `ffmpeg.exe` を `PATH` かこのフォルダに置いても構いません（その順に探します）。
-- **`pycryptodomex`（任意）**: 暗号化ストリーム（AES-128）の復号が速くなります。`pip install pycryptodomex`
-- **libmpv**: `libmpv-2.dll`（Windows 版 mpv の `libmpv-2.dll`）を、このリポジトリと同じフォルダに置いてください。
-  `nico_player.py` は起動時に自分のフォルダを `PATH` と DLL 検索パスへ追加します。
-
-## 起動
-
-```
-python nico_player.py
+```powershell
+pip install pyinstaller
+pyinstaller --noconfirm --clean --noconsole --onedir --name nico_player `
+  --add-binary "libmpv-2.dll;." `
+  --collect-all imageio_ffmpeg `
+  --collect-all Cryptodome `
+  nico_player.py
 ```
 
-## 使い方の流れ
-
-1. 上部バー右端の `⚙` を押して設定ウィンドウを開き、「アカウント」の `ログイン画面を開く` からニコニコ動画にログインします（ログイン後は `👑 プレミアム会員` / `🟢 一般会員` の表示に変わります）。Cookie はフォルダ内の `nico_cookies.txt` に保存されます。
-2. 上部の入力欄に動画 URL か動画 ID（`sm...` / `so...` など）を入れて `▶ 再生`（Enter でも同じ）。
-3. 右側パネルでコメント一覧・投稿者情報・タグ・履歴・検索を確認できます。コメントをクリックするとその時間へシークします。
-4. `💬` ボタンで弾幕コメントの表示を ON / OFF、パネルは `↗ 分離` で分離ウィンドウにも出せます。
-5. 動画が途中で止まってしまうときは `📦 安定再生`。いま観ている動画を残したいときは `⬇` で MP4 保存します。
+`dist/nico_player/` に `使い方ガイド.md`・`images/`・`LICENSE` をコピーしてから zip にしてください。
 
 ## ローカルに作られるファイル（Git 管理外）
 
@@ -59,14 +110,36 @@ __pycache__/  *.pyc  nico_cookies.txt  nico_config.json  web_profile/  downloads
 _danmaku_temp.ass  *.dll  *.exe  build/  dist/  *.spec
 ```
 
-- `nico_cookies.txt` … ログイン Cookie
+- `nico_cookies.txt` … ログイン Cookie（他人に見せない・共有しない）
 - `nico_config.json` … テーマ・文字サイズなどの設定
 - `web_profile/` … ログイン用 WebEngine のプロファイル
 - `downloads/` … `⬇` で保存した MP4
 - `_danmaku_temp.ass` … 再生時に生成される一時的な ASS 字幕
 - `%TEMP%\nico_player_cache` … `📦 安定再生` 用の一時ファイル（別の動画に切り替える／アプリを閉じると削除）
 
-## メモ
+## 注意・免責事項
 
-- ニコニコ動画の仕様変更で API（`nico_api.py`）が通らなくなることがあります。
-- Cookie が切れたら（およそ 30 日）、`⚙` → `ログイン画面を開く` からログインし直すと `nico_cookies.txt` が更新されます。
+- 本アプリは**ニコニコ動画の非公式なサードパーティ製ツール**です。株式会社ドワンゴおよびニコニコ動画とは一切関係ありません。
+- ニコニコ動画側の仕様変更や API の変更で、予告なく動かなくなることがあります。
+- 動画のダウンロード・保存は、**私的利用の範囲**で、各サービスの利用規約を守って行ってください。保存した動画の再配布・公開はできません。
+- 本アプリの使用によって生じた損害・不利益について、作者は責任を負いません。**自己責任で**ご利用ください。
+- ログイン情報（`nico_cookies.txt`、`web_profile/`）はあなたのアカウントそのものです。他人に渡したり、リポジトリにコミットしたりしないでください。
+
+## ライセンス
+
+本体（`nico_player.py` / `nico_panel.py` / `nico_api.py` と文書）は **MIT License**（[LICENSE](LICENSE)）です。
+
+同梱・依存するサードパーティ製ソフトウェアは、それぞれのライセンスに従います。
+
+| コンポーネント | ライセンス |
+| --- | --- |
+| PySide6 / Qt for Python | LGPL-3.0（または GPL / 商用） |
+| python-mpv | GPLv2+ または LGPLv2.1+（本アプリは LGPLv2.1+ で利用） |
+| libmpv / mpv（`libmpv-2.dll`） | GPLv2+（Windows 向け配布ビルド） |
+| yt-dlp | Unlicense |
+| imageio-ffmpeg | BSD-2-Clause |
+| ffmpeg | FFmpeg 本体のライセンス（ビルドにより LGPL / GPL） |
+| pycryptodomex | BSD-2-Clause / Public Domain |
+| requests | Apache-2.0 |
+
+詳しくは [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
