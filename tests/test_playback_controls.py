@@ -141,20 +141,16 @@ class GpuDecodeTest(unittest.TestCase):
         # mpv 推奨の軽量プロファイルを指定する
         self.assertIn('"profile": "fast"', self.kwargs)
 
-    def test_vo_gpu(self):
-        self.assertIn('"vo": "gpu"', self.kwargs)
-
-    def test_gpu_api_d3d11_on_windows(self):
-        # Windows の Qt wid 埋め込みでは、OpenGL(WGL) コンテキストだと
-        # d3d11va が失敗して hwdec=no に落ちるので、描画 API を d3d11 に固定する
-        self.assertIn('mpv_kwargs["gpu-api"] = "d3d11"', self.src)
-        # 他の OS には無い値なので Windows のときだけ渡す
-        idx = self.src.index('mpv_kwargs["gpu-api"] = "d3d11"')
-        before = self.src[:idx]
-        self.assertIn('if sys.platform == "win32":', before[-200:])
+    def test_vo_from_config(self):
+        # vo / gpu-api は直書きせず、⚙ 設定の vo_mode から入れる
+        # （実機で vo=gpu + gpu-api=d3d11 が 1.00fps になったため）
+        self.assertIn("VO_DEFAULT = nico_vo.VO_DEFAULT", self.src)
+        self.assertIn('mpv_kwargs.update(vo_kwargs(self.vo_mode))', self.src)
+        self.assertNotIn('"vo": "gpu"', self.kwargs)
+        self.assertNotIn('mpv_kwargs["gpu-api"] = "d3d11"', self.src)
 
     def test_profile_fallback_then_vo_fallback(self):
-        # 古い libmpv では profile=fast → gpu-api → vo=gpu の順に外して起動を続ける
+        # 古い libmpv では profile=fast → gpu-api → vo の順に外して起動を続ける
         self.assertIn('("profile",)', self.src)
         self.assertIn('("profile", "gpu-api")', self.src)
         self.assertIn('("profile", "gpu-api", "vo")', self.src)

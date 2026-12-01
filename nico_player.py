@@ -26,9 +26,13 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 
 import nico_api
 import nico_updater
+import nico_vo
 from nico_panel import SidePanelWidget, DetachedPanelWindow
 from nico_settings import SettingsDialog
 from nico_update_check import UpdateChecker
+# ⚙ 設定の「再生（GPU）」で選べる映像出力方式（nico_config.json の vo_mode）。
+# 定義は nico_vo.py（Qt / mpv 非依存）に置いてある。
+from nico_vo import normalize_vo_mode, vo_kwargs
 
 
 # ffmpeg が無いと yt-dlp は映像+音声の結合ができず、
@@ -286,15 +290,22 @@ _PROP_EMPTY = "値が空（None）"
 MPV_FALLBACKS = (
     ("既定の設定", ()),
     ("profile=fast を外して再試行", ("profile",)),
-    ("gpu-api=d3d11 を外して再試行", ("profile", "gpu-api")),
-    ("vo=gpu も外して再試行", ("profile", "gpu-api", "vo")),
+    ("gpu-api を外して再試行", ("profile", "gpu-api")),
+    ("vo も外して再試行", ("profile", "gpu-api", "vo")),
 )
+
+
+# 映像出力方式（vo_mode）の定義は nico_vo.py（Qt / mpv 非依存）にある。
+# 実機で vo=gpu + gpu-api=d3d11 が 1280x720@1.00fps まで落ちたため、
+# vo / gpu-api を mpv に任せる auto が既定。
+VO_MODES = nico_vo.VO_MODES
+VO_DEFAULT = nico_vo.VO_DEFAULT
 
 
 def create_mpv_player(mpv_module, mpv_kwargs, log=None):
     """古い libmpv でも起動できるように、新しいオプションから順に外して再試行する
 
-    profile=fast / gpu-api / vo=gpu を知らない libmpv ビルドでは、そのまま
+    profile=fast / gpu-api / vo を知らない libmpv ビルドでは、そのまま
     渡すと初期化に失敗して何も再生できなくなる。失敗したら次の段階に進み、
     どの段階で初期化できたかをログに残す（hwdec は最後まで外さない）。
     どの段階でもだめなら、最初の例外を投げて呼び出し側に知らせる。
@@ -346,7 +357,9 @@ class NicoPlayerWindow(QMainWindow):
     HWDEC_MODES = ("auto", "auto-copy", "d3d11va-copy", "d3d11va",
                    "auto-safe", "no")
     HWDEC_DEFAULT = "auto"
-
+    # ⚙ 設定の「再生（GPU）」で選べる映像出力方式（nico_config.json の vo_mode）
+    VO_MODES = nico_vo.VO_MODES
+    VO_DEFAULT = nico_vo.VO_DEFAULT
     def __init__(self):
         super().__init__()
         self.setWindowTitle("ニコ動 ASS弾幕プレイヤー（統合版）")
@@ -402,6 +415,8 @@ class NicoPlayerWindow(QMainWindow):
         self.config = nico_api.load_config()
         # 実際に要求するデコーダ（設定画面で変更できる。既定は auto）
         self.hwdec_mode = self._load_hwdec_mode()
+        # 映像出力方式（設定画面で変更できる。既定は mpv お任せの auto）
+        self.vo_mode = self._load_vo_mode()
         # コメント欄の文字サイズ（⚙ 設定で変更。未保存なら 13pt）
         try:
             self.comment_font_size = int(self.config.get("comment_font_size", 13))
@@ -670,23 +685,21 @@ class NicoPlayerWindow(QMainWindow):
             #                     auto-safe が no に落ちた環境でも GPU に乗りやすい。
             #   profile=fast    … mpv 推奨の軽量設定（描画の簡略化）。mpv 自身が
             #                     「profile=fast / hwdec=auto を試して」と出す警告に合わせる。
-            #   vo=gpu          … 映像を GPU で描画する。コメント（ASS 字幕）は映像に
-            #                     焼き込まず、GPU 側で別レイヤーとして合成される。
+            #   vo / gpu-api    … 下の vo_kwargs（⚙ 設定の映像出力）で決める。
+            #                     auto なら指定せず mpv に任せる。
             "hwdec": hwdec_mode,
             "profile": "fast",
-            "vo": "gpu",
         }
-        # Windows の Qt `wid` 埋め込みでは、vo=gpu の既定コンテキスト（OpenGL/WGL）
-        # だと D3D11VA が使えず hwdec=no（ソフトウェアデコード）に落ちやすい。
-        # gpu の描画 API を d3d11 に固定すると、同じウィンドウに D3D11 で描画しつつ
-        # hwdec=auto / d3d11va がそのまま通る。他の OS には存在しない値なので
-        # Windows のときだけ渡す。
-        if sys.platform == "win32":
-            mpv_kwargs["gpu-api"] = "d3d11"
+        # 映像出力方式（⚙ 設定の vo_mode）。実機で vo=gpu + gpu-api=d3d11 が
+        # 1280x720@1.00fps に落ちたため、既定の auto では vo / gpu-api を
+        # 指定せず mpv に任せる。gpu-d3d11 / gpu-opengl / direct3d を選ぶと
+        # その組み合わせを渡す（切り分け用）。
+        # vo は起動時オプションなので、変更はアプリ再起動後に反映される。
+        mpv_kwargs.update(vo_kwargs(self.vo_mode))
         if os.path.exists(ytdlp_path):
             mpv_kwargs["script_opts"] = f"ytdl_hook-ytdl_path={ytdlp_path}"
 
-        # 古い libmpv ビルドは profile=fast / gpu-api / vo=gpu を知らないことが
+        # 古い libmpv ビルドは profile=fast / gpu-api / vo を知らないことが
         # ある。初期化に失敗したら「新しいオプションから順に外して」再試行し、
         # どの段階で初期化できたかをログに残す（実機で起動できない事故を防ぐ）。
         self.player = create_mpv_player(mpv, mpv_kwargs)
@@ -1402,6 +1415,31 @@ class NicoPlayerWindow(QMainWindow):
             print(f"[mpv:hwdec] デコーダを hwdec={mode} に変更（次の再生・シークから反映）", flush=True)
         except Exception as e:
             print(f"[mpv:hwdec] 再生中の変更に失敗（次回起動から適用）: {e}", flush=True)
+
+    def _load_vo_mode(self) -> str:
+        """nico_config.json の vo_mode を読み、知らない値なら既定の auto に戻す"""
+        raw = (self.config or {}).get("vo_mode", self.VO_DEFAULT)
+        return normalize_vo_mode(raw)
+
+    def set_vo_mode(self, mode: str):
+        """⚙ 設定のコンボから呼ばれる。設定を保存する（反映は次回起動）
+
+        vo は mpv の起動時オプションなので、再生中の player には反映できない。
+        設定だけ保存し、再起動後に適用する。
+        """
+        mode = str(mode or "").strip().lower()
+        if mode not in self.VO_MODES:
+            print(f"[mpv:vo] 未対応の映像出力: {mode}", flush=True)
+            return
+        self.vo_mode = mode
+        try:
+            self.config["vo_mode"] = mode
+            nico_api.save_config(self.config)
+        except Exception as e:
+            print(f"[mpv:vo] 設定を保存できませんでした: {e}", flush=True)
+        vo_detail = " ".join(f"{k}={v}" for k, v in vo_kwargs(mode).items()) or "vo 指定なし"
+        print(f"[mpv:vo] 映像出力を {mode} に変更（{vo_detail} / 次回起動から反映）",
+              flush=True)
 
     # --- GPU（hwdec）診断 ---------------------------------------------
     # 「本当に GPU で動いているのか」を、憶測ではなく mpv が実際に使っている

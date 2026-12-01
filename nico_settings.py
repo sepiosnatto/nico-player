@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 import nico_api
+import nico_vo
 
 
 class SettingsDialog(QDialog):
@@ -128,6 +129,37 @@ class SettingsDialog(QDialog):
         gpu_box = QGroupBox("再生（GPU）")
         g_lay = QVBoxLayout(gpu_box)
         g_lay.setSpacing(4)
+
+        # 映像出力方式の切替（vo=gpu + gpu-api=d3d11 で映像が 1fps まで落ちた
+        # 実機の切り分け用）。vo は mpv の起動時オプションなので、変更は
+        # 設定に保存だけして次回起動から反映する。
+        vo_row = QHBoxLayout()
+        vo_row.addWidget(QLabel("映像出力:"))
+        vo_row.addStretch(1)
+        self.vo_combo = QComboBox()
+        # 値と並びは nico_vo.VO_MODES と同じ（定義を一か所にまとめてある）
+        for label, value in nico_vo.VO_MODE_LABELS:
+            self.vo_combo.addItem(label, value)
+        self.vo_combo.setToolTip(
+            "映像の描画方法（mpv の vo）を選びます。\n"
+            "自動（mpv お任せ）: vo / gpu-api を指定せず mpv の既定に任せる（推奨）\n"
+            "GPU / Direct3D 11: vo=gpu + gpu-api=d3d11（Windows 向け）\n"
+            "GPU / OpenGL: vo=gpu + gpu-api=opengl\n"
+            "Direct3D（軽量・互換）: vo=direct3d（古い環境向け）\n"
+            "※変更はアプリを再起動すると反映されます。"
+        )
+        current_vo = getattr(host, "vo_mode", None) or getattr(host, "VO_DEFAULT", "auto")
+        vo_idx = self.vo_combo.findData(current_vo)
+        if vo_idx >= 0:
+            self.vo_combo.setCurrentIndex(vo_idx)
+        self.vo_combo.currentIndexChanged.connect(self._on_vo_mode_changed)
+        vo_row.addWidget(self.vo_combo)
+        g_lay.addLayout(vo_row)
+
+        self.vo_note_lbl = QLabel("※映像出力の変更はアプリ再起動後に反映されます。")
+        self.vo_note_lbl.setWordWrap(True)
+        self.vo_note_lbl.setStyleSheet("color: #888888; font-size: 11px;")
+        g_lay.addWidget(self.vo_note_lbl)
 
         # デコード方式の切替（auto で GPU に乗らない環境で auto-copy / no を
         # すぐ試せるようにする）。変更は設定に保存し、次の再生・シークから反映。
@@ -256,6 +288,14 @@ class SettingsDialog(QDialog):
             pass
         # デコード方式のコンボも本体側の値に合わせる
         try:
+            index = self.vo_combo.findData(getattr(self.host, "vo_mode", "auto"))
+            if index >= 0:
+                self.vo_combo.blockSignals(True)
+                self.vo_combo.setCurrentIndex(index)
+                self.vo_combo.blockSignals(False)
+        except Exception:
+            pass
+        try:
             index = self.hwdec_combo.findData(getattr(self.host, "hwdec_mode", "auto"))
             if index >= 0:
                 self.hwdec_combo.blockSignals(True)
@@ -327,6 +367,25 @@ class SettingsDialog(QDialog):
         try:
             self.diag_lbl.setText(summary or "再生状態: 未再生")
             self.diag_detail_lbl.setText(detail or "")
+        except Exception:
+            pass
+
+    def _on_vo_mode_changed(self, index: int):
+        """映像出力のコンボが変わったら設定に保存し、再起動の注記を出す"""
+        try:
+            mode = self.vo_combo.itemData(index)
+        except Exception:
+            return
+        setter = getattr(self.host, "set_vo_mode", None)
+        if not (mode and callable(setter)):
+            return
+        setter(mode)
+        # 再起動して初めて反映されるので、変えたことが分かる文にする
+        try:
+            label = self.vo_combo.itemText(index)
+            self.vo_note_lbl.setText(
+                f"※映像出力を「{label}」に変更しました。アプリ再起動後に反映されます。"
+            )
         except Exception:
             pass
 
