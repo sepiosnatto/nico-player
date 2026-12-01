@@ -1,0 +1,182 @@
+name: Build Windows package
+
+# v* タグを push すると GitHub Releases に zip を添付します。
+# 手動実行（workflow_dispatch）ではビルドして Artifact に保存するだけです。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      # libmpv-2.dll は PyPI から入らないので、mpv の Windows 向け配布ビルド
+      # （shinchiro/mpv-winbuild-cmake）の最新リリースから取得する。
+      # mpv-dev-*.7z の中身はルートに include/ libmpv.dll.a libmpv-2.dll。
+      - name: Fetch libmpv-2.dll
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{
+            "Authorization" = "Bearer ${{ github.token }}"
+            "Accept"        = "application/vnd.github+json"
+            "User-Agent"    = "nico-player-build"
+          }
+
+          $release = Invoke-RestMethod -Headers $headers `
+            -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
+          Write-Host "mpv-winbuild release: $($release.tag_name)"
+
+          # x86_64 の通常ビルド（v3 = AVX2 必須版は避ける）
+          $asset = $release.assets |
+            Where-Object { $_.name -match '^mpv-dev-x86_64-[0-9]{8}-git-[0-9a-f]+\.7z$' } |
+            Select-Object -First 1
+          if (-not $asset) {
+            throw "mpv-dev-x86_64-*.7z がリリース $($release.tag_name) に見つかりませんでした"
+          }
+          Write-Host "asset: $($asset.name)"
+
+          New-Item -ItemType Directory -Force -Path ".\.build_deps" | Out-Null
+          $archive = ".\.build_deps\$($asset.name)"
+          Invoke-WebRequest -Headers @{ "User-Agent" = "nico-player-build" } `
+            -Uri $asset.browser_download_url -OutFile $archive
+          $sizeMb = [math]::Round((Get-Item $archive).Length / 1048576, 1)
+          Write-Host "downloaded: $sizeMb MB"
+
+          $sevenZip = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
+          if (-not (Test-Path $sevenZip)) {
+            $cmd = Get-Command 7z -ErrorAction SilentlyContinue
+            if ($cmd) { $sevenZip = $cmd.Source }
+          }
+          if (-not (Test-Path $sevenZip)) { throw "7z.exe が見つかりませんでした" }
+
+          $outDir = ".\.build_deps\mpv"
+          & $sevenZip x $archive "-o$outDir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z の展開に失敗しました（exit $LASTEXITCODE）" }
+
+          $dll = Get-ChildItem -Path $outDir -Filter "libmpv-2.dll" -Recurse | Select-Object -First 1
+          if (-not $dll) { throw "libmpv-2.dll が展開先に見つかりませんでした" }
+          Copy-Item $dll.FullName ".\libmpv-2.dll" -Force
+          Write-Host "placed libmpv-2.dll ($([math]::Round($dll.Length / 1048576, 1)) MB)"
+
+          # 配布物に同梱する GPL / LGPL のライセンス全文を取得（失敗してもビルドは続ける）
+          New-Item -ItemType Directory -Force -Path ".\licenses" | Out-Null
+          $urls = New-Object System.Collections.Generic.List[string]
+          if ($asset.name -match "-git-([0-9a-f]{7,40})\.7z$") {
+            $urls.Add("https://raw.githubusercontent.com/mpv-player/mpv/$($Matches[1])/LICENSE.GPL")
+            $urls.Add("https://raw.githubusercontent.com/mpv-player/mpv/$($Matches[1])/LICENSE.LGPL")
+          }
+          $urls.Add("https://raw.githubusercontent.com/mpv-player/mpv/master/LICENSE.GPL")
+          $urls.Add("https://raw.githubusercontent.com/mpv-player/mpv/master/LICENSE.LGPL")
+          foreach ($url in $urls) {
+            $name = "mpv-" + ($url -split "/")[-1]
+            $dest = Join-Path ".\licenses" $name
+            if (Test-Path $dest) { continue }
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $dest -Headers @{ "User-Agent" = "nico-player-build" }
+              Write-Host "fetched $name"
+            } catch {
+              Write-Warning "license text の取得に失敗（$url）: $($_.Exception.Message)"
+            }
+          }
+
+      - name: Build with PyInstaller
+        run: >
+          pyinstaller --noconfirm --clean --noconsole --onedir --name nico_player
+          --add-binary "libmpv-2.dll;."
+          --collect-all imageio_ffmpeg
+          --collect-all Cryptodome
+          nico_player.py
+
+      - name: Assemble package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dist = "dist\nico_player"
+          if (-not (Test-Path "$dist\nico_player.exe")) { throw "dist\nico_player\nico_player.exe が見つかりません" }
+
+          # PyInstaller 6 では --add-binary の "." は _internal の中に入る。
+          # アプリは exe と同じフォルダを DLL 検索パスに追加するので、ルートへ移す。
+          $dllRoot = Join-Path $dist "libmpv-2.dll"
+          if (-not (Test-Path $dllRoot)) {
+            $inner = Join-Path $dist "_internal\libmpv-2.dll"
+            if (Test-Path $inner) { Move-Item $inner $dllRoot -Force }
+          }
+          if (-not (Test-Path $dllRoot)) { throw "dist に libmpv-2.dll が入っていません" }
+          $sizeMb = [math]::Round((Get-Item $dllRoot).Length / 1048576, 1)
+          Write-Host "libmpv-2.dll: $sizeMb MB"
+
+          Copy-Item "使い方ガイド.md" $dist -Force
+          Copy-Item "README.md" $dist -Force
+          Copy-Item "LICENSE" $dist -Force
+          Copy-Item "THIRD_PARTY_NOTICES.md" $dist -Force
+          Copy-Item "images" $dist -Recurse -Force
+          if (Test-Path ".\licenses") { Copy-Item ".\licenses" $dist -Recurse -Force }
+
+          Compress-Archive -Path $dist -DestinationPath "nico_player-windows-x64.zip" -Force
+          $sizeMb = [math]::Round((Get-Item "nico_player-windows-x64.zip").Length / 1048576, 1)
+          Write-Host "zip: $sizeMb MB"
+
+          # zip を解凍して中身を確認（実際に使う手順と同じ）
+          Expand-Archive -Path "nico_player-windows-x64.zip" -DestinationPath ".\.verify" -Force
+          foreach ($need in @("nico_player.exe", "libmpv-2.dll", "使い方ガイド.md", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
+            if (-not (Test-Path (Join-Path ".\.verify\nico_player" $need))) { throw "zip に $need が入っていません" }
+          }
+          if (-not (Test-Path ".\.verify\nico_player\_internal")) { throw "zip に _internal が入っていません" }
+          Write-Host "verified top-level entries: $((Get-ChildItem ".\.verify\nico_player" | Measure-Object).Count)"
+          Remove-Item ".\.verify" -Recurse -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nico_player-windows-x64
+          path: nico_player-windows-x64.zip
+          retention-days: 14
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: nico_player-windows-x64.zip
+          body: |
+            ## nico-player ${{ github.ref_name }}
+
+            ニコニコ動画のコメントを画面に流したまま観られる、Windows 用のデスクトッププレイヤーです。
+            コメントは ASS 字幕として動画の上に重ねて表示し、右パネルで一覧・概要・履歴・検索ができます。
+
+            ### ダウンロードと起動
+
+            1. 下の `nico_player-windows-x64.zip` をダウンロード
+            2. 解凍してできた `nico_player` フォルダを好きな場所に置く（**exe だけを移動しない**）
+            3. `nico_player.exe` をダブルクリック
+            4. 初回に「Windows によって PC が保護されました」と出たら「詳細情報」→「実行」
+
+            詳しい操作は、同梱の `使い方ガイド.md` を読んでください。
+
+            ### 注意
+
+            - ニコニコ動画の非公式なサードパーティ製ツールです。ドワンゴ／ニコニコ動画とは関係ありません。
+            - ニコニコ動画側の仕様変更で動かなくなることがあります。
+            - 動画の保存は私的利用の範囲で、各自の責任で行ってください。
+            - 本体は MIT License。同梱ライブラリはそれぞれのライセンスに従います（`THIRD_PARTY_NOTICES.md` / `licenses/`）。
+
