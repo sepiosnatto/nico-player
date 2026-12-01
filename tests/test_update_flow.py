@@ -325,7 +325,7 @@ class ButtonLabelTest(unittest.TestCase):
     def test_icon_only_buttons_are_kept(self):
         texts = self._button_texts("nico_player.py") + self._button_texts("nico_panel.py")
         # アイコンだけのボタンは変更しない（消えていないこと）
-        for icon in ("⚙", "⬇", "💬", "⏸", "🔄"):
+        for icon in ("⚙", "⬇", "💬", "⏸", "🔄", "🔁"):
             self.assertIn(icon, texts)
 
 

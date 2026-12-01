@@ -427,10 +427,21 @@ class NicoPlayerWindow(QMainWindow):
         self.pause_btn.setFixedWidth(40)
         self.pause_btn.clicked.connect(self.toggle_pause)
 
-        self.back10_btn = QPushButton("10秒戻る")
+        self.back10_btn = QPushButton("←10s")
+        self.back10_btn.setToolTip("10秒戻る")
         self.back10_btn.clicked.connect(lambda: self.seek_relative(-10))
-        self.fwd10_btn = QPushButton("10秒進む")
+        self.fwd10_btn = QPushButton("10s→")
+        self.fwd10_btn.setToolTip("10秒進む")
         self.fwd10_btn.clicked.connect(lambda: self.seek_relative(10))
+
+        # 🔁 リピート再生: 同じ動画を繰り返し観たいときに使うトグル
+        # （mpv の loop-file を inf / no で切り替える。アイコンだけのボタン）
+        self.repeat_btn = QPushButton("🔁")
+        self.repeat_btn.setCheckable(True)
+        self.repeat_btn.setChecked(False)
+        self.repeat_btn.setFixedWidth(35)
+        self.repeat_btn.setToolTip("リピート再生（オン / オフ）")
+        self.repeat_btn.toggled.connect(self.toggle_repeat)
 
         self.seek_slider = QSlider(Qt.Horizontal)
         self.seek_slider.setRange(0, 1000)
@@ -457,13 +468,15 @@ class NicoPlayerWindow(QMainWindow):
         self.full_btn.clicked.connect(self.toggle_video_fullscreen)
 
         for b in (self.pause_btn, self.back10_btn, self.fwd10_btn,
-                  self.panel_toggle_btn, self.win_max_btn, self.full_btn):
+                  self.repeat_btn, self.panel_toggle_btn, self.win_max_btn,
+                  self.full_btn):
             b.setFixedHeight(28)
             b.setCursor(Qt.PointingHandCursor)
 
         ctrl_bar.addWidget(self.pause_btn)
         ctrl_bar.addWidget(self.back10_btn)
         ctrl_bar.addWidget(self.fwd10_btn)
+        ctrl_bar.addWidget(self.repeat_btn)
         ctrl_bar.addWidget(self.seek_slider, 1)
         ctrl_bar.addWidget(self.time_label)
         ctrl_bar.addWidget(self.panel_toggle_btn)
@@ -528,11 +541,25 @@ class NicoPlayerWindow(QMainWindow):
             "log_handler": self._on_mpv_log,
             # 上の log_handler には warn 以上だけを流す（info/debug は出さない）
             "loglevel": "warn",
+            # 高解像度動画＋コメント再生の軽量化:
+            #   hwdec=auto-safe … GPU デコード（Windows なら D3D11VA 等）を安全に使う。
+            #                     非対応の環境では自動でソフトウェアデコードに戻る。
+            #   vo=gpu          … 映像を GPU で描画する。コメント（ASS 字幕）は映像に
+            #                     焼き込まず、GPU 側で別レイヤーとして合成される。
+            "hwdec": "auto-safe",
+            "vo": "gpu",
         }
         if os.path.exists(ytdlp_path):
             mpv_kwargs["script_opts"] = f"ytdl_hook-ytdl_path={ytdlp_path}"
 
-        self.player = mpv.MPV(**mpv_kwargs)
+        try:
+            self.player = mpv.MPV(**mpv_kwargs)
+        except Exception as e:
+            # 古い libmpv ビルドなどで vo=gpu が使えない場合でも起動できるように、
+            # vo の明示指定だけを外して再試行する（hwdec は auto-safe なので残す）
+            print(f"[mpv:init] vo=gpu で初期化できなかったため既定の vo で再試行: {e}")
+            mpv_kwargs.pop("vo", None)
+            self.player = mpv.MPV(**mpv_kwargs)
         # HTTP/3 (QUIC) 起因で映像ストリームだけ切れるのを避けるため HTTP/2 を試す。
         # 対応していない libmpv ビルドでも落ちないように best-effort で設定する。
         try:
@@ -563,6 +590,8 @@ class NicoPlayerWindow(QMainWindow):
 
         @self.player.property_observer("eof-reached")
         def _obs_eof(_name, val):
+            # リピート再生中（loop-file=inf）は mpv が eof-reached を立てずに
+            # 先頭へ戻るため、下の自動再接続には入らない。
             # このコールバックは libmpv のスレッドから来る。
             # QTimer.singleShot をここで張ってもイベントループが無く発火しないので、
             # メインスレッド側のスロットへシグナルで渡す。
@@ -1869,6 +1898,13 @@ class NicoPlayerWindow(QMainWindow):
 
     def change_volume(self, val: int):
         self.player.volume = val
+
+    def toggle_repeat(self, checked: bool):
+        """🔁 リピート再生のオン／オフ（mpv の loop-file を切り替える）"""
+        try:
+            self.player["loop-file"] = "inf" if checked else "no"
+        except Exception:
+            pass
 
     def seek_to(self, sec: float):
         self.player.seek(sec, reference="absolute")
