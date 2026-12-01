@@ -1,16 +1,17 @@
+import html
 import re
 import bisect
 import webbrowser
 import threading
 import requests
 from concurrent.futures import ThreadPoolExecutor
-from PySide6.QtCore import Qt, Signal, QObject, QSize
-from PySide6.QtGui import QPixmap, QIcon
+from PySide6.QtCore import Qt, Signal, QObject, QSize, QEvent
+from PySide6.QtGui import QPixmap, QIcon, QFontMetrics
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QPushButton,
     QListWidget, QListWidgetItem, QLineEdit, QComboBox, QLabel,
     QTextBrowser, QMainWindow, QScrollArea, QGridLayout,
-    QAbstractItemView, QStackedWidget
+    QAbstractItemView, QStackedWidget, QToolTip
 )
 import nico_api
 
@@ -35,6 +36,115 @@ class DetachedPanelWindow(QMainWindow):
     def closeEvent(self, event):
         event.ignore()
         self.closed_to_dock.emit()
+
+
+class CommentListWidget(QListWidget):
+    """コメント一覧用の QListWidget。
+
+    ウィンドウ幅に収まりきっていないコメントだけ、マウスオーバー時に
+    全文をツールチップで表示する。収まっている短いコメントでは何も出さない。
+
+    判定は固定文字数ではなく QFontMetrics でその都度行うので、
+    ウィンドウの横幅を変えたとき・⚙ 設定でコメント文字サイズを変えたときも
+    常に今の見た目どおりに「収まっているか」が判定される。
+    """
+
+    # ツールチップの幅（長いコメントでも読みやすい範囲に収める）
+    TOOLTIP_MIN_WIDTH = 240
+    TOOLTIP_MAX_WIDTH = 520
+    # アイテムの描画で左右に空く余白の見積もり（境界の誤差はツールチップを
+    # 出す側に倒したいので、小さめに見積もる）
+    ITEM_PADDING = 8
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        # 再生中はコメント一覧が自動スクロールする。別の行にツールチップが
+        # 残らないよう、スクロールしたら閉じる（次のホバーで再判定）。
+        self.verticalScrollBar().valueChanged.connect(lambda _v: self.hide_tooltip())
+
+    # ----------------------------------------------------------- 判定
+    def _item_font(self, item: QListWidgetItem):
+        """その行を実際に描いているフォント（未設定ならウィジェットのフォント）"""
+        font = item.font()
+        if font.pointSizeF() <= 0 and font.pixelSize() <= 0:
+            font = self.font()
+        return font
+
+    def _content_width(self, item: QListWidgetItem) -> int:
+        """その行の文字が実際に描ける幅（スクロールバーや余白を除いた実幅）"""
+        vp = self.viewport()
+        if vp is None:
+            return 0
+        # viewport 幅はスクロールバーを含まない。行の矩形はレイアウト済みなら
+        # 実際の描画幅を返すので、小さいほうを採用する。
+        width = vp.width()
+        rect = self.visualItemRect(item)
+        if rect.isValid() and rect.width() > 0:
+            width = min(width, rect.width())
+        width -= self.ITEM_PADDING
+        return max(width, 0)
+
+    def text_fits(self, item: QListWidgetItem) -> bool:
+        """コメント全文が今の幅・行の高さに収まっているか"""
+        text = item.text()
+        if not text:
+            return True
+        avail = self._content_width(item)
+        if avail <= 0:
+            # まだレイアウトが決まっていない（非表示・生成直後）ときは出さない
+            return True
+        fm = QFontMetrics(self._item_font(item))
+        lines = text.split("\n")
+        if any(fm.horizontalAdvance(line) > avail for line in lines):
+            return False
+        if len(lines) > 1:
+            rect = self.visualItemRect(item)
+            row_h = rect.height() if rect.isValid() and rect.height() > 0 else 0
+            if row_h and row_h < fm.lineSpacing() * len(lines):
+                return False
+        return True
+
+    def tooltip_html(self, item: QListWidgetItem) -> str:
+        """折り返し付きのツールチップ本文（HTML）"""
+        text = item.text()
+        fm = QFontMetrics(self._item_font(item))
+        longest = max((fm.horizontalAdvance(line) for line in text.split("\n")), default=0)
+        width = min(max(longest + 24, self.TOOLTIP_MIN_WIDTH), self.TOOLTIP_MAX_WIDTH)
+        body = html.escape(text).replace("\n", "<br>")
+        return f"<div style='width:{width}px'>{body}</div>"
+
+    # ------------------------------------------------------- イベント処理
+    def viewportEvent(self, event) -> bool:
+        if event.type() == QEvent.ToolTip:
+            self._on_tooltip(event)
+            return True
+        if event.type() in (QEvent.Leave, QEvent.Hide):
+            self.hide_tooltip()
+        return super().viewportEvent(event)
+
+    def _on_tooltip(self, event):
+        item = self.itemAt(event.pos())
+        if item is None or self.text_fits(item):
+            # 収まっている短いコメントには何も出さない
+            self.hide_tooltip()
+            return
+        QToolTip.showText(event.globalPos(), self.tooltip_html(item), self,
+                          self.visualItemRect(item))
+
+    def hide_tooltip(self):
+        QToolTip.hideText()
+
+    def refresh_tooltips(self):
+        """文字サイズ変更などで今のツールチップが古くなったときに閉じる"""
+        self.hide_tooltip()
+        self.viewport().update()
+
+    def resizeEvent(self, event):
+        # 幅が変わったら「収まっているか」の判定も変わる。開いている
+        # ツールチップは古い判定のままなので閉じる（次のホバーで再判定）。
+        self.hide_tooltip()
+        super().resizeEvent(event)
 
 
 class SidePanelWidget(QWidget):
@@ -282,7 +392,7 @@ class SidePanelWidget(QWidget):
         self.comment_count_lbl.setStyleSheet("color: #888; font-size: 11px;")
         c_lay.addWidget(self.comment_count_lbl)
 
-        self.comment_list = QListWidget()
+        self.comment_list = CommentListWidget()
         self.comment_list.itemClicked.connect(self._on_comment_clicked)
         c_lay.addWidget(self.comment_list, 1)
         self.sub_stack.addWidget(cmt_page)
@@ -355,6 +465,8 @@ class SidePanelWidget(QWidget):
             item = self.comment_list.item(i)
             if item is not None:
                 item.setFont(font)
+        # 文字サイズが変わると「収まっているか」の判定も変わる
+        self.comment_list.refresh_tooltips()
 
     def _comment_item_font(self):
         """新しく追加するコメント行に使うフォント（設定中の文字サイズ）"""
