@@ -138,6 +138,8 @@ class SettingsDialog(QDialog):
         for label, value in (
             ("自動（auto）", "auto"),
             ("コピーバック（auto-copy）", "auto-copy"),
+            ("D3D11 コピーバック（d3d11va-copy）", "d3d11va-copy"),
+            ("D3D11（d3d11va）", "d3d11va"),
             ("自動・安全のみ（auto-safe）", "auto-safe"),
             ("無効・CPU（no）", "no"),
         ):
@@ -146,6 +148,8 @@ class SettingsDialog(QDialog):
             "動画のデコード方法を選びます。\n"
             "auto: GPU デコードを試す（推奨）\n"
             "auto-copy: GPU でデコードしてからメモリにコピーする（映像が乱れるとき用）\n"
+            "d3d11va-copy: Windows の D3D11 デコーダ（コピーバック）を名指しで使う\n"
+            "d3d11va: Windows の D3D11 デコーダを名指しで使う（auto で GPU に乗らないとき）\n"
             "auto-safe: 安全とされるデコーダのみ使う\n"
             "no: CPU でデコードする\n"
             "変更は次の再生・シークから反映されます。"

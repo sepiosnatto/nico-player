@@ -129,7 +129,7 @@ class GpuDecodeTest(unittest.TestCase):
 
     def setUp(self):
         self.src = _src()
-        self.kwargs = _block(self.src, "mpv_kwargs = {", "self.player = mpv.MPV")
+        self.kwargs = _block(self.src, "mpv_kwargs = {", "self.player = create_mpv_player(")
 
     def test_hwdec_defaults_to_auto(self):
         # 既定は auto（auto-safe が no に落ちた実機対策）。設定画面の選択値を使う
@@ -144,22 +144,81 @@ class GpuDecodeTest(unittest.TestCase):
     def test_vo_gpu(self):
         self.assertIn('"vo": "gpu"', self.kwargs)
 
+    def test_gpu_api_d3d11_on_windows(self):
+        # Windows の Qt wid 埋め込みでは、OpenGL(WGL) コンテキストだと
+        # d3d11va が失敗して hwdec=no に落ちるので、描画 API を d3d11 に固定する
+        self.assertIn('mpv_kwargs["gpu-api"] = "d3d11"', self.src)
+        # 他の OS には無い値なので Windows のときだけ渡す
+        idx = self.src.index('mpv_kwargs["gpu-api"] = "d3d11"')
+        before = self.src[:idx]
+        self.assertIn('if sys.platform == "win32":', before[-200:])
+
     def test_profile_fallback_then_vo_fallback(self):
-        # 古い libmpv では profile=fast → vo=gpu の順に外して起動を続ける
-        after = self.src[self.src.index("try:\n            self.player = mpv.MPV(**mpv_kwargs)"):]
-        block = after[:after.index("self.player.volume")]
-        self.assertIn('mpv_kwargs.pop("profile", None)', block)
-        self.assertIn('mpv_kwargs.pop("vo", None)', block)
-        self.assertLess(block.index('mpv_kwargs.pop("profile", None)'),
-                        block.index('mpv_kwargs.pop("vo", None)'))
+        # 古い libmpv では profile=fast → gpu-api → vo=gpu の順に外して起動を続ける
+        self.assertIn('("profile",)', self.src)
+        self.assertIn('("profile", "gpu-api")', self.src)
+        self.assertIn('("profile", "gpu-api", "vo")', self.src)
+        start = self.src.index("MPV_FALLBACKS = (")
+        block = self.src[start:self.src.index("\n)", start)]
+        self.assertLess(block.index('("profile",)'), block.index('"gpu-api"'))
+        self.assertLess(block.index('("profile", "gpu-api")'),
+                        block.index('("profile", "gpu-api", "vo")'))
         # hwdec はフォールバック時も外さない
-        self.assertNotIn('mpv_kwargs.pop("hwdec"', block)
+        self.assertNotIn('"hwdec"', block)
+
+    def test_fallback_runtime_drops_options_in_order(self):
+        """古い libmpv を模した偽モジュールで、外していく順番を確かめる"""
+        window_mod = _import_window()
+        if window_mod is None:
+            self.skipTest("nico_player を読み込めない環境")
+        module = sys.modules["nico_player"]
+
+        attempts = []
+
+        class FakeMPV:
+            def __init__(self, **kwargs):
+                attempts.append(kwargs)
+                # 1回目・2回目は gpu-api を知らない古いビルドとして失敗させる
+                if len(attempts) <= 2:
+                    raise ValueError("unknown option gpu-api")
+
+        fake = types.SimpleNamespace(MPV=FakeMPV)
+        logs = []
+        kwargs = {"profile": "fast", "vo": "gpu", "gpu-api": "d3d11",
+                  "hwdec": "auto"}
+        player = module.create_mpv_player(fake, kwargs, log=logs.append)
+        self.assertIsInstance(player, FakeMPV)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(attempts[0], kwargs)
+        self.assertNotIn("profile", attempts[1])
+        self.assertIn("gpu-api", attempts[1])
+        # 3回目で gpu-api を外し、vo と hwdec は残る
+        self.assertNotIn("gpu-api", attempts[2])
+        self.assertEqual(attempts[2]["vo"], "gpu")
+        self.assertEqual(attempts[2]["hwdec"], "auto")
+        self.assertTrue(any("gpu-api" in m for m in logs))
+
+    def test_fallback_raises_when_nothing_works(self):
+        window_mod = _import_window()
+        if window_mod is None:
+            self.skipTest("nico_player を読み込めない環境")
+        module = sys.modules["nico_player"]
+
+        class AlwaysBroken:
+            def __init__(self, **kwargs):
+                raise RuntimeError("libmpv-2.dll が無い")
+
+        with self.assertRaises(RuntimeError):
+            module.create_mpv_player(types.SimpleNamespace(MPV=AlwaysBroken),
+                                     {"hwdec": "auto"}, log=lambda _m: None)
 
     def test_hwdec_modes_are_known_values(self):
         window_cls = _import_window()
         if window_cls is None:
             self.skipTest("nico_player を読み込めない環境")
-        for mode in ("auto", "auto-copy", "auto-safe", "no"):
+        # d3d11va / d3d11va-copy は Windows の D3D11 を名指しで試すための値
+        for mode in ("auto", "auto-copy", "d3d11va-copy", "d3d11va",
+                     "auto-safe", "no"):
             self.assertIn(mode, window_cls.HWDEC_MODES)
 
     @staticmethod

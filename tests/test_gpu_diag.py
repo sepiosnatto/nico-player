@@ -24,10 +24,19 @@ def _src(filename):
 
 
 class _FakePlayer(dict):
-    """mpv のプロパティを辞書として返す偽プレイヤー"""
+    """python-mpv の振る舞いを模した偽プレイヤー
 
-    def __getitem__(self, key):
-        return dict.__getitem__(self, key)
+    python-mpv の `player[name]` は options/<name>（オプション）を読み、
+    再生中の実効値は `_get_property(name)` で読む（無ければ None）。
+    実機で起きた「オプションの初期値を実効値と取り違える」不具合を
+    テストで再現できるように、同じ二面を持たせてある。
+    """
+
+    def _get_property(self, name, *args, **kwargs):
+        return dict.get(self, name)
+
+    def _set_property(self, name, value):
+        dict.__setitem__(self, name, value)
 
 
 def _import_window():
@@ -70,19 +79,26 @@ def _host(player, token=1, settings_dlg=None):
         playback_diag_text="",
         settings_dlg=settings_dlg,
     )
-    for name in ("_mpv_prop", "collect_playback_diag", "format_playback_diag",
-                 "describe_playback_diag", "_run_playback_diag"):
+    for name in ("_mpv_prop", "_mpv_option", "collect_playback_diag",
+                 "format_playback_diag", "describe_playback_diag",
+                 "_diag_detail_line", "_run_playback_diag"):
         setattr(host, name, types.MethodType(getattr(cls, name), host))
     return host
 
 
 def _gpu_player():
     return _FakePlayer({
+        # オプション（設定値）: 実効値と取り違えないこと
+        "hwdec": "auto",
+        "gpu-api": "d3d11",
+        "vo": "gpu",
+        # 実効値
         "video-params": {"w": 1920, "h": 1080, "codec": "h264"},
         "video-codec": "h264",
         "hwdec-current": "d3d11va",
         "current-vo": "gpu",
         "container-fps": 59.94,
+        "demuxer-via-network": "yes",
     })
 
 
@@ -120,7 +136,9 @@ class CollectDiagTest(unittest.TestCase):
         diag = host.collect_playback_diag()
         self.assertEqual(diag["hwdec"], "")
         self.assertEqual(diag["vo"], "")
-        self.assertIn("hwdec=no", host.format_playback_diag(diag))
+        # 読めていないものを "no"（ソフトウェアデコード）と断定しない
+        self.assertIn("hwdec=?", host.format_playback_diag(diag))
+        self.assertIn("vo=?", host.format_playback_diag(diag))
 
     def test_format_line(self):
         host = _host(_gpu_player())
@@ -134,8 +152,8 @@ class CollectDiagTest(unittest.TestCase):
         player = _FakePlayer({
             "video-params": {"w": 1920, "h": 1080, "codec": "h264"},
             "hwdec-current": "d3d11va",
-            "vo": [{"name": "gpu", "enabled": True, "params": {}},
-                   {"name": "null", "enabled": False, "params": {}}],
+            "current-vo": [{"name": "gpu", "enabled": True, "params": {}},
+                            {"name": "null", "enabled": False, "params": {}}],
             "container-fps": 60,
         })
         host = _host(player)
@@ -174,6 +192,65 @@ class CollectDiagTest(unittest.TestCase):
         line = host.format_playback_diag({"width": 1920.0, "height": 1080.0})
         self.assertIn("1920x1080", line)
 
+    def test_reads_actual_property_not_option(self):
+        """vo / hwdec はオプションの初期値ではなく実効値を出す
+
+        実機の `vo=gpu hwdec=no` は、current-vo / hwdec-current が読めずに
+        `player["vo"]`（= options/vo）の初期値 "gpu" を拾っていただけだった。
+        """
+        player = _FakePlayer({
+            "hwdec": "auto", "vo": "gpu",             # オプション
+            "hwdec-current": "d3d11va", "current-vo": "gpu-next",  # 実効値
+            "video-params": {"w": 1920, "h": 1080, "codec": "h264"},
+            "container-fps": 60,
+        })
+        host = _host(player)
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        diag = host.collect_playback_diag()
+        self.assertEqual(diag["vo"], "gpu-next")
+        self.assertEqual(diag["hwdec"], "d3d11va")
+
+    def test_option_only_player_does_not_invent_values(self):
+        """実効値が読めないときは vo=? にする（設定値でごまかさない）"""
+        host = _host(_FakePlayer({"hwdec": "auto", "vo": "gpu"}))
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        diag = host.collect_playback_diag()
+        self.assertEqual(diag["vo"], "")
+        self.assertEqual(diag["hwdec"], "")
+        self.assertIn("vo=?", host.format_playback_diag(diag))
+
+    def test_option_read_falls_back_to_get_property(self):
+        """player[name] が使えない実装でも options/<name> から読める"""
+
+        class NoGetItem(dict):
+            def __getitem__(self, key):
+                raise RuntimeError("__getitem__ は使えない")
+
+            def _get_property(self, name, *args, **kwargs):
+                return {"options/hwdec": "auto-copy"}.get(name)
+
+        host = _host(NoGetItem())
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        self.assertEqual(host._mpv_option("hwdec"), "auto-copy")
+
+    def test_property_errors_are_recorded(self):
+        """読めなかったプロパティは例外名ごと残る（診断の詳細行に出す）"""
+
+        class Broken(_FakePlayer):
+            def _get_property(self, name, *args, **kwargs):
+                raise AttributeError(f"property unavailable: {name}")
+
+        host = _host(Broken())
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        host.collect_playback_diag()
+        errors = host._mpv_prop_errors
+        self.assertIn("AttributeError", errors["video-params"])
+        self.assertIn("AttributeError", errors["video-codec"])
+
     def test_describe_says_gpu(self):
         host = _host(_gpu_player())
         if host is None:
@@ -190,6 +267,16 @@ class CollectDiagTest(unittest.TestCase):
 
 
 class DiagLoggingTest(unittest.TestCase):
+    @staticmethod
+    def _main_lines(out):
+        """[mpv:diag] の本体行（詳細行を除く）"""
+        return [ln for ln in out.splitlines()
+                if ln.startswith("[mpv:diag]") and " 詳細: " not in ln]
+
+    @staticmethod
+    def _detail_lines(out):
+        return [ln for ln in out.splitlines() if "[mpv:diag] 詳細: " in ln]
+
     def test_prints_one_line_and_updates_settings(self):
         dlg = mock.Mock()
         host = _host(_gpu_player(), settings_dlg=dlg)
@@ -199,7 +286,7 @@ class DiagLoggingTest(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             host._run_playback_diag(1, True)
         out = buf.getvalue()
-        self.assertEqual(out.count("[mpv:diag]"), 1, out)
+        self.assertEqual(len(self._main_lines(out)), 1, out)
         self.assertIn("hwdec=d3d11va", out)
         dlg.update_playback_diag.assert_called_once()
         summary, detail = dlg.update_playback_diag.call_args[0]
@@ -215,7 +302,7 @@ class DiagLoggingTest(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             host._run_playback_diag(1, False)
             host._run_playback_diag(1, True)
-        self.assertEqual(buf.getvalue().count("[mpv:diag]"), 1, buf.getvalue())
+        self.assertEqual(len(self._main_lines(buf.getvalue())), 1, buf.getvalue())
 
     def test_warns_when_software(self):
         player = _FakePlayer({
@@ -248,7 +335,7 @@ class DiagLoggingTest(unittest.TestCase):
             host._run_playback_diag(1, True, True)    # 9秒: 揃ったので出す
             host._run_playback_diag(1, True, True)    # それ以降は出さない
         out = buf.getvalue()
-        self.assertEqual(out.count("[mpv:diag]"), 1, out)
+        self.assertEqual(len(self._main_lines(out)), 1, out)
         self.assertIn("codec=h264 1920x1080", out)
 
     def test_last_prints_even_if_still_incomplete(self):
@@ -259,8 +346,74 @@ class DiagLoggingTest(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             host._run_playback_diag(1, True, True)
-        self.assertEqual(buf.getvalue().count("[mpv:diag]"), 1, buf.getvalue())
-        self.assertIn("codec=? ?x?", buf.getvalue())
+        out = buf.getvalue()
+        # 本体行は1行だけ、その下に「なぜ ? なのか」の詳細行が1行付く
+        self.assertEqual(len(self._main_lines(out)), 1, out)
+        self.assertIn("codec=? ?x?", out)
+        detail = self._detail_lines(out)
+        self.assertEqual(len(detail), 1, out)
+        self.assertIn("設定: hwdec=", detail[0])
+        self.assertIn("demuxer-via-network=", detail[0])
+
+    def test_detail_line_reports_property_errors(self):
+        """実機でプロパティが読めないとき、どのプロパティがどんな例外か分かる"""
+
+        class BrokenPlayer(_FakePlayer):
+            """オプションは読めるが、映像の実効値は読めない実機の再現"""
+            BROKEN = ("video-params", "video-codec", "video-params/codec",
+                      "width", "height", "container-fps", "hwdec-current",
+                      "current-vo", "estimated-vf-fps")
+
+            def _get_property(self, name, *args, **kwargs):
+                if name in self.BROKEN:
+                    raise AttributeError(f"property unavailable: {name}")
+                return dict.get(self, name)
+
+        host = _host(BrokenPlayer({
+            "hwdec": "auto",
+            "gpu-api": "d3d11",
+            "vo": "gpu",
+            "demuxer-via-network": "yes",
+        }))
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            host._run_playback_diag(1, True, True)
+        out = buf.getvalue()
+        self.assertIn("hwdec=?", out)
+        # 読めていないだけのときに「ソフトウェアデコード」と断定しない
+        self.assertNotIn("GPU デコードは使われていない", out)
+        self.assertIn("デコーダ（hwdec-current）がまだ読めていません", out)
+        detail = self._detail_lines(out)
+        self.assertEqual(len(detail), 1, out)
+        line = detail[0]
+        # 設定値は読めている
+        self.assertIn("設定: hwdec=auto gpu-api=d3d11 vo=gpu", line)
+        self.assertIn("demuxer-via-network=yes", line)
+        # 読めなかったプロパティと例外名が残る
+        self.assertIn("video-params=AttributeError", line)
+        self.assertIn("video-codec=AttributeError", line)
+        self.assertIn("width=AttributeError", line)
+
+    def test_detail_line_is_not_printed_when_all_is_well(self):
+        host = _host(_gpu_player())
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            host._run_playback_diag(1, True)
+        self.assertEqual(self._detail_lines(buf.getvalue()), [])
+
+    def test_diag_extra_uses_hwdec_option_not_only_current(self):
+        """hwdec-current が読めなくても、設定値 hwdec を詳細行に出せる"""
+        host = _host(_FakePlayer({"hwdec": "d3d11va", "vo": "gpu"}))
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        line = host._diag_detail_line()
+        self.assertIn("設定: hwdec=d3d11va", line)
+        # 実効値は読めていないので「?」のまま（設定値でごまかさない）
+        self.assertIn("実際: hwdec-current=? current-vo=?", line)
 
     def test_waits_when_hwdec_not_decided_yet(self):
         """2秒時点で hwdec-current が空なら、まだ何も出さず5秒後に任せる"""
@@ -339,7 +492,8 @@ class SettingsDialogSourceTest(unittest.TestCase):
         self.assertIn("QComboBox", src)
         self.assertIn("self.hwdec_combo", src)
         self.assertIn("def _on_hwdec_changed", src)
-        for mode in ("auto", "auto-copy", "auto-safe", "no"):
+        for mode in ("auto", "auto-copy", "d3d11va-copy", "d3d11va",
+                     "auto-safe", "no"):
             self.assertIn(f'"{mode}"', src)
 
     def test_hwdec_combo_calls_host(self):
@@ -367,6 +521,9 @@ class SettingsDialogSourceTest(unittest.TestCase):
         self.addCleanup(host.deleteLater)
         # 最初は保存済みの auto が選ばれている
         self.assertEqual(dlg.hwdec_combo.currentData(), "auto")
+        # D3D11 を名指しで選べる（auto で GPU に乗らない実機の切り分け用）
+        self.assertGreaterEqual(dlg.hwdec_combo.findData("d3d11va"), 0)
+        self.assertGreaterEqual(dlg.hwdec_combo.findData("d3d11va-copy"), 0)
         dlg.hwdec_combo.setCurrentIndex(dlg.hwdec_combo.findData("auto-copy"))
         host.set_hwdec.assert_called_once_with("auto-copy")
 

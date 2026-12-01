@@ -41,10 +41,21 @@ class UpdateChecker(QObject):
     # 確認できなかった: (画面に出せるメッセージ, manual)
     failed = Signal(str, bool)
 
-    def __init__(self, fetch=None, parent=None):
+    def __init__(self, parent=None, fetch=None):
+        # 第1引数は QObject の親（`UpdateChecker(self)` と書けるようにする）。
+        # 以前は第1引数が fetch だったため、`UpdateChecker(self)` が
+        # ウィンドウを fetch 関数として掴み、起動時の確認が
+        # 「'NicoPlayerWindow' object is not callable」で必ず失敗していた。
+        if parent is not None and not isinstance(parent, QObject):
+            # 旧い呼び方（UpdateChecker(fetch) のように関数を1つ渡す）や
+            # QObject でない値にも落ちないようにする
+            if callable(parent) and fetch is None:
+                parent, fetch = None, parent
+            else:
+                parent = None
         super().__init__(parent)
-        # テストで差し替えられるように保持する
-        self._fetch = fetch or nico_api.fetch_latest_release
+        # テストで差し替えられるように保持する（関数以外は既定に戻す）
+        self._fetch = fetch if callable(fetch) else nico_api.fetch_latest_release
         self._checking = False
         self._status = ""
         self._latest_release = None

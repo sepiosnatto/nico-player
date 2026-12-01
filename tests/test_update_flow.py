@@ -352,9 +352,62 @@ class MainSignalConnectionTest(unittest.TestCase):
     def test_window_wires_the_updater(self):
         with open(os.path.join(REPO_DIR, "nico_player.py"), encoding="utf-8") as f:
             src = f.read()
-        self.assertIn("self.updater = UpdateChecker(self)", src)
+        # ウィンドウは UpdateChecker の「親」として渡す（第1引数は今も親）
+        line = next(
+            ln for ln in src.splitlines()
+            if "self.updater = UpdateChecker(" in ln
+        )
+        self.assertIn("UpdateChecker(parent=self)", line,
+                      f"UpdateChecker にウィンドウを fetch として渡しています: {line}")
         for signal in ("new_version_available", "up_to_date", "failed"):
             self.assertIn(f"self.updater.{signal}.connect(", src)
+
+
+class UpdateCheckerWiringTest(QtTestCase):
+    """実機で出た「'NicoPlayerWindow' object is not callable」の回帰テスト
+
+    UpdateChecker の第1引数は親。ウィンドウ（QObject）をそのまま渡しても
+    fetch 関数として呼ばれず、起動時の確認が「最新版です」まで届くこと。
+    """
+
+    def test_window_as_argument_becomes_parent(self):
+        host = FakeHost(None)
+        self.addCleanup(host.deleteLater)
+        checker = UpdateChecker(host)
+        self.addCleanup(checker.deleteLater)
+        self.assertIs(checker.parent(), host)
+        self.assertTrue(callable(checker._fetch))
+
+    def test_startup_check_with_window_does_not_raise_callable_error(self):
+        host = FakeHost(None)
+        self.addCleanup(host.deleteLater)
+        with mock.patch.object(
+            nico_api, "fetch_latest_release",
+            lambda: {"version": nico_api.CURRENT_VERSION},
+        ):
+            checker = UpdateChecker(host)
+            self.addCleanup(checker.deleteLater)
+            results = []
+            checker.up_to_date.connect(lambda m: results.append(m))
+            self.assertTrue(checker.check(manual=False))
+            self.wait_until(lambda: not checker.checking)
+        self.drain()
+        self.assertEqual(results, [False])
+        self.assertIn("最新版です", checker.status_text)
+        self.assertNotIn("callable", checker.status_text)
+
+    def test_keyword_fetch_still_works(self):
+        checker = UpdateChecker(fetch=lambda: {"version": "99.0.0"})
+        self.addCleanup(checker.deleteLater)
+        self.assertIsNone(checker.parent())
+        self.assertEqual(checker._fetch(), {"version": "99.0.0"})
+
+    def test_positional_fetch_is_accepted(self):
+        """旧い呼び方（UpdateChecker(fetch)）でも関数として扱う"""
+        checker = UpdateChecker(lambda: {"version": nico_api.CURRENT_VERSION})
+        self.addCleanup(checker.deleteLater)
+        self.assertIsNone(checker.parent())
+        self.assertEqual(checker._fetch()["version"], nico_api.CURRENT_VERSION)
 
 
 class UpdateNoticeTest(QtTestCase):
