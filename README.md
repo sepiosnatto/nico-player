@@ -86,6 +86,8 @@ python nico_player.py
 | `nico_player.py` | エントリポイント。メインウィンドウ・mpv 再生・ASS 弾幕生成・ログイン |
 | `nico_settings.py` | 設定ウィンドウ（アカウント・最前面・文字サイズ・テーマ・アップデート） |
 | `nico_update_check.py` | アップデート確認の状態管理と、右パネル下部の更新通知 |
+| `nico_updater.py` | 自己アップデートのダウンロードとフォルダの差し替え（GUI に依存しない部分） |
+| `nico_vo.py` | 映像出力方式（`vo_mode`）の定義。設定のコンボと起動時の mpv で共用 |
 | `nico_panel.py` | 右側パネル（ホーム / コメント・概要 / 履歴 / 検索）と分離ウィンドウ |
 | `nico_api.py` | ニコニコ動画 API 呼び出し、Cookie 保存、設定ファイル読み書き、ASS 生成 |
 | `nico_stream.py` | 通常再生のストリーム URL 解決（Python 同梱の `yt_dlp` → mpv。外部 `yt-dlp.exe` 不要） |
@@ -97,7 +99,7 @@ python nico_player.py
 
 ### リリースビルド
 
-`v1.0.0` のようなタグを push すると、GitHub Actions が Windows 用の `nico_player-windows-x64.zip` を組み立てて Releases に添付します。手元でビルドする場合:
+`v1.0.1` のようなタグを push すると、GitHub Actions が Windows 用の `nico_player-windows-x64.zip` を組み立てて Releases に添付します。手元でビルドする場合:
 
 ```powershell
 pip install pyinstaller
@@ -136,7 +138,7 @@ _danmaku_temp.ass  *.dll  *.exe  build/  dist/  *.spec
 
 ## ライセンス
 
-本体（`nico_player.py` / `nico_panel.py` / `nico_settings.py` / `nico_update_check.py` / `nico_api.py` と文書）は **MIT License**（[LICENSE](LICENSE)）です。
+本体（`nico_player.py` / `nico_panel.py` / `nico_settings.py` / `nico_update_check.py` / `nico_updater.py` / `nico_vo.py` / `nico_stream.py` / `nico_api.py` と文書）は **MIT License**（[LICENSE](LICENSE)）です。
 
 同梱・依存するサードパーティ製ソフトウェアは、それぞれのライセンスに従います。
 

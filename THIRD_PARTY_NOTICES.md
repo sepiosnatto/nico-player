@@ -1,9 +1,17 @@
 # サードパーティ製ソフトウェアのライセンス
 
-nico-player 本体（`nico_player.py` / `nico_panel.py` / `nico_api.py` とこのリポジトリの文書）は
-**MIT License**（[LICENSE](LICENSE)）です。
+## 本体のライセンス（MIT）
 
-一方、動かすために使っているライブラリや、配布用 zip に同梱されるバイナリには、
+このリポジトリのソースコード（`nico_player.py` / `nico_panel.py` / `nico_settings.py` /
+`nico_update_check.py` / `nico_updater.py` / `nico_vo.py` / `nico_stream.py` / `nico_api.py`）と
+文書（`README.md`・`使い方ガイド.md` など）は **MIT License**（[LICENSE](LICENSE)）です。
+
+`LICENSE` には MIT License の標準的な全文だけを置き、適用範囲や同梱物の扱いに関する補足は
+このファイルにまとめています。
+
+## 同梱・依存するソフトウェア
+
+動かすために使っているライブラリや、配布用 zip に同梱されるバイナリには、
 それぞれ別のライセンスが適用されます。以下は 2026-12-01 時点で、PyPI・GitHub の
 公開メタデータを確認してまとめたものです。
 
