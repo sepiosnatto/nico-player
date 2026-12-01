@@ -175,6 +175,8 @@ class MainSignals(QObject):
     # mpv の property_observer は libmpv の別スレッドから呼ばれるため、
     # そこから Qt のタイマーを直接張らず、メインスレッドへシグナルで渡す
     resume_requested = Signal(float)
+    # 動画ファイルの読み込み完了（file-loaded）。GPU 診断ログのきっかけ
+    playback_started = Signal()
     # アプリ内アップデートのダウンロード: 進捗 / 準備完了 / 失敗
     # ワーカースレッドから GUI を触らないよう、必ずシグナル経由で戻す
     update_progress = Signal(int, str)
@@ -253,6 +255,8 @@ class NicoPlayerWindow(QMainWindow):
         self.signals.cache_progress.connect(self.on_cache_progress)
         self.signals.cache_ready.connect(self.on_cache_ready)
         self.signals.cache_failed.connect(self.on_cache_failed)
+        # file-loaded（mpv スレッド）→ メインスレッドで GPU 診断
+        self.signals.playback_started.connect(self.on_playback_started)
         # アップデートのダウンロード（シグナルを繋ぎ忘れると進捗・完了が
         # 画面に届かないので、ここで必ず接続する）
         self.signals.update_progress.connect(self.on_update_progress)
@@ -282,6 +286,11 @@ class NicoPlayerWindow(QMainWindow):
         # 音声ストリーム枯渇（音声だけキャッシュ切れ）検知用の状態
         self._audio_dry_since = None
         self._audio_retry_count = 0
+        # GPU（hwdec）診断の結果。再生開始ごとに1回だけ更新する
+        self.playback_diag = {}
+        self.playback_diag_text = "再生状態: 未再生"
+        self._diag_token = 0
+        self._diag_printed_token = 0
         self.config = nico_api.load_config()
         # コメント欄の文字サイズ（⚙ 設定で変更。未保存なら 13pt）
         try:
@@ -607,6 +616,12 @@ class NicoPlayerWindow(QMainWindow):
         def _obs_end_file(event):
             # 終了理由をログに残して、フリーズか停止かを切り分けられるようにする
             print(f"[mpv:end-file] {event}")
+
+        @self.player.event_callback("file-loaded")
+        def _obs_file_loaded(event):
+            # このコールバックは libmpv のスレッドから来る。Qt のタイマーを
+            # ここで張っても発火しないので、メインスレッドへシグナルで渡す。
+            self.signals.playback_started.emit()
 
         # UI同期タイマー
         self.timer = QTimer(self)
@@ -1234,6 +1249,94 @@ class NicoPlayerWindow(QMainWindow):
         if not text:
             return
         print(f"[mpv:{level}] {component}: {text}", flush=True)
+
+    # --- GPU（hwdec）診断 ---------------------------------------------
+    # 「本当に GPU で動いているのか」を、憶測ではなく mpv が実際に使っている
+    # デコーダ（hwdec-current）と描画先（current-vo）で確かめる。
+    # 1動画の再生開始につき1回だけ [mpv:diag] を1行出す。
+    def _mpv_prop(self, name, default=None):
+        """mpv のプロパティを安全に読む（未定義の環境でも落とさない）"""
+        try:
+            val = self.player[name]
+        except Exception:
+            return default
+        return default if val is None else val
+
+    def collect_playback_diag(self) -> dict:
+        """今再生中の動画で実際に使われているデコーダ・描画の情報を集める"""
+        params = self._mpv_prop("video-params") or {}
+        if not isinstance(params, dict):
+            params = {}
+        return {
+            "vo": str(self._mpv_prop("current-vo") or self._mpv_prop("vo") or ""),
+            # まだデコードが始まっていないときは空のまま返す（"no" と区別する）
+            "hwdec": str(self._mpv_prop("hwdec-current") or ""),
+            "codec": str(self._mpv_prop("video-codec") or params.get("codec") or ""),
+            "width": params.get("w") or self._mpv_prop("width"),
+            "height": params.get("h") or self._mpv_prop("height"),
+            "fps": self._mpv_prop("container-fps"),
+        }
+
+    def format_playback_diag(self, diag: dict) -> str:
+        """ターミナルに出す1行（vo / hwdec / codec / 解像度@fps）"""
+        fps = (diag or {}).get("fps")
+        try:
+            fps_text = f"{float(fps):.2f}"
+        except (TypeError, ValueError):
+            fps_text = "?"
+        w, h = (diag or {}).get("width"), (diag or {}).get("height")
+        size = f"{w}x{h}" if w and h else "?x?"
+        return (
+            f"vo={(diag or {}).get('vo') or '?'} "
+            f"hwdec={(diag or {}).get('hwdec') or 'no'} "
+            f"codec={(diag or {}).get('codec') or '?'} {size}@{fps_text}fps"
+        )
+
+    def describe_playback_diag(self, diag: dict) -> str:
+        """⚙ 設定ウィンドウに出す短い日本語（GPU / ソフトウェア）"""
+        if not diag:
+            return "再生状態: 未再生"
+        hw = diag.get("hwdec") or "no"
+        vo = diag.get("vo") or "?"
+        if hw and hw != "no":
+            return f"再生状態: GPU デコード中（hwdec={hw} / vo={vo}）"
+        return f"再生状態: ソフトウェアデコード（hwdec=no / vo={vo}）"
+
+    def on_playback_started(self):
+        """file-loaded のあと、デコーダが決まるまで少し待って1回だけ診断する
+
+        file-loaded 直後は hwdec-current がまだ空のことがあるので、2秒後に
+        読み、それでも決まっていなければ5秒後に読み直す（出力は1回だけ）。
+        """
+        self._diag_token += 1
+        token = self._diag_token
+        QTimer.singleShot(2000, lambda: self._run_playback_diag(token, False))
+        QTimer.singleShot(5000, lambda: self._run_playback_diag(token, True))
+
+    def _run_playback_diag(self, token: int, final: bool):
+        if token != self._diag_token or token == self._diag_printed_token:
+            return
+        try:
+            diag = self.collect_playback_diag()
+        except Exception:
+            return
+        hw = diag.get("hwdec")
+        if not final and hw in (None, ""):
+            return  # まだ決まっていない。5秒後の final に任せる
+        self._diag_printed_token = token
+        print(f"[mpv:diag] {self.format_playback_diag(diag)}", flush=True)
+        if hw in (None, "", "no"):
+            print(
+                "[mpv:diag] GPU デコードは使われていない（hwdec=no）。"
+                "GPU ドライバか libmpv の hwdec 対応を確認してね",
+                flush=True,
+            )
+        self.playback_diag = diag
+        self.playback_diag_text = self.describe_playback_diag(diag)
+        if self.settings_dlg is not None:
+            self.settings_dlg.update_playback_diag(
+                self.playback_diag_text, self.format_playback_diag(diag)
+            )
 
     def _on_resume_requested(self, sec: float):
         """メインスレッド上で自動復帰をスケジュールする（_obs_eof からシグナル経由で呼ばれる）"""

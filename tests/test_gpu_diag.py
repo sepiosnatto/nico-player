@@ -1,0 +1,284 @@
+"""GPU（hwdec）診断ログと ⚙ 設定の「再生（GPU）」表示のテスト
+
+実行:
+    python -m unittest discover -s tests -t . -v
+
+実際の mpv は起動せず、プロパティを返す偽の player を差し込んで確かめる。
+"""
+
+import contextlib
+import io
+import os
+import sys
+import types
+import unittest
+from unittest import mock
+
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO_DIR)
+
+
+def _src(filename):
+    with open(os.path.join(REPO_DIR, filename), encoding="utf-8") as f:
+        return f.read()
+
+
+class _FakePlayer(dict):
+    """mpv のプロパティを辞書として返す偽プレイヤー"""
+
+    def __getitem__(self, key):
+        return dict.__getitem__(self, key)
+
+
+def _import_window():
+    for name in ("mpv", "yt_dlp"):
+        if name in sys.modules:
+            continue
+        try:
+            __import__(name)
+        except Exception:
+            stub = types.ModuleType(name)
+
+            class _MPV(dict):
+                def __init__(self, **kwargs):
+                    super().__init__(kwargs)
+
+                def __getattr__(self, attr):
+                    return mock.Mock()
+
+            stub.MPV = _MPV
+            stub.YoutubeDL = mock.Mock
+            stub.utils = mock.Mock
+            sys.modules[name] = stub
+    try:
+        import nico_player  # noqa: E402
+    except Exception:
+        return None
+    return nico_player.NicoPlayerWindow
+
+
+def _host(player, token=1, settings_dlg=None):
+    """NicoPlayerWindow のメソッドだけを借りた軽い入れ物"""
+    cls = _import_window()
+    if cls is None:
+        return None
+    host = types.SimpleNamespace(
+        player=player,
+        _diag_token=token,
+        _diag_printed_token=0,
+        playback_diag={},
+        playback_diag_text="",
+        settings_dlg=settings_dlg,
+    )
+    for name in ("_mpv_prop", "collect_playback_diag", "format_playback_diag",
+                 "describe_playback_diag", "_run_playback_diag"):
+        setattr(host, name, types.MethodType(getattr(cls, name), host))
+    return host
+
+
+def _gpu_player():
+    return _FakePlayer({
+        "video-params": {"w": 1920, "h": 1080, "codec": "h264"},
+        "video-codec": "h264",
+        "hwdec-current": "d3d11va",
+        "current-vo": "gpu",
+        "container-fps": 59.94,
+    })
+
+
+class CollectDiagTest(unittest.TestCase):
+    def test_collects_actual_decoder_properties(self):
+        host = _host(_gpu_player())
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        diag = host.collect_playback_diag()
+        self.assertEqual(diag["vo"], "gpu")
+        self.assertEqual(diag["hwdec"], "d3d11va")
+        self.assertEqual(diag["codec"], "h264")
+        self.assertEqual((diag["width"], diag["height"]), (1920, 1080))
+        self.assertAlmostEqual(diag["fps"], 59.94)
+
+    def test_software_decode_reports_no(self):
+        player = _FakePlayer({
+            "video-params": {"w": 640, "h": 360, "codec": "vp9"},
+            "hwdec-current": "no",
+            "current-vo": "gpu",
+            "container-fps": 30,
+        })
+        host = _host(player)
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        diag = host.collect_playback_diag()
+        self.assertEqual(diag["hwdec"], "no")
+        self.assertIn("ソフトウェアデコード", host.describe_playback_diag(diag))
+
+    def test_missing_properties_do_not_crash(self):
+        """古い libmpv で current-vo などが無くても落ちない"""
+        host = _host(_FakePlayer({}))
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        diag = host.collect_playback_diag()
+        self.assertEqual(diag["hwdec"], "")
+        self.assertEqual(diag["vo"], "")
+        self.assertIn("hwdec=no", host.format_playback_diag(diag))
+
+    def test_format_line(self):
+        host = _host(_gpu_player())
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        line = host.format_playback_diag(host.collect_playback_diag())
+        self.assertEqual(line, "vo=gpu hwdec=d3d11va codec=h264 1920x1080@59.94fps")
+
+    def test_describe_says_gpu(self):
+        host = _host(_gpu_player())
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        text = host.describe_playback_diag(host.collect_playback_diag())
+        self.assertIn("GPU デコード中", text)
+        self.assertIn("hwdec=d3d11va", text)
+
+    def test_empty_diag_says_not_played(self):
+        host = _host(_FakePlayer({}))
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        self.assertEqual(host.describe_playback_diag({}), "再生状態: 未再生")
+
+
+class DiagLoggingTest(unittest.TestCase):
+    def test_prints_one_line_and_updates_settings(self):
+        dlg = mock.Mock()
+        host = _host(_gpu_player(), settings_dlg=dlg)
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            host._run_playback_diag(1, True)
+        out = buf.getvalue()
+        self.assertEqual(out.count("[mpv:diag]"), 1, out)
+        self.assertIn("hwdec=d3d11va", out)
+        dlg.update_playback_diag.assert_called_once()
+        summary, detail = dlg.update_playback_diag.call_args[0]
+        self.assertIn("GPU デコード中", summary)
+        self.assertIn("vo=gpu", detail)
+
+    def test_prints_only_once_per_file(self):
+        """2秒の初回と5秒の再確認で、同じ動画のログが2行にならない"""
+        host = _host(_gpu_player())
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            host._run_playback_diag(1, False)
+            host._run_playback_diag(1, True)
+        self.assertEqual(buf.getvalue().count("[mpv:diag]"), 1, buf.getvalue())
+
+    def test_warns_when_software(self):
+        player = _FakePlayer({"hwdec-current": "no", "current-vo": "gpu"})
+        host = _host(player)
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            host._run_playback_diag(1, True)
+        self.assertIn("GPU デコードは使われていない", buf.getvalue())
+
+    def test_waits_when_hwdec_not_decided_yet(self):
+        """2秒時点で hwdec-current が空なら、まだ何も出さず5秒後に任せる"""
+        host = _host(_FakePlayer({"current-vo": "gpu"}))
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            host._run_playback_diag(1, False)
+        self.assertEqual(buf.getvalue(), "")
+
+    def test_stale_token_is_ignored(self):
+        """次の動画の再生が始まっていたら、古いタイマーは何もしない"""
+        dlg = mock.Mock()
+        host = _host(_gpu_player(), token=2, settings_dlg=dlg)
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            host._run_playback_diag(1, True)
+        self.assertEqual(buf.getvalue(), "")
+        self.assertFalse(dlg.update_playback_diag.called)
+
+
+class PlayerSourceTest(unittest.TestCase):
+    """再生開始時に file-loaded から診断が1回だけ走る配線になっている"""
+
+    def setUp(self):
+        self.src = _src("nico_player.py")
+
+    def test_file_loaded_callback_emits_signal(self):
+        self.assertIn('event_callback("file-loaded")', self.src)
+        block = self.src[self.src.index('event_callback("file-loaded")'):]
+        block = block[:block.index("@self.player.event_callback", 10)] \
+            if "@self.player.event_callback" in block[10:] else block[:600]
+        self.assertIn("playback_started.emit()", block)
+        self.assertIn("playback_started = Signal()", self.src)
+
+    def test_diag_reads_expected_properties(self):
+        for prop in ("current-vo", "hwdec-current", "video-codec",
+                     "video-params", "container-fps"):
+            self.assertIn(f'"{prop}"', self.src)
+
+    def test_diag_prints_tag(self):
+        self.assertIn('f"[mpv:diag] {self.format_playback_diag(diag)}"', self.src)
+
+    def test_scheduled_twice_per_file(self):
+        block = self.src[self.src.index("def on_playback_started"):]
+        block = block[:block.index("def _run_playback_diag")]
+        self.assertIn("QTimer.singleShot(2000", block)
+        self.assertIn("QTimer.singleShot(5000", block)
+
+
+class SettingsDialogSourceTest(unittest.TestCase):
+    def test_settings_shows_playback_diag(self):
+        src = _src("nico_settings.py")
+        self.assertIn('QGroupBox("再生（GPU）")', src)
+        self.assertIn('"再生状態: 未再生"', src)
+        self.assertIn("def update_playback_diag", src)
+        self.assertIn("self.diag_lbl", src)
+
+    def test_opening_settings_syncs_last_diag(self):
+        src = _src("nico_settings.py")
+        self.assertIn("playback_diag_text", src)
+
+    def test_settings_dialog_runtime(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtWidgets import QApplication, QWidget
+            from nico_settings import SettingsDialog
+        except ImportError as e:
+            self.skipTest(f"PySide6 unavailable: {e}")
+        app = QApplication.instance() or QApplication([])
+        host = QWidget()  # QDialog の親なので QWidget である必要がある
+        host.config = {"theme": "light", "check_updates_on_startup": False}
+        host._login_status = "normal"
+        host.danmaku_scale = 1.0
+        host.comment_font_size = 13
+        host._on_top = False
+        host.updater = None
+        # 設定窓が接続する本体側のメソッド（ここでは呼ばれない）
+        for name in ("open_login_dialog", "set_always_on_top", "set_comment_font_size",
+                     "set_danmaku_scale", "set_theme", "set_check_updates_on_startup",
+                     "check_for_updates"):
+            setattr(host, name, mock.Mock())
+        host.playback_diag = {
+            "vo": "gpu", "hwdec": "d3d11va", "codec": "h264",
+            "width": 1920, "height": 1080, "fps": 60.0,
+        }
+        host.playback_diag_text = "再生状態: GPU デコード中（hwdec=d3d11va / vo=gpu）"
+        host.format_playback_diag = lambda d: "vo=gpu hwdec=d3d11va codec=h264 1920x1080@60.00fps"
+        dlg = SettingsDialog(host)
+        self.addCleanup(dlg.deleteLater)
+        self.addCleanup(host.deleteLater)
+        self.assertIn("GPU デコード中", dlg.diag_lbl.text())
+        dlg.update_playback_diag("再生状態: 未再生")
+        self.assertEqual(dlg.diag_lbl.text(), "再生状態: 未再生")
+
+
+if __name__ == "__main__":
+    unittest.main()

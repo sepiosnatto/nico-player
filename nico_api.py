@@ -639,10 +639,13 @@ def fetch_home_videos(kind: str = "recommend") -> list:
                 continue
             cnt = c.get("count") or {}
             th = c.get("thumbnail") or {}
+            owner = c.get("owner") or {}
             items.append({
                 "id": vid,
                 "title": c.get("title", ""),
-                "owner": (c.get("owner") or {}).get("name", ""),
+                "owner": owner.get("name") or "",
+                "owner_id": str(owner.get("id") or ""),
+                "owner_type": owner.get("ownerType") or owner.get("type") or "user",
                 "view": cnt.get("view", 0),
                 "comment": cnt.get("comment", 0),
                 "date": (c.get("registeredAt") or "")[:10],
@@ -667,6 +670,8 @@ def fetch_home_videos(kind: str = "recommend") -> list:
                 "id": vid,
                 "title": c.get("title", ""),
                 "owner": actor.get("name", ""),
+                "owner_id": str(actor.get("id") or ""),
+                "owner_type": "user",
                 "view": 0,
                 "comment": 0,
                 "date": (act.get("createdAt") or "")[:10],
@@ -710,10 +715,13 @@ def fetch_watch_history(page: int = 1, page_size: int = 50) -> list:
         cnt = v.get("count") or {}
         th = v.get("thumbnail") or {}
         viewed = (it.get("viewedAt") or it.get("lastViewedAt") or "")[:16].replace("T", " ")
+        owner = v.get("owner") or {}
         items.append({
             "id": vid,
             "title": v.get("title", ""),
-            "owner": (v.get("owner") or {}).get("name", ""),
+            "owner": owner.get("name") or "",
+            "owner_id": str(owner.get("id") or ""),
+            "owner_type": owner.get("ownerType") or owner.get("type") or "user",
             "view": cnt.get("view", 0),
             "comment": cnt.get("comment", 0),
             "date": viewed or (v.get("registeredAt") or "")[:10],
@@ -722,14 +730,93 @@ def fetch_watch_history(page: int = 1, page_size: int = 50) -> list:
     return items
 
 
-def search_videos(query: str, is_tag: bool = False, sort_key: str = "-viewCounter", page: int = 1):
-    """スナップショット検索API v2 で動画を検索する（100件ずつ）"""
+# 検索の並び替え: アプリ内の並び替えキー（Snapshot API 形式）→
+# nvapi の sortKey / sortOrder。未知のキーは再生数の多い順にする。
+SEARCH_SORT_KEYS = {
+    "-viewCounter": ("viewCount", "desc"),
+    "+viewCounter": ("viewCount", "asc"),
+    "-startTime": ("registeredAt", "desc"),
+    "+startTime": ("registeredAt", "asc"),
+    "-commentCounter": ("commentCount", "desc"),
+    "+commentCounter": ("commentCount", "asc"),
+    "-mylistCounter": ("mylistCount", "desc"),
+    "-likeCounter": ("likeCount", "desc"),
+    "-lastCommentTime": ("lastCommentTime", "desc"),
+    "-lengthSeconds": ("duration", "desc"),
+}
+
+
+def _search_videos_nvapi(query: str, is_tag: bool, sort_key: str, page: int):
+    """ニコニコ検索API v2 で検索する（100件ずつ）
+
+    1回のリクエストで、動画ごとに owner.id（投稿者ID）と owner.name
+    （投稿者名）まで返ってくる。Snapshot 検索API v2 は名前を持たないため、
+    投稿者リンクを出すにはこちらが向いている。
+    """
+    key, order = SEARCH_SORT_KEYS.get(sort_key, ("viewCount", "desc"))
+    params = {
+        "pageSize": 100,
+        "page": max(1, int(page)),
+        "sortKey": key,
+        "sortOrder": order,
+    }
+    if is_tag:
+        # タグ検索は keyword ではなく tag パラメータ（tag にすると完全一致扱い）
+        params["tag"] = query
+    else:
+        params["keyword"] = query
+        params["targets"] = "title,description,tags"
+
+    sess = make_requests_session()
+    res = sess.get(
+        "https://nvapi.nicovideo.jp/v2/search/video",
+        params=params,
+        headers={"X-Frontend-Id": "6", "X-Frontend-Version": "0"},
+        timeout=15,
+    )
+    res.raise_for_status()
+    data = res.json().get("data") or {}
+
+    items = []
+    for v in data.get("items") or []:
+        vid = v.get("id", "")
+        if not vid:
+            continue
+        owner = v.get("owner") or {}
+        cnt = v.get("count") or {}
+        th = v.get("thumbnail") or {}
+        items.append({
+            "id": vid,
+            "title": v.get("title", ""),
+            "owner": owner.get("name") or "",
+            "owner_id": str(owner.get("id") or ""),
+            "owner_type": owner.get("ownerType") or owner.get("type") or "user",
+            "view": cnt.get("view", 0),
+            "comment": cnt.get("comment", 0),
+            "date": (v.get("registeredAt") or "")[:10],
+            "thumb": th.get("middleUrl") or th.get("url") or "",
+        })
+    try:
+        total = int(data.get("totalCount") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    if total <= 0:
+        total = (max(1, int(page)) - 1) * 100 + len(items)
+    return total, items
+
+
+def _search_videos_snapshot(query: str, is_tag: bool, sort_key: str, page: int):
+    """予備経路: スナップショット検索API v2（投稿者名は返らない）
+
+    nvapi が 400/403 などで使えないときだけ使う。動画一覧自体は出せるので、
+    検索そのものが失敗して何も出ないよりよい。
+    """
     limit = 100
     offset = max(0, (page - 1) * limit)
     params = {
         "q": query,
         "targets": "tagsExact" if is_tag else "title,description,tags",
-        "fields": "contentId,title,viewCounter,commentCounter,startTime,lengthSeconds,thumbnailUrl",
+        "fields": "contentId,title,viewCounter,commentCounter,startTime,lengthSeconds,thumbnailUrl,userId,channelId",
         "_sort": sort_key,
         "_offset": offset,
         "_limit": limit,
@@ -741,16 +828,35 @@ def search_videos(query: str, is_tag: bool = False, sort_key: str = "-viewCounte
     total = j.get("meta", {}).get("totalCount", 0)
     items = []
     for v in j.get("data", []):
+        user_id = str(v.get("userId") or "")
+        channel_id = str(v.get("channelId") or "")
         items.append({
             "id": v.get("contentId", ""),
             "title": v.get("title", ""),
             "owner": "",
+            "owner_id": channel_id or user_id,
+            "owner_type": "channel" if channel_id and not user_id else "user",
             "view": v.get("viewCounter", 0),
             "comment": v.get("commentCounter", 0),
             "date": (v.get("startTime") or "")[:10],
             "thumb": v.get("thumbnailUrl") or "",
         })
     return total, items
+
+
+def search_videos(query: str, is_tag: bool = False, sort_key: str = "-viewCounter", page: int = 1):
+    """動画を検索する（100件ずつ）。戻り値は (total, items)
+
+    items の各要素は id / title / owner（投稿者名）/ owner_id（投稿者ID）/
+    owner_type（user か channel）/ view / comment / date / thumb。
+    投稿者名とIDが1回の検索で取れる nvapi を主経路にし、失敗したときだけ
+    Snapshot 検索APIへ退避する。
+    """
+    try:
+        return _search_videos_nvapi(query, is_tag, sort_key, page)
+    except Exception as e:
+        print(f"[search] nvapi 検索に失敗したため Snapshot API で再試行: {e}")
+        return _search_videos_snapshot(query, is_tag, sort_key, page)
 
 
 def fetch_user_videos(user_id: str, page: int = 1):
@@ -765,10 +871,13 @@ def fetch_user_videos(user_id: str, page: int = 1):
         e = it.get("essential") or {}
         cnt = e.get("count") or {}
         th = e.get("thumbnail") or {}
+        owner = e.get("owner") or {}
         items.append({
             "id": e.get("id", ""),
             "title": e.get("title", ""),
-            "owner": (e.get("owner") or {}).get("name", ""),
+            "owner": owner.get("name") or "",
+            "owner_id": str(owner.get("id") or ""),
+            "owner_type": owner.get("ownerType") or owner.get("type") or "user",
             "view": cnt.get("view", 0),
             "comment": cnt.get("comment", 0),
             "date": (e.get("registeredAt") or "")[:10],
@@ -798,10 +907,13 @@ def fetch_mylist_videos(mylist_id: str, page: int = 1):
         v = it.get("video") or {}
         cnt = v.get("count") or {}
         th = v.get("thumbnail") or {}
+        owner = v.get("owner") or {}
         items.append({
             "id": v.get("id", ""),
             "title": v.get("title", ""),
-            "owner": (v.get("owner") or {}).get("name", ""),
+            "owner": owner.get("name") or "",
+            "owner_id": str(owner.get("id") or ""),
+            "owner_type": owner.get("ownerType") or owner.get("type") or "user",
             "view": cnt.get("view", 0),
             "comment": cnt.get("comment", 0),
             "date": (v.get("registeredAt") or "")[:10],

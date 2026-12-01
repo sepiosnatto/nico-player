@@ -1,4 +1,5 @@
 import re
+import html
 import bisect
 import webbrowser
 import threading
@@ -15,6 +16,199 @@ from PySide6.QtWidgets import (
 )
 from nico_update_check import UpdateNotice
 import nico_api
+
+
+class VideoRowWidget(QWidget):
+    """検索結果1行（サムネイル＋タイトル＋投稿者リンク＋数値）
+
+    `QListWidget.setItemWidget` で行に載せる1件分のウィジェット。
+    サムネイルは `_queue_thumb` の遅延読み込みから `set_thumb` で届く。
+
+    - タイトル・サムネイル・余白のクリック → 再生（play_requested）
+    - 投稿者名のリンク → その投稿者の動画一覧（owner_requested）
+    - 横の 🌐 → ニコニコの投稿者ページをブラウザで開く（profile_requested）
+
+    リンク以外のクリックは QLabel が受け取らず親へ伝わるので、
+    再生の入口はこのウィジェットの mousePressEvent に置いている。
+    行の選択色は QListWidget が描くので、背景は透明にしておく。
+    """
+
+    play_requested = Signal(str)
+    owner_requested = Signal(str, str, str)  # owner_id, owner_name, owner_type
+    profile_requested = Signal(str)          # ブラウザで開くURL
+
+    ROW_HEIGHT = 82
+    THUMB_W, THUMB_H = 112, 63
+
+    def __init__(self, video: dict, theme: str = "light", parent=None):
+        super().__init__(parent)
+        self.video_id = video.get("id", "")
+        self.owner_id = str(video.get("owner_id") or "")
+        self.owner_name = video.get("owner") or ""
+        self.owner_type = video.get("owner_type") or "user"
+        self._theme = theme
+
+        self.setCursor(Qt.PointingHandCursor)
+        # テーマの QSS は QWidget 全体に背景色を付けている。ここで透明に
+        # しておかないと、行ごとに黒い箱が乗ったように見えてしまう。
+        self.setStyleSheet("background: transparent;")
+        self.setFixedHeight(self.ROW_HEIGHT)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(4, 2, 6, 2)
+        lay.setSpacing(8)
+
+        self.thumb_lbl = QLabel()
+        self.thumb_lbl.setFixedSize(self.THUMB_W, self.THUMB_H)
+        self.thumb_lbl.setAlignment(Qt.AlignCenter)
+        self.thumb_lbl.setStyleSheet(
+            "background-color:#000000; border-radius:3px; color:#888888; font-size:10px;"
+        )
+        self.thumb_lbl.setToolTip("サムネイル（クリックで再生）")
+        lay.addWidget(self.thumb_lbl, 0, Qt.AlignTop)
+
+        right = QVBoxLayout()
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(2)
+
+        title = video.get("title") or ""
+        self.title_lbl = QLabel(title)
+        self.title_lbl.setWordWrap(True)
+        self.title_lbl.setToolTip(title)
+        self.title_lbl.setStyleSheet("font-size:12px; font-weight:600;")
+        self.title_lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        # 長いタイトルは2行分の高さを確保して折り返す（全文はツールチップ）
+        self.title_lbl.setFixedHeight(32)
+        right.addWidget(self.title_lbl)
+
+        owner_row = QHBoxLayout()
+        owner_row.setContentsMargins(0, 0, 0, 0)
+        owner_row.setSpacing(4)
+        self.owner_lbl = QLabel()
+        self.owner_lbl.setTextFormat(Qt.RichText)
+        self.owner_lbl.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+        self.owner_lbl.setStyleSheet("font-size:11px;")
+        self.owner_lbl.linkActivated.connect(self._on_link)
+        owner_row.addWidget(self.owner_lbl)
+
+        self.profile_lbl = QLabel()
+        self.profile_lbl.setTextFormat(Qt.RichText)
+        self.profile_lbl.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+        self.profile_lbl.setStyleSheet("font-size:11px;")
+        self.profile_lbl.setToolTip("ニコニコの投稿者ページをブラウザで開く")
+        self.profile_lbl.setCursor(Qt.PointingHandCursor)
+        self.profile_lbl.linkActivated.connect(self._on_link)
+        owner_row.addWidget(self.profile_lbl)
+        owner_row.addStretch(1)
+        # 投稿日は投稿者名と同じ行の右端へ（数値行を短くして切れにくくする）
+        self.date_lbl = QLabel(str(video.get("date", "")))
+        self.date_lbl.setStyleSheet("color:#888888; font-size:10px;")
+        owner_row.addWidget(self.date_lbl)
+        right.addLayout(owner_row)
+
+        self.meta_lbl = QLabel(
+            f"▶{int(video.get('view') or 0):,}  💬{int(video.get('comment') or 0):,}"
+        )
+        # パネルが狭いときは右端で「…」に縮める（数字を切らないよう幅に合わせる）
+        self._meta_full = self.meta_lbl.text()
+        self.meta_lbl.setToolTip(f"{video.get('date', '')}  {self._meta_full}")
+        self.meta_lbl.setStyleSheet("color:#888888; font-size:10px;")
+        # 文字幅より狭いときは縮められるようにする（これが無いと行からはみ出す）
+        self.meta_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        # 幅が決まったタイミングで省略幅を計算し直す
+        self.meta_lbl.installEventFilter(self)
+        right.addWidget(self.meta_lbl)
+        right.addStretch(1)
+        lay.addLayout(right, 1)
+
+        self.apply_theme(theme)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_meta()
+
+    def eventFilter(self, obj, event):
+        if obj is self.meta_lbl and event.type() == QEvent.Resize:
+            self._fit_meta()
+        return super().eventFilter(obj, event)
+
+    def _fit_meta(self):
+        """数値行が幅に収まらないときだけ末尾を省略する
+
+        💬 などの絵文字は QFontMetrics の幅より実際に広く描かれることがあるので、
+        右端に少し余白を残して判定する。
+        """
+        avail = self.meta_lbl.width()
+        if avail <= 0 or not self._meta_full:
+            return
+        avail = max(0, avail - 10)
+        fm = self.meta_lbl.fontMetrics()
+        text = self._meta_full
+        if fm.horizontalAdvance(text) > avail:
+            text = fm.elidedText(self._meta_full, Qt.ElideRight, avail)
+        if self.meta_lbl.text() != text:
+            self.meta_lbl.setText(text)
+
+    # --------------------------------------------------------- 見た目
+    def _link_color(self) -> str:
+        return "#66b2ff" if self._theme == "dark" else "#0066cc"
+
+    def apply_theme(self, theme: str):
+        self._theme = theme
+        color = self._link_color()
+        # 行の文字色はテーマで明示する（パレット任せだと、ライトで白文字に
+        # なって背景に溶けてしまう環境がある）
+        if theme == "dark":
+            self.title_lbl.setStyleSheet("font-size:12px; font-weight:600; color:#e6e6e6;")
+            self.meta_lbl.setStyleSheet("color:#9aa0a6; font-size:10px;")
+        else:
+            self.title_lbl.setStyleSheet("font-size:12px; font-weight:600; color:#1a1a1a;")
+            self.meta_lbl.setStyleSheet("color:#777777; font-size:10px;")
+        self._fit_meta()
+        if not self.owner_name or self.owner_type == "hidden":
+            self.owner_lbl.setText('<span style="color:#888888;">投稿者非公開</span>')
+            self.profile_lbl.setText("")
+            return
+        name = html.escape(self.owner_name)
+        href = f"owner:{self.owner_type}:{self.owner_id}"
+        self.owner_lbl.setText(
+            f'<a href="{href}" style="color:{color}; text-decoration:none;">{name}</a>'
+        )
+        self.owner_lbl.setToolTip(
+            f"{self.owner_name} の投稿動画をこのアプリで開く"
+            if self.owner_type != "channel"
+            else f"{self.owner_name} のチャンネルページをブラウザで開く"
+        )
+        if self.owner_id:
+            self.profile_lbl.setText(
+                f'<a href="profile:{self.owner_type}:{self.owner_id}" '
+                f'style="color:{color}; text-decoration:none;">🌐</a>'
+            )
+        else:
+            self.profile_lbl.setText("")
+
+    def set_thumb(self, pix: QPixmap):
+        """遅延読み込みで届いたサムネイルを貼る（切り抜き表示）"""
+        scaled = pix.scaled(
+            self.THUMB_W, self.THUMB_H,
+            Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation,
+        )
+        self.thumb_lbl.setPixmap(scaled)
+
+    # --------------------------------------------------------- 操作
+    def _on_link(self, href: str):
+        kind, _, rest = href.partition(":")
+        owner_type, _, owner_id = rest.partition(":")
+        if kind == "owner" and owner_id:
+            self.owner_requested.emit(owner_id, self.owner_name, owner_type)
+        elif kind == "profile" and owner_id:
+            base = "channel" if owner_type == "channel" else "user"
+            self.profile_requested.emit(f"https://www.nicovideo.jp/{base}/{owner_id}")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.video_id:
+            self.play_requested.emit(self.video_id)
+        super().mousePressEvent(event)
 
 
 class PanelSignals(QObject):
@@ -340,6 +534,7 @@ class SidePanelWidget(QWidget):
         self.search_query = ""
         self.search_page = 1
         self.search_total = 0
+        self.search_owner_name = ""
         self.current_owner_id = ""
         self._last_desc_html = ""
         self._current_theme = "light"
@@ -458,6 +653,11 @@ class SidePanelWidget(QWidget):
         if self._last_desc_html:
             self.desc_browser.setHtml(self._last_desc_html)
         self.update_notice_btn.apply_theme(theme)
+        # 検索結果の投稿者リンクも今のテーマの色へ（行を作り直さない）
+        for i in range(self.search_list.count()):
+            row = self.search_list.itemWidget(self.search_list.item(i))
+            if isinstance(row, VideoRowWidget):
+                row.apply_theme(theme)
 
     def set_detached_state(self, detached: bool):
         self.is_detached = detached
@@ -481,12 +681,28 @@ class SidePanelWidget(QWidget):
         self.tabs.setCurrentIndex(1)
         self._set_sub_view(0)
 
-    def _queue_thumb(self, item: QListWidgetItem, url: str, video_id: str = ""):
+    def _apply_thumb(self, target, pix: QPixmap):
+        """サムネイルを反映する（QListWidgetItem でも行ウィジェットでも使える）"""
+        if pix is None or pix.isNull():
+            return
+        if hasattr(target, "set_thumb"):
+            try:
+                target.set_thumb(pix)
+            except RuntimeError:
+                pass
+            return
+        icon = QIcon(pix.scaled(112, 63, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+        try:
+            target.setIcon(icon)
+        except RuntimeError:
+            pass
+
+    def _queue_thumb(self, target, url: str, video_id: str = ""):
         if not url and not video_id:
             return
         cache_key = url or f"vid:{video_id}"
         if cache_key in self.thumb_cache:
-            item.setIcon(self.thumb_cache[cache_key])
+            self._apply_thumb(target, self.thumb_cache[cache_key])
             return
 
         def fetch():
@@ -496,24 +712,20 @@ class SidePanelWidget(QWidget):
                     return
                 r = requests.get(target_url, timeout=8)
                 if r.status_code == 200 and r.content:
-                    self.signals.thumb_ready.emit(item, cache_key, r.content)
+                    self.signals.thumb_ready.emit(target, cache_key, r.content)
             except Exception:
                 pass
 
         self.thumb_pool.submit(fetch)
 
-    def _on_thumb_ready(self, item: QListWidgetItem, url: str, data: bytes):
+    def _on_thumb_ready(self, target, url: str, data: bytes):
         pix = QPixmap()
         if not pix.loadFromData(data):
             return
-        icon = QIcon(pix.scaled(112, 63, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
         if len(self.thumb_cache) > 400:
             self.thumb_cache.clear()
-        self.thumb_cache[url] = icon
-        try:
-            item.setIcon(icon)
-        except RuntimeError:
-            pass
+        self.thumb_cache[url] = pix
+        self._apply_thumb(target, pix)
 
     # --- 1. ホームタブ ---
     def _build_home_tab(self):
@@ -915,10 +1127,24 @@ class SidePanelWidget(QWidget):
             webbrowser.open(s)
 
     def _open_owner_videos(self):
-        if not self.current_owner_id:
+        """概要タブの「投稿動画」ボタン: 今の動画の投稿者の動画一覧へ"""
+        name = self.owner_lbl.text().replace("👤", "").strip()
+        self.open_owner_videos(self.current_owner_id, name, "user")
+
+    def open_owner_videos(self, owner_id: str, owner_name: str = "", owner_type: str = "user"):
+        """投稿者の動画一覧を検索タブで開く（投稿者名リンクの遷移先）
+
+        チャンネル動画の投稿者はニコニコのチャンネルなので、アプリ内の
+        ユーザー動画APIでは引けない。その場合はブラウザでチャンネルページを開く。
+        """
+        if not owner_id:
+            return
+        if owner_type == "channel":
+            webbrowser.open(f"https://www.nicovideo.jp/channel/{owner_id}")
             return
         self.search_mode = "user"
-        self.search_query = self.current_owner_id
+        self.search_query = owner_id
+        self.search_owner_name = owner_name
         self.search_page = 1
         self.tabs.setCurrentIndex(3)
         self._execute_search()
@@ -1073,7 +1299,8 @@ class SidePanelWidget(QWidget):
                 if mode == "user":
                     total, items = nico_api.fetch_user_videos(query, page)
                     has_next = (page * 50 < total) if total else (len(items) >= 50)
-                    label = f"投稿者の動画 全{total:,}件（{page}ページ目）"
+                    who = f"「{self.search_owner_name}」の" if self.search_owner_name else "投稿者の"
+                    label = f"{who}動画 全{total:,}件（{page}ページ目）"
                 elif mode == "mylist":
                     name, total, has_next, items = nico_api.fetch_mylist_videos(query, page)
                     label = f"マイリスト「{name}」 全{total:,}件（{page}ページ目）"
@@ -1096,13 +1323,19 @@ class SidePanelWidget(QWidget):
 
         self.search_list.clear()
         for v in items:
-            meta = f"{v['date']}  ▶{v['view']:,}  💬{v['comment']:,}"
-            if v["owner"]:
-                meta = f"{v['owner']}  " + meta
-            item = QListWidgetItem(f"{v['title']}\n{meta}")
+            item = QListWidgetItem()
             item.setData(Qt.UserRole, v["id"])
+            item.setSizeHint(QSize(0, VideoRowWidget.ROW_HEIGHT))
             self.search_list.addItem(item)
-            self._queue_thumb(item, v.get("thumb", ""))
+
+            # 行はカスタムウィジェット: タイトルを押せば再生、投稿者名を押せば
+            # その投稿者の動画一覧へ。サムネイルはこれまでどおり遅延読み込み。
+            row = VideoRowWidget(v, self._current_theme)
+            row.play_requested.connect(self.play_requested.emit)
+            row.owner_requested.connect(self.open_owner_videos)
+            row.profile_requested.connect(webbrowser.open)
+            self.search_list.setItemWidget(item, row)
+            self._queue_thumb(row, v.get("thumb", ""), v.get("id", ""))
 
     def _on_video_item_activated(self, item: QListWidgetItem):
         vid = item.data(Qt.UserRole)

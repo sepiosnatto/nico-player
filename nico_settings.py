@@ -122,6 +122,28 @@ class SettingsDialog(QDialog):
         t_lay.addLayout(t_row)
         root.addWidget(theme_box)
 
+        # --- 5. 再生（GPU） ---
+        # 「やっぱり重たい、本当に GPU になってる？」に、ターミナルを見なくても
+        # 答えられるように、直近の再生で mpv が実際に使ったデコーダを出す。
+        gpu_box = QGroupBox("再生（GPU）")
+        g_lay = QVBoxLayout(gpu_box)
+        g_lay.setSpacing(4)
+        self.diag_lbl = QLabel("再生状態: 未再生")
+        self.diag_lbl.setWordWrap(True)
+        self.diag_lbl.setStyleSheet("font-size: 12px;")
+        self.diag_detail_lbl = QLabel("")
+        self.diag_detail_lbl.setWordWrap(True)
+        self.diag_detail_lbl.setStyleSheet("color: #888888; font-size: 11px;")
+        self.diag_detail_lbl.setToolTip(
+            "動画を再生すると、mpv が実際に使っているデコーダを表示します。\n"
+            "hwdec が no ならソフトウェアデコード（CPU）で動いています。\n"
+            "ターミナルにも [mpv:diag] で同じ内容を1回だけ出します。"
+        )
+        self.diag_lbl.setToolTip(self.diag_detail_lbl.toolTip())
+        g_lay.addWidget(self.diag_lbl)
+        g_lay.addWidget(self.diag_detail_lbl)
+        root.addWidget(gpu_box)
+
         # --- 5. アプリ情報 / アップデート ---
         info_box = QGroupBox("アプリ情報")
         info_lay = QVBoxLayout(info_box)
@@ -186,6 +208,18 @@ class SettingsDialog(QDialog):
         self.ontop_chk.blockSignals(True)
         self.ontop_chk.setChecked(bool(getattr(self.host, "_on_top", False)))
         self.ontop_chk.blockSignals(False)
+        # 直近の再生のデコーダ情報（再生していなければ「未再生」）
+        try:
+            detail = ""
+            diag = getattr(self.host, "playback_diag", None) or {}
+            if diag and hasattr(self.host, "format_playback_diag"):
+                detail = self.host.format_playback_diag(diag)
+            self.update_playback_diag(
+                getattr(self.host, "playback_diag_text", "") or "再生状態: 未再生",
+                detail,
+            )
+        except Exception:
+            pass
         try:
             self.version_lbl.setText(f"バージョン: v{nico_api.CURRENT_VERSION}")
             self.auto_update_chk.blockSignals(True)
@@ -244,6 +278,14 @@ class SettingsDialog(QDialog):
         self.dark_btn.setChecked(dark)
         self.light_btn.blockSignals(False)
         self.dark_btn.blockSignals(False)
+
+    def update_playback_diag(self, summary: str, detail: str = ""):
+        """⚙ の「再生（GPU）」欄を更新する（本体の再生開始時に呼ばれる）"""
+        try:
+            self.diag_lbl.setText(summary or "再生状態: 未再生")
+            self.diag_detail_lbl.setText(detail or "")
+        except Exception:
+            pass
 
     # --- 操作 ---
     def _on_font_changed(self, value: int):
