@@ -358,48 +358,85 @@ class MainSignalConnectionTest(unittest.TestCase):
 
 
 class UpdateNoticeTest(QtTestCase):
-    def test_hidden_by_default_and_takes_no_space(self):
-        from PySide6.QtWidgets import QWidget, QVBoxLayout, QPushButton
+    """更新のお知らせは右パネルの一番下にあり、通常時は場所を取らない"""
 
-        host = QWidget()
-        host.resize(600, 120)
-        lay = QVBoxLayout(host)
-        full_btn = QPushButton("動画全画面")
-        lay.addWidget(full_btn)
-        row = QWidget()
-        from PySide6.QtWidgets import QHBoxLayout
-        row_lay = QHBoxLayout(row)
-        row_lay.addStretch(1)
-        notice = UpdateNotice()
-        row_lay.addWidget(notice)
-        row.setVisible(False)
-        lay.addWidget(row)
-        host.show()
+    def test_notice_sits_at_bottom_of_right_panel(self):
+        from nico_panel import SidePanelWidget
+
+        panel = SidePanelWidget()
+        panel.resize(360, 640)
+        panel.show()
         self.app.processEvents()
+        self.addCleanup(panel.deleteLater)
 
-        self.assertFalse(notice.isVisible())
-        hidden_h = host.sizeHint().height()
-        self.assertLess(hidden_h, full_btn.sizeHint().height() + 40)
+        row = panel.update_notice_row
+        notice = panel.update_notice_btn
+        lay = panel.layout()
+        # レイアウトの最後（一番下）に置かれている
+        self.assertIs(lay.itemAt(lay.count() - 1).widget(), row)
+        # 通常時は非表示で高さ 0
+        self.assertFalse(row.isVisible())
+        hidden_tabs_h = panel.tabs.height()
 
-        notice.show_version("99.0.0")
-        row.setVisible(True)
+        # 通知あり: タブの下・右端に小さく出る
+        panel.show_update_notice("99.0.0")
         self.app.processEvents()
         self.assertTrue(notice.isVisible())
         self.assertIn("アップデートがあります", notice.text())
         self.assertIn("v99.0.0", notice.text())
-        self.assertGreater(host.sizeHint().height(), hidden_h)
-        # 通知は「動画全画面」ボタンの下・右端に寄る（座標は親をたどって合わせる）
-        notice_top = notice.mapTo(host, notice.rect().topLeft()).y()
-        notice_right = notice.mapTo(host, notice.rect().topRight()).x()
-        self.assertGreaterEqual(notice_top, full_btn.geometry().bottom())
-        self.assertGreater(notice_right, host.width() // 2)
+        self.assertLessEqual(panel.tabs.height(), hidden_tabs_h)
+        notice_top = notice.mapTo(panel, notice.rect().topLeft()).y()
+        self.assertGreaterEqual(notice_top, panel.tabs.geometry().bottom())
+        notice_right = notice.mapTo(panel, notice.rect().topRight()).x()
+        self.assertGreater(notice_right, panel.width() // 2)
 
-        notice.clear_version()
-        row.setVisible(False)
+        # なしに戻すと行ごと消えて高さも戻る
+        panel.hide_update_notice()
         self.app.processEvents()
         self.assertFalse(notice.isVisible())
         self.assertEqual(notice.text(), "")
-        self.addCleanup(host.deleteLater)
+        self.assertFalse(row.isVisible())
+        self.assertEqual(panel.tabs.height(), hidden_tabs_h)
+
+    def test_notice_reads_well_in_both_themes(self):
+        notice = UpdateNotice()
+        self.addCleanup(notice.deleteLater)
+        for theme in ("light", "dark"):
+            notice.apply_theme(theme)
+            self.assertIn("color", notice.styleSheet())
+        notice.apply_theme("dark")
+        self.assertIn("#7ec0ff", notice.styleSheet())
+        notice.apply_theme("light")
+        self.assertIn("#0a66c2", notice.styleSheet())
+
+
+class TwoPaneLayoutSourceTest(unittest.TestCase):
+    """左ペインに動画まわり、右ペインに分離対象のパネル、という構成の固定"""
+
+    def _read(self, name):
+        with open(os.path.join(REPO_DIR, name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_bars_live_inside_the_left_pane(self):
+        src = self._read("nico_player.py")
+        self.assertIn("self.splitter.addWidget(self.video_pane)", src)
+        self.assertIn("self.splitter.addWidget(self.panel)", src)
+        self.assertIn("video_lay.addWidget(self.top_bar_widget)", src)
+        self.assertIn("video_lay.addWidget(self.video_container, 1)", src)
+        self.assertIn("video_lay.addWidget(self.ctrl_bar_widget)", src)
+        # 上下バーが左右を貫通しない（以前の配置に戻っていない）
+        self.assertNotIn("root.addWidget(self.top_bar_widget)", src)
+        self.assertNotIn("root.addWidget(self.ctrl_bar_widget)", src)
+
+    def test_notice_is_created_in_the_panel(self):
+        player = self._read("nico_player.py")
+        panel = self._read("nico_panel.py")
+        self.assertIn("self.update_notice_btn = UpdateNotice()", panel)
+        self.assertIn("root.addWidget(self.update_notice_row)", panel)
+        self.assertNotIn("self.update_notice_btn = UpdateNotice()", player)
+        self.assertIn("self.panel.show_update_notice(version)", player)
+        self.assertIn("self.panel.hide_update_notice()", player)
+        self.assertIn("self.panel.update_notice_btn.clicked.connect(", player)
 
 
 if __name__ == "__main__":

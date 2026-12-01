@@ -161,7 +161,7 @@ class UpdateChecker(QObject):
 
 
 class UpdateNotice(QPushButton):
-    """メイン画面「全画面」ボタンの下に出す更新のお知らせ
+    """右パネル（SidePanelWidget）の一番下に出す更新のお知らせ
 
     新しいバージョンが見つかったときだけ表示し、通常時は非表示のまま
     場所を取らない。押すと更新の確認ダイアログを開く。
@@ -174,18 +174,26 @@ class UpdateNotice(QPushButton):
         # レイアウトでは文字の高さだけを使う
         self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         self.setCursor(Qt.PointingHandCursor)
+        self.apply_theme("light")
+        self.hide()
+
+    def apply_theme(self, theme: str):
+        """ライト / ダークのテーマに合わせて文字色を整える"""
+        if theme == "dark":
+            color, hover = "#7ec0ff", "#a9d4ff"
+        else:
+            color, hover = "#0a66c2", "#084c8d"
         self.setStyleSheet(
             "QPushButton {"
-            "  color: #0a66c2;"
+            f"  color: {color};"
             "  background: transparent;"
             "  border: none;"
             "  padding: 0 2px;"
             "  font-size: 12px;"
             "  text-align: right;"
             "}"
-            "QPushButton:hover { color: #084c8d; text-decoration: underline; }"
+            f"QPushButton:hover {{ color: {hover}; text-decoration: underline; }}"
         )
-        self.hide()
 
     def show_version(self, version: str):
         version = (version or "").strip()

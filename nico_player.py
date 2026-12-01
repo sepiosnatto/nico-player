@@ -28,7 +28,7 @@ import nico_api
 import nico_updater
 from nico_panel import SidePanelWidget, DetachedPanelWindow
 from nico_settings import SettingsDialog
-from nico_update_check import UpdateChecker, UpdateNotice
+from nico_update_check import UpdateChecker
 
 
 # ffmpeg が無いと yt-dlp は映像+音声の結合ができず、
@@ -326,18 +326,38 @@ class NicoPlayerWindow(QMainWindow):
         store.loadAllCookies()
 
         # --- UI 構築 ---
+        # 左右2ペイン構成:
+        #   左ペイン = 動画再生のすべて（上バー / 動画 / 下操作バー）
+        #   右ペイン = 分離対象の SidePanelWidget（分離ボタン〜4タブ〜更新通知）
+        # 上下バーが右パネルを貫通しないので、「ここから右が分離される箱」が
+        # 分離前から一目で分かる。
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
         root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(6)
+        root.setSpacing(0)
 
-        # 上部バー
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.setObjectName("mainSplitter")
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(6)
+
+        # 左ペイン（動画再生のすべて）
+        self.video_pane = QWidget()
+        self.video_pane.setObjectName("videoPane")
+        video_lay = QVBoxLayout(self.video_pane)
+        video_lay.setContentsMargins(0, 0, 0, 0)
+        video_lay.setSpacing(6)
+
+        # 上段: URL・再生などのバー
         self.top_bar_widget = QWidget()
         top_bar = QHBoxLayout(self.top_bar_widget)
         top_bar.setContentsMargins(0, 0, 0, 0)
+        top_bar.setSpacing(6)
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("ニコニコ動画のURL または sm番号（例: sm41250626）")
+        # 左ペインが狭いときはボタンを潰さず、URL 欄が先に縮むようにする
+        self.url_input.setMinimumWidth(120)
         self.url_input.returnPressed.connect(lambda: self.load_video(self.url_input.text()))
 
         self.play_btn = QPushButton("再生")
@@ -393,10 +413,10 @@ class NicoPlayerWindow(QMainWindow):
         top_bar.addWidget(QLabel("🔊"))
         top_bar.addWidget(self.vol_slider)
         top_bar.addWidget(self.settings_btn)
-        root.addWidget(self.top_bar_widget)
+        # URL 欄は余った幅をもらう。狭いときはここが縮み、ボタンは読める幅を保つ
+        top_bar.setStretchFactor(self.url_input, 1)
 
-        # 中央スプリッター（左: 動画、右: 4タブパネル）
-        self.splitter = QSplitter(Qt.Horizontal)
+        # 中段: 動画
         self.video_container = QWidget()
         self.video_container.setStyleSheet("background-color: #000000;")
         self.video_container.setMinimumSize(480, 320)
@@ -405,26 +425,7 @@ class NicoPlayerWindow(QMainWindow):
         self.video_container.setAttribute(Qt.WA_NativeWindow)
         self.video_container.installEventFilter(self)
 
-        self.panel = SidePanelWidget()
-        self.panel.setMinimumWidth(300)
-        self.panel.play_requested.connect(self.load_video)
-        self.panel.seek_requested.connect(self.seek_to)
-        self.panel.detach_toggled.connect(self.set_panel_detached)
-        self.panel.magnet_toggled.connect(self._on_magnet_toggled)
-        self.panel.maximize_toggled.connect(self.toggle_maximize)
-
-        self.detached_win = DetachedPanelWindow()
-        self.detached_win.closed_to_dock.connect(lambda: self.set_panel_detached(False))
-
-        self.fs_overlay = ExitFsOverlay()
-        self.fs_overlay.exit_requested.connect(self.exit_video_fullscreen)
-
-        self.splitter.addWidget(self.video_container)
-        self.splitter.addWidget(self.panel)
-        self.splitter.setSizes([840, 360])
-        root.addWidget(self.splitter, 1)
-
-        # 下部操作バー
+        # 下段: 操作バー
         self.ctrl_bar_widget = QWidget()
         ctrl_bar = QHBoxLayout(self.ctrl_bar_widget)
         ctrl_bar.setContentsMargins(0, 0, 0, 0)
@@ -473,20 +474,35 @@ class NicoPlayerWindow(QMainWindow):
         ctrl_bar.addWidget(self.panel_toggle_btn)
         ctrl_bar.addWidget(self.win_max_btn)
         ctrl_bar.addWidget(self.full_btn)
-        root.addWidget(self.ctrl_bar_widget)
 
-        # 「動画全画面」ボタンの下（右下）に出す更新のお知らせ。
-        # 新しいバージョンが見つかったときだけ表示し、通常時は行ごと隠して
-        # 高さを取らないようにする。
-        self.update_notice_row = QWidget()
-        n_row = QHBoxLayout(self.update_notice_row)
-        n_row.setContentsMargins(0, 0, 0, 0)
-        n_row.addStretch(1)
-        self.update_notice_btn = UpdateNotice()
-        self.update_notice_btn.clicked.connect(self.on_update_notice_clicked)
-        n_row.addWidget(self.update_notice_btn)
-        self.update_notice_row.setVisible(False)
-        root.addWidget(self.update_notice_row)
+        # 左ペインを組み立てる（上バー / 動画 / 下操作バー）
+        video_lay.addWidget(self.top_bar_widget)
+        video_lay.addWidget(self.video_container, 1)
+        video_lay.addWidget(self.ctrl_bar_widget)
+
+        # 右ペイン（分離対象のパネル）
+        self.panel = SidePanelWidget()
+        self.panel.setMinimumWidth(300)
+        self.panel.play_requested.connect(self.load_video)
+        self.panel.seek_requested.connect(self.seek_to)
+        self.panel.detach_toggled.connect(self.set_panel_detached)
+        self.panel.magnet_toggled.connect(self._on_magnet_toggled)
+        self.panel.maximize_toggled.connect(self.toggle_maximize)
+        # パネル一番下の更新のお知らせ（新しい版のときだけ出る）
+        self.panel.update_notice_btn.clicked.connect(self.on_update_notice_clicked)
+
+        self.detached_win = DetachedPanelWindow()
+        self.detached_win.closed_to_dock.connect(lambda: self.set_panel_detached(False))
+
+        self.fs_overlay = ExitFsOverlay()
+        self.fs_overlay.exit_requested.connect(self.exit_video_fullscreen)
+
+        self.splitter.addWidget(self.video_pane)
+        self.splitter.addWidget(self.panel)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 0)
+        self.splitter.setSizes([840, 360])
+        root.addWidget(self.splitter, 1)
         self._notice_hidden_by_fullscreen = False
 
         QShortcut(QKeySequence("Escape"), self, activated=self.exit_video_fullscreen)
@@ -651,7 +667,7 @@ class NicoPlayerWindow(QMainWindow):
     def on_new_version_available(self, release, manual: bool):
         latest = release.get("version") or release.get("tag_name") or ""
         _log(f"[update] 新しいバージョン: v{latest} (現在 v{nico_api.CURRENT_VERSION})")
-        # メイン画面の「動画全画面」の下に通知を出す（クリックで更新確認を開く）
+        # 右パネルの一番下に通知を出す（クリックで更新確認を開く）
         self._show_update_notice(latest)
         # 起動時の自動確認では画面を奪わず、通知だけ出す。
         # 手動で「アップデートを確認」したときは詳細ダイアログを出す。
@@ -674,12 +690,11 @@ class NicoPlayerWindow(QMainWindow):
             QMessageBox.information(self, "アップデート確認", message)
 
     def _show_update_notice(self, version: str):
-        self.update_notice_btn.show_version(version)
-        self.update_notice_row.setVisible(True)
+        # 右パネルの一番下（Cursor のステータスバーのような控えめな表示）
+        self.panel.show_update_notice(version)
 
     def _hide_update_notice(self):
-        self.update_notice_btn.clear_version()
-        self.update_notice_row.setVisible(False)
+        self.panel.hide_update_notice()
 
     def on_update_notice_clicked(self):
         """「アップデートがあります」を押したときの処理"""
@@ -1042,7 +1057,14 @@ class NicoPlayerWindow(QMainWindow):
                 QSlider::handle:horizontal {
                     background: #e6e6e6; width: 12px; margin: -5px 0; border-radius: 6px;
                 }
-                QSplitter::handle { background-color: #2b2d31; }
+                QSplitter::handle { background-color: #3f4147; }
+                QSplitter::handle:hover { background-color: #4e5058; }
+                /* 右ペイン（分離される箱）は左の動画ペインと境界線で分ける */
+                #sidePanel {
+                    border-left: 1px solid #4e5058; border-radius: 0;
+                    background-color: #202124;
+                }
+                #sidePanel[detached="true"] { border-left: none; }
                 QTabWidget::pane { border: 1px solid #3f4147; }
                 QTabBar::tab { background-color: #2b2d31; color: #b5bac1; padding: 5px 8px; border: 1px solid #3f4147; }
                 QTabBar::tab:selected { background-color: #383a40; color: #ffffff; border-bottom: 2px solid #5b84c4; }
@@ -1066,6 +1088,14 @@ class NicoPlayerWindow(QMainWindow):
                     border: 1px solid #d4d8de; border-radius: 6px; margin-top: 8px; padding-top: 6px;
                 }
                 QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #4a4f57; }
+                QSplitter::handle { background-color: #dcdfe4; }
+                QSplitter::handle:hover { background-color: #c2c8d0; }
+                /* 右ペイン（分離される箱）は左の動画ペインと境界線で分ける */
+                #sidePanel {
+                    border-left: 1px solid #d4d8de; border-radius: 0;
+                    background-color: #fbfcfd;
+                }
+                #sidePanel[detached="true"] { border-left: none; }
             """)
         # QSS を貼り直すとウィジェットのフォントが初期化されることがあるので、
         # 設定中のコメント文字サイズを掛け直す（テーマ切替でサイズが戻らないように）
@@ -1095,8 +1125,8 @@ class NicoPlayerWindow(QMainWindow):
             self.top_bar_widget.hide()
             self.ctrl_bar_widget.hide()
             # 動画全画面の邪魔にならないよう、更新の通知も隠す
-            if self.update_notice_row.isVisible():
-                self.update_notice_row.setVisible(False)
+            if self.panel.update_notice_row.isVisible():
+                self.panel.update_notice_row.setVisible(False)
                 self._notice_hidden_by_fullscreen = True
             if not self.panel.is_detached:
                 self.panel.hide()
@@ -1122,7 +1152,7 @@ class NicoPlayerWindow(QMainWindow):
         self.ctrl_bar_widget.show()
         if getattr(self, "_notice_hidden_by_fullscreen", False):
             self._notice_hidden_by_fullscreen = False
-            self.update_notice_row.setVisible(bool(self.update_notice_btn.text()))
+            self.panel.update_notice_row.setVisible(bool(self.panel.update_notice_btn.text()))
         if not self.panel.is_detached:
             self.panel.setVisible(self.panel_toggle_btn.isChecked())
         if self._was_maximized_before_fs:

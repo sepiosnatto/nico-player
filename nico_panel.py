@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QTextBrowser, QMainWindow, QScrollArea, QLayout, QSizePolicy,
     QAbstractItemView, QStackedWidget, QToolTip
 )
+from nico_update_check import UpdateNotice
 import nico_api
 
 
@@ -318,6 +319,10 @@ class SidePanelWidget(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        # メイン窓の右ペイン（分離対象の箱）。左の動画ペインとの境界を
+        # テーマに合わせた枠線で示すため、objectName を付けておく。
+        self.setObjectName("sidePanel")
+        self.setProperty("detached", False)
         self.signals = PanelSignals()
         self.signals.home_loaded.connect(self._on_home_loaded)
         self.signals.history_loaded.connect(self._on_history_loaded)
@@ -402,6 +407,29 @@ class SidePanelWidget(QWidget):
         self._build_history_tab()
         self._build_search_tab()
 
+        # パネルの一番下: アップデートのお知らせ。
+        # 新しいバージョンが見つかったときだけ小さく出し、通常時は行ごと
+        # 隠して高さを取らない（分離中もパネルの下にそのまま付いてくる）。
+        self.update_notice_row = QWidget()
+        self.update_notice_row.setObjectName("updateNoticeRow")
+        n_row = QHBoxLayout(self.update_notice_row)
+        n_row.setContentsMargins(2, 0, 2, 0)
+        n_row.addStretch(1)
+        self.update_notice_btn = UpdateNotice()
+        n_row.addWidget(self.update_notice_btn)
+        self.update_notice_row.setVisible(False)
+        root.addWidget(self.update_notice_row)
+
+    # --- 更新のお知らせ（メイン窓から表示を制御する） ---
+    def show_update_notice(self, version: str):
+        self.update_notice_btn.show_version(version)
+        self.update_notice_btn.apply_theme(self._current_theme)
+        self.update_notice_row.setVisible(True)
+
+    def hide_update_notice(self):
+        self.update_notice_btn.clear_version()
+        self.update_notice_row.setVisible(False)
+
     def set_theme_icon(self, theme: str):
         """テーマに合わせて概要欄のリンク色を整える
 
@@ -413,11 +441,18 @@ class SidePanelWidget(QWidget):
         self.desc_browser.document().setDefaultStyleSheet(css)
         if self._last_desc_html:
             self.desc_browser.setHtml(self._last_desc_html)
+        self.update_notice_btn.apply_theme(theme)
 
     def set_detached_state(self, detached: bool):
         self.is_detached = detached
         self.detach_btn.setText("合体" if detached else "分離")
         self.magnet_chk.setVisible(detached)
+        # 分離中は別窓の中央になるので、本体との境界線（枠）は消す
+        self.setProperty("detached", bool(detached))
+        style = self.style()
+        style.unpolish(self)
+        style.polish(self)
+        self.update()
 
     def _toggle_detach(self):
         self.detach_toggled.emit(not self.is_detached)
