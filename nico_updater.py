@@ -182,7 +182,7 @@ def prepare_update(release: dict, work_dir=None, progress=None, cancel=None) -> 
     """
     url = (release or {}).get("zip_url") or ""
     if not url:
-        raise UpdateError("配布用の zip が見つかりませんでした（リリースに添付されていないみたい）。")
+        raise UpdateError("配布用の zip が見つかりませんでした（リリースに添付されていません）。")
 
     created = work_dir is None
     if created:

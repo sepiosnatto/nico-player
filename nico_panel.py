@@ -1,4 +1,3 @@
-import html
 import re
 import bisect
 import webbrowser
@@ -45,13 +44,10 @@ class CommentListWidget(QListWidget):
     全文をツールチップで表示する。収まっている短いコメントでは何も出さない。
 
     判定は固定文字数ではなく QFontMetrics でその都度行うので、
-    ウィンドウの横幅を変えたとき・⚙ 設定でコメント文字サイズを変えたときも
+    ウィンドウの横幅を変えたとき・設定でコメント文字サイズを変えたときも
     常に今の見た目どおりに「収まっているか」が判定される。
     """
 
-    # ツールチップの幅（長いコメントでも読みやすい範囲に収める）
-    TOOLTIP_MIN_WIDTH = 240
-    TOOLTIP_MAX_WIDTH = 520
     # アイテムの描画で左右に空く余白の見積もり（境界の誤差はツールチップを
     # 出す側に倒したいので、小さめに見積もる）
     ITEM_PADDING = 8
@@ -105,14 +101,13 @@ class CommentListWidget(QListWidget):
                 return False
         return True
 
-    def tooltip_html(self, item: QListWidgetItem) -> str:
-        """折り返し付きのツールチップ本文（HTML）"""
-        text = item.text()
-        fm = QFontMetrics(self._item_font(item))
-        longest = max((fm.horizontalAdvance(line) for line in text.split("\n")), default=0)
-        width = min(max(longest + 24, self.TOOLTIP_MIN_WIDTH), self.TOOLTIP_MAX_WIDTH)
-        body = html.escape(text).replace("\n", "<br>")
-        return f"<div style='width:{width}px'>{body}</div>"
+    def tooltip_text(self, item: QListWidgetItem) -> str:
+        """ツールチップに出す本文（プレーンテキスト）
+
+        横幅は指定せず、元の改行（\n）以外では折り返さずに全文を出す。
+        長いコメントはツールチップ側のウィンドウが文字幅に合わせて広がる。
+        """
+        return item.text()
 
     # ------------------------------------------------------- イベント処理
     def viewportEvent(self, event) -> bool:
@@ -129,7 +124,7 @@ class CommentListWidget(QListWidget):
             # 収まっている短いコメントには何も出さない
             self.hide_tooltip()
             return
-        QToolTip.showText(event.globalPos(), self.tooltip_html(item), self,
+        QToolTip.showText(event.globalPos(), self.tooltip_text(item), self,
                           self.visualItemRect(item))
 
     def hide_tooltip(self):
@@ -358,14 +353,14 @@ class SidePanelWidget(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(4)
 
-        self.detach_btn = QPushButton("↗ 分離")
+        self.detach_btn = QPushButton("分離")
         self.detach_btn.setToolTip("パネルを別ウィンドウに分離 / 合体")
         self.detach_btn.clicked.connect(self._toggle_detach)
 
-        self.magnet_chk = QPushButton("🧲 追従")
+        self.magnet_chk = QPushButton("追従")
         self.magnet_chk.setCheckable(True)
         self.magnet_chk.setChecked(True)
-        self.magnet_chk.setToolTip("分離中、動画窓の横にピタッとくっついて追従")
+        self.magnet_chk.setToolTip("分離中、動画のウィンドウの横に合わせて追従します")
         self.magnet_chk.toggled.connect(self.magnet_toggled.emit)
         self.magnet_chk.setVisible(False)
 
@@ -382,7 +377,7 @@ class SidePanelWidget(QWidget):
         s_bar = QHBoxLayout()
         s_bar.setSpacing(4)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("🔍 キーワード・タグで検索...")
+        self.search_input.setPlaceholderText("キーワード・タグで検索...")
         self.search_input.returnPressed.connect(lambda: self.run_keyword_search(False))
 
         self.mode_combo = QComboBox()
@@ -421,7 +416,7 @@ class SidePanelWidget(QWidget):
 
     def set_detached_state(self, detached: bool):
         self.is_detached = detached
-        self.detach_btn.setText("↙ 合体" if detached else "↗ 分離")
+        self.detach_btn.setText("合体" if detached else "分離")
         self.magnet_chk.setVisible(detached)
 
     def _toggle_detach(self):
@@ -476,8 +471,8 @@ class SidePanelWidget(QWidget):
         lay.setContentsMargins(4, 4, 4, 4)
 
         top = QHBoxLayout()
-        self.btn_rec = QPushButton("✨ おすすめ")
-        self.btn_fol = QPushButton("🔔 フォロー新着")
+        self.btn_rec = QPushButton("おすすめ")
+        self.btn_fol = QPushButton("フォロー新着")
         self.btn_ref = QPushButton("🔄")
         self.btn_ref.setFixedWidth(36)
 
@@ -490,7 +485,7 @@ class SidePanelWidget(QWidget):
         top.addWidget(self.btn_ref)
         lay.addLayout(top)
 
-        self.home_status = QLabel("「おすすめ」や「フォロー新着」を押して読み込み")
+        self.home_status = QLabel("「おすすめ」または「フォロー新着」を押すと読み込みます")
         self.home_status.setStyleSheet("color: #888; font-size: 11px;")
         lay.addWidget(self.home_status)
 
@@ -537,8 +532,8 @@ class SidePanelWidget(QWidget):
 
         sub_bar = QHBoxLayout()
         sub_bar.setSpacing(4)
-        self.sub_cmt_btn = QPushButton("💬 コメント")
-        self.sub_info_btn = QPushButton("📝 概要・タグ")
+        self.sub_cmt_btn = QPushButton("コメント")
+        self.sub_info_btn = QPushButton("概要・タグ")
         self.sub_cmt_btn.setCheckable(True)
         self.sub_info_btn.setCheckable(True)
         self.sub_cmt_btn.setChecked(True)
@@ -581,10 +576,10 @@ class SidePanelWidget(QWidget):
 
         owner_row = QHBoxLayout()
         self.owner_lbl = QLabel("投稿者: -")
-        self.owner_videos_btn = QPushButton("📹 投稿動画")
+        self.owner_videos_btn = QPushButton("投稿動画")
         self.owner_videos_btn.setEnabled(False)
         self.owner_videos_btn.clicked.connect(self._open_owner_videos)
-        self.owner_profile_btn = QPushButton("🌐 プロフ")
+        self.owner_profile_btn = QPushButton("プロフ")
         self.owner_profile_btn.setEnabled(False)
         self.owner_profile_btn.clicked.connect(self._open_owner_profile)
 
@@ -614,8 +609,8 @@ class SidePanelWidget(QWidget):
 
         s_row = QHBoxLayout()
         s_row.setSpacing(4)
-        self.series_prev_btn = QPushButton("⏮ 前の動画")
-        self.series_next_btn = QPushButton("⏭ 次の動画")
+        self.series_prev_btn = QPushButton("前の動画")
+        self.series_next_btn = QPushButton("次の動画")
         for b in (self.series_prev_btn, self.series_next_btn):
             b.setFixedHeight(24)
             b.setCursor(Qt.PointingHandCursor)
@@ -888,9 +883,9 @@ class SidePanelWidget(QWidget):
         lay.setContentsMargins(4, 4, 4, 4)
 
         top = QHBoxLayout()
-        self.history_status = QLabel("アカウントの視聴履歴（要ログイン）")
+        self.history_status = QLabel("アカウントの視聴履歴（ログインが必要です）")
         self.history_status.setStyleSheet("color: #888; font-size: 11px;")
-        self.hist_ref_btn = QPushButton("🔄 更新")
+        self.hist_ref_btn = QPushButton("更新")
         self.hist_ref_btn.setFixedWidth(70)
         self.hist_ref_btn.clicked.connect(self.load_history)
         top.addWidget(self.history_status, 1)
@@ -915,7 +910,7 @@ class SidePanelWidget(QWidget):
                 items = nico_api.fetch_watch_history(page=1, page_size=50)
                 self.signals.history_loaded.emit(items)
             except Exception as e:
-                self.signals.error.emit(f"視聴履歴の取得エラー（ログインを確認してね）: {e}")
+                self.signals.error.emit(f"視聴履歴の取得エラー（ログイン状態を確認してください）: {e}")
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -949,7 +944,7 @@ class SidePanelWidget(QWidget):
         row2.addWidget(self.sort_combo, 1)
         lay.addLayout(row2)
 
-        self.search_status = QLabel("上の検索バーから検索してね")
+        self.search_status = QLabel("上の検索バーから検索してください")
         self.search_status.setStyleSheet("color: #888; font-size: 11px;")
         lay.addWidget(self.search_status)
 
@@ -961,10 +956,10 @@ class SidePanelWidget(QWidget):
         lay.addWidget(self.search_list, 1)
 
         pager = QHBoxLayout()
-        self.prev_btn = QPushButton("◀ 前へ")
+        self.prev_btn = QPushButton("前へ")
         self.page_lbl = QLabel("1ページ")
         self.page_lbl.setAlignment(Qt.AlignCenter)
-        self.next_btn = QPushButton("次へ ▶")
+        self.next_btn = QPushButton("次へ")
 
         self.prev_btn.clicked.connect(lambda: self._change_page(-1))
         self.next_btn.clicked.connect(lambda: self._change_page(1))

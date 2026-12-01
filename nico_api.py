@@ -165,7 +165,7 @@ def fetch_latest_release(timeout: int = 10) -> dict:
         res = requests.get(RELEASES_LATEST_URL, headers=headers, timeout=timeout)
     except requests.RequestException:
         raise UpdateCheckError(
-            "GitHub に接続できませんでした。インターネット接続を確認して、もう一度試してね。"
+            "GitHub に接続できませんでした。インターネット接続を確認して、もう一度お試しください。"
         )
 
     if res.status_code == 404:

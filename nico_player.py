@@ -19,7 +19,7 @@ from PySide6.QtGui import QKeySequence, QShortcut, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLineEdit, QPushButton, QSlider, QLabel, QSplitter, QMessageBox,
-    QDialog, QCheckBox, QSpinBox, QGroupBox, QProgressDialog, QTextBrowser
+    QDialog, QProgressDialog, QTextBrowser
 )
 from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -27,6 +27,8 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 import nico_api
 import nico_updater
 from nico_panel import SidePanelWidget, DetachedPanelWindow
+from nico_settings import SettingsDialog
+from nico_update_check import UpdateChecker, UpdateNotice
 
 
 # ffmpeg が無いと yt-dlp は映像+音声の結合ができず、
@@ -34,7 +36,7 @@ from nico_panel import SidePanelWidget, DetachedPanelWindow
 FFMPEG_MISSING_MSG = (
     "ffmpeg が見つかりませんでした。\n"
     "ターミナルで「pip install imageio-ffmpeg」を実行するか、\n"
-    "ffmpeg.exe をアプリと同じフォルダに置いてからもう一度試してね！"
+    "ffmpeg.exe をアプリと同じフォルダに置いてから、もう一度お試しください。"
 )
 
 
@@ -140,7 +142,7 @@ class ExitFsOverlay(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        btn = QPushButton("↙ 戻す")
+        btn = QPushButton("戻す")
         btn.setStyleSheet("""
             QPushButton {
                 background-color: rgba(20, 20, 20, 110);
@@ -166,16 +168,15 @@ class MainSignals(QObject):
     login_checked = Signal(str)
     error = Signal(str)
     download_done = Signal(str)
-    # 📦 安定再生（一時キャッシュ再生）: 進捗 / 準備完了 / 失敗
+    # 一括読込再生（一時キャッシュ再生）: 進捗 / 準備完了 / 失敗
     cache_progress = Signal(str)
     cache_ready = Signal(int, object, str, str, str, object, float, bool)
     cache_failed = Signal(int, str)
     # mpv の property_observer は libmpv の別スレッドから呼ばれるため、
     # そこから Qt のタイマーを直接張らず、メインスレッドへシグナルで渡す
     resume_requested = Signal(float)
-    # 🔄 アプリ内アップデート: 確認結果 / ダウンロード進捗 / 準備完了 / 失敗
+    # アプリ内アップデートのダウンロード: 進捗 / 準備完了 / 失敗
     # ワーカースレッドから GUI を触らないよう、必ずシグナル経由で戻す
-    update_check_finished = Signal(object, str, bool)
     update_progress = Signal(int, str)
     update_ready = Signal(object)
     update_failed = Signal(str)
@@ -187,15 +188,15 @@ class LoginDialog(QDialog):
 
     def __init__(self, profile: QWebEngineProfile, captured_cookies: dict, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("ニコニコ動画 ログイン（完了したら✕で閉じてね）")
+        self.setWindowTitle("ニコニコ動画 ログイン（完了したら閉じてください）")
         self.resize(900, 700)
         self.captured_cookies = captured_cookies
         self._closing_done = False
 
         lay = QVBoxLayout(self)
         top = QHBoxLayout()
-        info = QLabel("ログイン後、右上✕で閉じるとプレミアム機能・高画質がすぐ反映されるよ！")
-        done_btn = QPushButton("✅ ログイン完了（閉じる）")
+        info = QLabel("ログイン後にウィンドウを閉じると、プレミアム機能・高画質が反映されます。")
+        done_btn = QPushButton("ログイン完了（閉じる）")
         done_btn.clicked.connect(self.finish_login)
         top.addWidget(info, 1)
         top.addWidget(done_btn)
@@ -237,240 +238,6 @@ class LoginDialog(QDialog):
         self.finish_login()
 
 
-class SettingsDialog(QDialog):
-    """⚙ 設定: ログイン・最前面・文字サイズ・テーマを1つの窓にまとめる
-
-    アプリ本体（NicoPlayerWindow）の状態をそのまま読み書きするだけの
-    窓なので、各操作は host（本体）側のメソッドを呼びに行く。
-    """
-
-    def __init__(self, host):
-        super().__init__(host)
-        self.host = host
-        self.setWindowTitle("⚙ 設定")
-        self.setMinimumWidth(440)
-        self.setModal(False)
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(10)
-
-        # --- 1. アカウント ---
-        acc_box = QGroupBox("アカウント")
-        acc_lay = QVBoxLayout(acc_box)
-        acc_lay.setSpacing(6)
-        self.account_lbl = QLabel("🔑 未ログイン")
-        self.account_lbl.setStyleSheet("font-weight: bold; font-size: 14px;")
-        self.login_btn = QPushButton("ログイン画面を開く")
-        self.login_btn.setCursor(Qt.PointingHandCursor)
-        self.login_btn.setToolTip(
-            "ニコニコ動画のログイン画面を開くよ\n"
-            "（ログイン後、✕で閉じればプレミアム画質や履歴がすぐ使えるようになる）"
-        )
-        self.login_btn.clicked.connect(self.host.open_login_dialog)
-        acc_lay.addWidget(self.account_lbl)
-        acc_lay.addWidget(self.login_btn)
-        root.addWidget(acc_box)
-
-        # --- 2. ウィンドウ ---
-        win_box = QGroupBox("ウィンドウ")
-        win_lay = QVBoxLayout(win_box)
-        self.ontop_chk = QCheckBox("📌 常に最前面に固定する")
-        self.ontop_chk.setToolTip("ほかのソフトを使っていても、この窓（分離したパネルも）を一番前に出す")
-        self.ontop_chk.toggled.connect(self.host.set_always_on_top)
-        win_lay.addWidget(self.ontop_chk)
-        root.addWidget(win_box)
-
-        # --- 3. コメント文字サイズ ---
-        size_box = QGroupBox("コメント文字サイズ")
-        s_lay = QVBoxLayout(size_box)
-        s_lay.setSpacing(8)
-
-        row1 = QHBoxLayout()
-        row1.addWidget(QLabel("コメント欄のサイズ:"))
-        row1.addStretch(1)
-        self.font_spin = QSpinBox()
-        self.font_spin.setRange(10, 24)
-        self.font_spin.setSingleStep(1)
-        self.font_spin.setSuffix(" pt")
-        self.font_spin.setFixedWidth(86)
-        self.font_spin.setValue(getattr(host, "comment_font_size", 13))
-        self.font_spin.valueChanged.connect(self._on_font_changed)
-        row1.addWidget(self.font_spin)
-        s_lay.addLayout(row1)
-
-        row2 = QHBoxLayout()
-        row2.addWidget(QLabel("動画上のコメントサイズ:"))
-        row2.addStretch(1)
-        s_lay.addLayout(row2)
-
-        row3 = QHBoxLayout()
-        # 10%刻みにするため、スライダーは 7〜15（=70%〜150%）で持つ
-        self.scale_slider = QSlider(Qt.Horizontal)
-        self.scale_slider.setRange(7, 15)
-        self.scale_slider.setSingleStep(1)
-        self.scale_slider.setPageStep(1)
-        self.scale_slider.setTickPosition(QSlider.TicksBelow)
-        self.scale_slider.setTickInterval(1)
-        try:
-            self.scale_slider.setValue(int(round(host.danmaku_scale * 10)))
-        except Exception:
-            self.scale_slider.setValue(10)
-        self.scale_slider.valueChanged.connect(self._on_scale_changed)
-        self.scale_lbl = QLabel(f"{self.scale_slider.value() * 10}%")
-        self.scale_lbl.setFixedWidth(48)
-        self.scale_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        row3.addWidget(self.scale_slider, 1)
-        row3.addWidget(self.scale_lbl)
-        s_lay.addLayout(row3)
-        root.addWidget(size_box)
-
-        # --- 4. テーマ ---
-        theme_box = QGroupBox("テーマ")
-        t_lay = QVBoxLayout(theme_box)
-        t_lay.setSpacing(6)
-        self.theme_state_lbl = QLabel("現在: ☀ ライト")
-        t_lay.addWidget(self.theme_state_lbl)
-        t_row = QHBoxLayout()
-        self.light_btn = QPushButton("☀ ライト")
-        self.dark_btn = QPushButton("🌙 ダーク")
-        for b in (self.light_btn, self.dark_btn):
-            b.setCheckable(True)
-            b.setCursor(Qt.PointingHandCursor)
-            b.setFixedHeight(28)
-        self.light_btn.clicked.connect(lambda: self.host.set_theme("light"))
-        self.dark_btn.clicked.connect(lambda: self.host.set_theme("dark"))
-        t_row.addWidget(self.light_btn)
-        t_row.addWidget(self.dark_btn)
-        t_lay.addLayout(t_row)
-        root.addWidget(theme_box)
-
-        # --- 5. アプリ情報 / アップデート ---
-        info_box = QGroupBox("アプリ情報")
-        info_lay = QVBoxLayout(info_box)
-        info_lay.setSpacing(6)
-        self.version_lbl = QLabel(f"バージョン: v{nico_api.CURRENT_VERSION}")
-        self.version_lbl.setStyleSheet("font-weight: bold; font-size: 13px;")
-        info_lay.addWidget(self.version_lbl)
-
-        self.auto_update_chk = QCheckBox("起動時にアップデートを確認する")
-        self.auto_update_chk.setToolTip(
-            "新しいバージョンが出ていないかを起動時に1回だけ確認するよ\n"
-            "（見つかっても勝手には更新しない。確認してから決められます）"
-        )
-        self.auto_update_chk.setChecked(bool(host.config.get("check_updates_on_startup", True)))
-        self.auto_update_chk.toggled.connect(self.host.set_check_updates_on_startup)
-        info_lay.addWidget(self.auto_update_chk)
-
-        up_row = QHBoxLayout()
-        self.update_btn = QPushButton("🔄 アップデートを確認")
-        self.update_btn.setCursor(Qt.PointingHandCursor)
-        self.update_btn.clicked.connect(lambda: self.host.check_for_updates(manual=True))
-        up_row.addWidget(self.update_btn)
-        up_row.addStretch(1)
-        info_lay.addLayout(up_row)
-
-        self.update_status_lbl = QLabel("")
-        self.update_status_lbl.setWordWrap(True)
-        info_lay.addWidget(self.update_status_lbl)
-        root.addWidget(info_box)
-
-        root.addStretch(1)
-        close_row = QHBoxLayout()
-        close_row.addStretch(1)
-        self.close_btn = QPushButton("閉じる")
-        self.close_btn.setFixedHeight(28)
-        self.close_btn.setCursor(Qt.PointingHandCursor)
-        self.close_btn.clicked.connect(self.hide)
-        close_row.addWidget(self.close_btn)
-        root.addLayout(close_row)
-
-        self.sync_from_host()
-
-    # --- 本体の状態を窓へ反映 ---
-    def sync_from_host(self):
-        self.update_account(getattr(self.host, "_login_status", ""))
-        self.update_theme(self.host.config.get("theme", "light"))
-        try:
-            self.font_spin.blockSignals(True)
-            self.font_spin.setValue(getattr(self.host, "comment_font_size", 13))
-            self.font_spin.blockSignals(False)
-            self.scale_slider.blockSignals(True)
-            self.scale_slider.setValue(max(7, min(15, int(round(self.host.danmaku_scale * 10)))))
-            self.scale_slider.blockSignals(False)
-            self.scale_lbl.setText(f"{self.scale_slider.value() * 10}%")
-        except Exception:
-            pass
-        self.ontop_chk.blockSignals(True)
-        self.ontop_chk.setChecked(bool(getattr(self.host, "_on_top", False)))
-        self.ontop_chk.blockSignals(False)
-        try:
-            self.version_lbl.setText(f"バージョン: v{nico_api.CURRENT_VERSION}")
-            self.auto_update_chk.blockSignals(True)
-            self.auto_update_chk.setChecked(
-                bool(self.host.config.get("check_updates_on_startup", True))
-            )
-            self.auto_update_chk.blockSignals(False)
-        except Exception:
-            pass
-
-    # --- アップデート表示 ---
-    def set_update_checking(self, checking: bool):
-        try:
-            self.update_btn.setEnabled(not checking)
-            self.update_status_lbl.setText("確認中…" if checking else self.update_status_lbl.text())
-        except Exception:
-            pass
-
-    def set_update_status(self, text: str):
-        try:
-            self.update_status_lbl.setText(text or "")
-        except Exception:
-            pass
-
-    def show_update_result(self, text_good: bool, text: str):
-        """手動チェックの結果を設定画面にも出す（色は簡易的に変える）"""
-        self.set_update_status(("✅ " if text_good else "⚠ ") + text)
-
-    def update_account(self, status: str):
-        if status == "premium":
-            self.account_lbl.setText("👑 プレミアム会員")
-            self.account_lbl.setToolTip("プレミアム会員でログイン中（高画質・履歴などが使える）")
-        elif status == "normal":
-            self.account_lbl.setText("🟢 一般会員")
-            self.account_lbl.setToolTip("一般会員でログイン中")
-        elif not status:
-            self.account_lbl.setText("… ログイン状態を確認中...")
-            self.account_lbl.setToolTip("")
-        else:
-            self.account_lbl.setText("🔑 未ログイン")
-            self.account_lbl.setToolTip("ログインするとプレミアム画質・履歴・フォロー新着が使えるよ")
-
-    def update_theme(self, theme: str):
-        dark = theme == "dark"
-        self.theme_state_lbl.setText("現在: 🌙 ダーク" if dark else "現在: ☀ ライト")
-        self.light_btn.blockSignals(True)
-        self.dark_btn.blockSignals(True)
-        self.light_btn.setChecked(not dark)
-        self.dark_btn.setChecked(dark)
-        self.light_btn.blockSignals(False)
-        self.dark_btn.blockSignals(False)
-
-    # --- 操作 ---
-    def _on_font_changed(self, value: int):
-        self.host.set_comment_font_size(value)
-
-    def _on_scale_changed(self, value: int):
-        pct = int(value) * 10
-        self.scale_lbl.setText(f"{pct}%")
-        self.host.set_danmaku_scale(pct)
-
-    def closeEvent(self, event):
-        # ✕ で閉じても破棄せず隠すだけ（次に開くとき同じ窓を使い回す）
-        event.ignore()
-        self.hide()
-
-
 class NicoPlayerWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -486,6 +253,11 @@ class NicoPlayerWindow(QMainWindow):
         self.signals.cache_progress.connect(self.on_cache_progress)
         self.signals.cache_ready.connect(self.on_cache_ready)
         self.signals.cache_failed.connect(self.on_cache_failed)
+        # アップデートのダウンロード（シグナルを繋ぎ忘れると進捗・完了が
+        # 画面に届かないので、ここで必ず接続する）
+        self.signals.update_progress.connect(self.on_update_progress)
+        self.signals.update_ready.connect(self.on_update_ready)
+        self.signals.update_failed.connect(self.on_update_failed)
 
         self.duration_sec = 0.0
         self.current_pos = None
@@ -520,22 +292,25 @@ class NicoPlayerWindow(QMainWindow):
         self.ass_path = os.path.join(BASE_DIR, "_danmaku_temp.ass")
         # 実際に mpv へ渡している ASS（一時キャッシュ再生中はキャッシュ側を指す）
         self._play_ass_path = self.ass_path
-        # 📦 安定再生（一時キャッシュ再生）用の状態
+        # 一括読込再生（一時キャッシュ再生）用の状態
         self.cache_dir = os.path.join(tempfile.gettempdir(), "nico_player_cache")
         self._temp_video_path = None
         self._temp_ass_path = None
         self._playing_local = False
         self._cache_busy = False
         self._cache_token = 0
-        # ⚙ 設定（ログイン・最前面・文字サイズ・テーマ）の表示用状態
+        # 設定（ログイン・最前面・文字サイズ・テーマ）の表示用状態
         self._login_status = ""
         self._downloading = False
         self._on_top = False
         self.settings_dlg = None
-        # 🔄 アプリ内アップデート用の状態
-        self._update_check_running = False
+        # アプリ内アップデート用の状態（確認の進行と結果は UpdateChecker が持つ）
         self._update_cancel = None
         self._update_progress_dlg = None
+        self.updater = UpdateChecker(self)
+        self.updater.new_version_available.connect(self.on_new_version_available)
+        self.updater.up_to_date.connect(self.on_up_to_date)
+        self.updater.failed.connect(self.on_update_check_failed)
         # いま再生中の動画のコメント（弾幕サイズ変更で作り直すために保持）
         self.current_comments = []
 
@@ -565,15 +340,15 @@ class NicoPlayerWindow(QMainWindow):
         self.url_input.setPlaceholderText("ニコニコ動画のURL または sm番号（例: sm41250626）")
         self.url_input.returnPressed.connect(lambda: self.load_video(self.url_input.text()))
 
-        self.play_btn = QPushButton("▶ 再生")
+        self.play_btn = QPushButton("再生")
         self.play_btn.setToolTip("読込・再生")
         self.play_btn.clicked.connect(lambda: self.load_video(self.url_input.text()))
 
-        self.cache_play_btn = QPushButton("📦 安定再生")
+        self.cache_play_btn = QPushButton("一括読込再生")
         self.cache_play_btn.setToolTip(
-            "ストリーミングが途中で止まる動画向け：\n"
-            "一時フォルダに高速ダウンロードしてからローカル再生するよ\n"
-            "（別の動画に切り替えるか、アプリを閉じると自動で消える）"
+            "ストリーミングが途中で止まる動画向けです。\n"
+            "一時フォルダに一括でダウンロードしてから、ローカルで再生します。\n"
+            "（別の動画に切り替えるか、アプリを終了すると自動で削除されます）"
         )
         self.cache_play_btn.clicked.connect(self.play_cached_video)
 
@@ -659,9 +434,9 @@ class NicoPlayerWindow(QMainWindow):
         self.pause_btn.setFixedWidth(40)
         self.pause_btn.clicked.connect(self.toggle_pause)
 
-        self.back10_btn = QPushButton("⏪ 10秒")
+        self.back10_btn = QPushButton("10秒戻る")
         self.back10_btn.clicked.connect(lambda: self.seek_relative(-10))
-        self.fwd10_btn = QPushButton("10秒 ⏩")
+        self.fwd10_btn = QPushButton("10秒進む")
         self.fwd10_btn.clicked.connect(lambda: self.seek_relative(10))
 
         self.seek_slider = QSlider(Qt.Horizontal)
@@ -671,17 +446,17 @@ class NicoPlayerWindow(QMainWindow):
 
         self.time_label = QLabel("00:00 / 00:00")
 
-        self.panel_toggle_btn = QPushButton("💬 パネル")
+        self.panel_toggle_btn = QPushButton("右パネル開閉")
         self.panel_toggle_btn.setCheckable(True)
         self.panel_toggle_btn.setChecked(True)
-        self.panel_toggle_btn.setToolTip("右パネルの表示 / 非表示を切り替え（最大化中でも動画だけにできるよ）")
+        self.panel_toggle_btn.setToolTip("右パネルの表示・非表示を切り替えます（最大化中でも動画のみ表示にできます）")
         self.panel_toggle_btn.toggled.connect(self.toggle_panel_visible)
 
-        self.win_max_btn = QPushButton("窓最大化")
+        self.win_max_btn = QPushButton("最大化")
         self.win_max_btn.setToolTip("ウィンドウ全体を最大化 / 元に戻す")
         self.win_max_btn.clicked.connect(self.toggle_maximize)
 
-        self.full_btn = QPushButton("📺 全画面")
+        self.full_btn = QPushButton("動画全画面")
         self.full_btn.setToolTip("動画だけ全画面にする（Esc または F11 で戻る）")
         self.full_btn.clicked.connect(self.toggle_video_fullscreen)
 
@@ -699,6 +474,20 @@ class NicoPlayerWindow(QMainWindow):
         ctrl_bar.addWidget(self.win_max_btn)
         ctrl_bar.addWidget(self.full_btn)
         root.addWidget(self.ctrl_bar_widget)
+
+        # 「動画全画面」ボタンの下（右下）に出す更新のお知らせ。
+        # 新しいバージョンが見つかったときだけ表示し、通常時は行ごと隠して
+        # 高さを取らないようにする。
+        self.update_notice_row = QWidget()
+        n_row = QHBoxLayout(self.update_notice_row)
+        n_row.setContentsMargins(0, 0, 0, 0)
+        n_row.addStretch(1)
+        self.update_notice_btn = UpdateNotice()
+        self.update_notice_btn.clicked.connect(self.on_update_notice_clicked)
+        n_row.addWidget(self.update_notice_btn)
+        self.update_notice_row.setVisible(False)
+        root.addWidget(self.update_notice_row)
+        self._notice_hidden_by_fullscreen = False
 
         QShortcut(QKeySequence("Escape"), self, activated=self.exit_video_fullscreen)
         QShortcut(QKeySequence("F11"), self, activated=self.toggle_video_fullscreen)
@@ -841,64 +630,65 @@ class NicoPlayerWindow(QMainWindow):
         self.settings_dlg.raise_()
         self.settings_dlg.activateWindow()
 
-    # --- 🔄 アプリ内アップデート ---------------------------------------
+    # --- アプリ内アップデート ---------------------------------------
     def set_check_updates_on_startup(self, enabled: bool):
         """設定の「起動時にアップデートを確認する」を保存する"""
         self.config["check_updates_on_startup"] = bool(enabled)
         nico_api.save_config(self.config)
 
     def check_for_updates(self, manual: bool = True):
-        """GitHub Releases に新しいバージョンがあるか調べる（1回だけ・バックグラウンド）"""
-        if self._update_check_running:
-            if manual:
-                QMessageBox.information(self, "アップデート確認", "いま確認中だよ。少しだけ待ってね。")
-            return
-        self._update_check_running = True
-        if self.settings_dlg is not None:
-            self.settings_dlg.set_update_checking(True)
+        """GitHub Releases に新しいバージョンがあるか調べる（バックグラウンド）
 
-        def worker():
-            try:
-                release = nico_api.fetch_latest_release()
-                self.signals.update_check_finished.emit(release, "", manual)
-            except nico_api.UpdateCheckError as e:
-                self.signals.update_check_finished.emit(None, e.message, manual)
-            except Exception as e:
-                self.signals.update_check_finished.emit(
-                    None, f"アップデートを確認できませんでした: {e}", manual
-                )
+        確認の進行と結果はすべて self.updater（UpdateChecker）が持ち、
+        完了時は必ず checking_changed(False) が届く。
+        """
+        if not self.updater.check(manual=manual) and manual:
+            QMessageBox.information(
+                self, "アップデート確認",
+                "現在、アップデートを確認しています。完了までお待ちください。",
+            )
 
-        threading.Thread(target=worker, daemon=True).start()
-
-    def on_update_check_finished(self, release, error: str, manual: bool):
-        self._update_check_running = False
-        if self.settings_dlg is not None:
-            self.settings_dlg.set_update_checking(False)
-
-        # リポジトリが非公開・リリース未作成・通信エラーのときは、
-        # 起動時の自動チェックなら静かにスキップする（ダイアログを出さない）
-        if error:
-            _log(f"[update] 更新確認をスキップ: {error}")
-            if self.settings_dlg is not None:
-                self.settings_dlg.show_update_result(False, error)
-            if manual:
-                QMessageBox.information(self, "アップデート確認", error)
-            return
-
-        latest = (release or {}).get("version") or (release or {}).get("tag_name") or ""
-        if release and nico_api.is_newer_version(latest, nico_api.CURRENT_VERSION):
-            _log(f"[update] 新しいバージョン: v{latest} (現在 v{nico_api.CURRENT_VERSION})")
-            if self.settings_dlg is not None:
-                self.settings_dlg.show_update_result(True, f"新しいバージョン v{latest} があるよ")
-            # 勝手にダウンロードはせず、必ず「今すぐ更新 / あとで」を選んでもらう
-            self.show_update_dialog(release)
-            return
-
-        msg = f"最新版です（v{nico_api.CURRENT_VERSION}）。"
-        if self.settings_dlg is not None:
-            self.settings_dlg.show_update_result(True, msg)
+    def on_new_version_available(self, release, manual: bool):
+        latest = release.get("version") or release.get("tag_name") or ""
+        _log(f"[update] 新しいバージョン: v{latest} (現在 v{nico_api.CURRENT_VERSION})")
+        # メイン画面の「動画全画面」の下に通知を出す（クリックで更新確認を開く）
+        self._show_update_notice(latest)
+        # 起動時の自動確認では画面を奪わず、通知だけ出す。
+        # 手動で「アップデートを確認」したときは詳細ダイアログを出す。
         if manual:
-            QMessageBox.information(self, "アップデート確認", msg)
+            self.show_update_dialog(release)
+
+    def on_up_to_date(self, manual: bool):
+        self._hide_update_notice()
+        if manual:
+            QMessageBox.information(
+                self, "アップデート確認",
+                f"最新版です（v{nico_api.CURRENT_VERSION}）。",
+            )
+
+    def on_update_check_failed(self, message: str, manual: bool):
+        # 非公開リポジトリ・リリース未作成・通信エラーのときは、
+        # 起動時の自動確認なら静かにスキップする（ダイアログを出さない）
+        _log(f"[update] 更新確認をスキップ: {message}")
+        if manual:
+            QMessageBox.information(self, "アップデート確認", message)
+
+    def _show_update_notice(self, version: str):
+        self.update_notice_btn.show_version(version)
+        self.update_notice_row.setVisible(True)
+
+    def _hide_update_notice(self):
+        self.update_notice_btn.clear_version()
+        self.update_notice_row.setVisible(False)
+
+    def on_update_notice_clicked(self):
+        """「アップデートがあります」を押したときの処理"""
+        release = self.updater.latest_release
+        if release:
+            self.show_update_dialog(release)
+        else:
+            # 通知を出したあとに状態が変わっていたら、もう一度確認する
+            self.check_for_updates(manual=True)
 
     def show_update_dialog(self, release: dict):
         """新バージョンの案内（バージョン・リリースノート・選択肢）を出す"""
@@ -906,16 +696,16 @@ class NicoPlayerWindow(QMainWindow):
         frozen = nico_updater.is_frozen()
 
         dlg = QDialog(self)
-        dlg.setWindowTitle("🔄 アップデートのお知らせ")
+        dlg.setWindowTitle("アップデートのお知らせ")
         dlg.setMinimumWidth(560)
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(14, 14, 14, 12)
         lay.setSpacing(8)
 
-        head = QLabel(f"新しいバージョン v{latest} が出ています！")
+        head = QLabel(f"新しいバージョン v{latest} が利用可能です。")
         head.setStyleSheet("font-size: 15px; font-weight: bold;")
         lay.addWidget(head)
-        lay.addWidget(QLabel(f"いま: v{nico_api.CURRENT_VERSION}  →  最新: v{latest}"))
+        lay.addWidget(QLabel(f"現在: v{nico_api.CURRENT_VERSION}   最新: v{latest}"))
 
         notes = QTextBrowser(dlg)
         notes.setPlainText(release.get("body") or "（リリースノートはありません）")
@@ -933,7 +723,7 @@ class NicoPlayerWindow(QMainWindow):
 
         row = QHBoxLayout()
         row.addStretch(1)
-        page_btn = QPushButton("🌐 リリースページを開く")
+        page_btn = QPushButton("リリースページを開く")
         page_btn.setCursor(Qt.PointingHandCursor)
         page_btn.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(release.get("html_url") or nico_api.RELEASES_PAGE_URL))
@@ -969,7 +759,7 @@ class NicoPlayerWindow(QMainWindow):
         if not nico_updater.is_frozen():
             QMessageBox.information(
                 self, "アップデート",
-                "ソース版では自動更新できないよ。「git pull」で更新するか、"
+                "ソース版では自動更新を適用できません。「git pull」で更新するか、"
                 "GitHub Releases から exe 版を取得してください。",
             )
             return
@@ -983,7 +773,7 @@ class NicoPlayerWindow(QMainWindow):
 
         self._update_cancel = threading.Event()
         dlg = QProgressDialog("アップデートをダウンロードしています…", "キャンセル", 0, 100, self)
-        dlg.setWindowTitle("🔄 アップデート")
+        dlg.setWindowTitle("アップデート")
         dlg.setWindowModality(Qt.WindowModal)
         dlg.setMinimumDuration(0)
         dlg.setAutoClose(False)
@@ -1061,12 +851,10 @@ class NicoPlayerWindow(QMainWindow):
             dlg.close()
         if message == "__cancelled__":
             _log("[update] ユーザーがアップデートを中止した")
-            if self.settings_dlg is not None:
-                self.settings_dlg.show_update_result(False, "アップデートを中止しました")
+            self.updater.set_status("アップデートを中止しました。")
             return
         _log(f"[update] 失敗: {message}")
-        if self.settings_dlg is not None:
-            self.settings_dlg.show_update_result(False, "アップデートに失敗しました")
+        self.updater.set_status("アップデートに失敗しました。")
         QMessageBox.warning(
             self, "アップデート",
             f"アップデートを適用できませんでした。\n{message}\n\n"
@@ -1306,6 +1094,10 @@ class NicoPlayerWindow(QMainWindow):
             self._was_maximized_before_fs = self.isMaximized()
             self.top_bar_widget.hide()
             self.ctrl_bar_widget.hide()
+            # 動画全画面の邪魔にならないよう、更新の通知も隠す
+            if self.update_notice_row.isVisible():
+                self.update_notice_row.setVisible(False)
+                self._notice_hidden_by_fullscreen = True
             if not self.panel.is_detached:
                 self.panel.hide()
             self.centralWidget().layout().setContentsMargins(0, 0, 0, 0)
@@ -1328,6 +1120,9 @@ class NicoPlayerWindow(QMainWindow):
         self.centralWidget().layout().setContentsMargins(6, 6, 6, 6)
         self.top_bar_widget.show()
         self.ctrl_bar_widget.show()
+        if getattr(self, "_notice_hidden_by_fullscreen", False):
+            self._notice_hidden_by_fullscreen = False
+            self.update_notice_row.setVisible(bool(self.update_notice_btn.text()))
         if not self.panel.is_detached:
             self.panel.setVisible(self.panel_toggle_btn.isChecked())
         if self._was_maximized_before_fs:
@@ -1342,7 +1137,7 @@ class NicoPlayerWindow(QMainWindow):
             return
         self.url_input.setText(url)
         self.current_url = url
-        # 準備中の「📦 安定再生」があれば、その結果はもう古いので捨てる
+        # 準備中の「一括読込再生」があれば、その結果はもう古いので捨てる
         self._cache_token += 1
         # 新規読込時はフリーズ監視の基準をリセット
         self._last_tick_pos = None
@@ -1448,7 +1243,7 @@ class NicoPlayerWindow(QMainWindow):
 
     def on_video_loaded(self, detail: dict, url: str, ass_path: str, comments: list):
         self.play_btn.setEnabled(True)
-        self.play_btn.setText("▶ 再生")
+        self.play_btn.setText("再生")
         self.setWindowTitle(f"{detail.get('title', '')} - ニコ動プレイヤー")
         # ストリーミング再生へ戻ったので、前の一時キャッシュは手放す
         self._playing_local = False
@@ -1497,12 +1292,12 @@ class NicoPlayerWindow(QMainWindow):
 
     def on_error(self, msg: str):
         self.play_btn.setEnabled(True)
-        self.play_btn.setText("▶ 再生")
+        self.play_btn.setText("再生")
         if self._downloading:
             self._set_downloading(False)
         if not self._cache_busy:
             self.cache_play_btn.setEnabled(True)
-            self.cache_play_btn.setText("📦 安定再生")
+            self.cache_play_btn.setText("一括読込再生")
         QMessageBox.warning(self, "エラー", msg)
 
     def _set_downloading(self, downloading: bool):
@@ -1511,7 +1306,7 @@ class NicoPlayerWindow(QMainWindow):
         if downloading:
             self.save_btn.setEnabled(False)
             self.save_btn.setText("…")
-            self.save_btn.setToolTip("保存中...（終わると通知するよ）")
+            self.save_btn.setToolTip("保存中です（完了すると通知します）")
         else:
             self.save_btn.setEnabled(True)
             self.save_btn.setText("⬇")
@@ -1551,9 +1346,9 @@ class NicoPlayerWindow(QMainWindow):
 
     def on_download_done(self, save_dir: str):
         self._set_downloading(False)
-        QMessageBox.information(self, "保存完了", f"動画を保存したよ！\n{save_dir}")
+        QMessageBox.information(self, "保存完了", f"動画を保存しました。\n{save_dir}")
 
-    # --- 📦 安定再生（ローカル一時キャッシュ再生） ---
+    # --- 一括読込再生（ローカル一時キャッシュ再生） ---
     def _cleanup_old_cache(self):
         """24時間以上前の一時キャッシュを起動時に掃除する"""
         try:
@@ -1659,7 +1454,7 @@ class NicoPlayerWindow(QMainWindow):
         return pool[0]
 
     def play_cached_video(self):
-        """📦 安定再生: yt-dlp で一時フォルダへ落としてからローカル再生する"""
+        """一括読込再生: yt-dlp で一時フォルダへ一括ダウンロードしてからローカル再生する"""
         if self._cache_busy:
             return
         url = nico_api.normalize_url(self.url_input.text()) or self.current_url
@@ -1734,7 +1529,7 @@ class NicoPlayerWindow(QMainWindow):
                 local_path = self._cached_file_from_info(info, cache_dir, vid)
                 if not local_path or not os.path.exists(local_path):
                     raise RuntimeError(
-                        "一時ファイルの作成に失敗したよ（ffmpeg が入っているか確認してね）"
+                        "一時ファイルの作成に失敗しました（ffmpeg が入っているか確認してください）"
                     )
 
                 if same_video:
@@ -1768,16 +1563,16 @@ class NicoPlayerWindow(QMainWindow):
     def on_cache_failed(self, token: int, msg: str):
         self._cache_busy = False
         self.cache_play_btn.setEnabled(True)
-        self.cache_play_btn.setText("📦 安定再生")
+        self.cache_play_btn.setText("一括読込再生")
         if token != self._cache_token:
             return
-        self.signals.error.emit(f"安定再生の準備に失敗: {msg}")
+        self.signals.error.emit(f"一括読込再生の準備に失敗しました: {msg}")
 
     def on_cache_ready(self, token: int, detail, url: str, local_path: str,
                        ass_path: str, comments, resume_pos: float, is_new: bool):
         self._cache_busy = False
         self.cache_play_btn.setEnabled(True)
-        self.cache_play_btn.setText("📦 安定再生")
+        self.cache_play_btn.setText("一括読込再生")
 
         if token != self._cache_token:
             # 準備中に別の動画へ切り替わっていたら、作ったファイルは捨てる
@@ -1786,7 +1581,7 @@ class NicoPlayerWindow(QMainWindow):
                 self._schedule_delete(ass_path, 1.0)
             return
         if not local_path or not os.path.exists(local_path):
-            self.signals.error.emit("安定再生の一時ファイルが見つからなかったよ")
+            self.signals.error.emit("一括読込再生の一時ファイルが見つかりませんでした")
             return
 
         old_video, old_ass = self._temp_video_path, self._temp_ass_path

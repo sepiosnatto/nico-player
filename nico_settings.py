@@ -1,0 +1,260 @@
+"""設定ウィンドウ（⚙）
+
+アプリ本体（NicoPlayerWindow）の状態をそのまま読み書きするだけの窓なので、
+各操作は host（本体）側のメソッドを呼びに行く。
+
+nico_player.py から切り離してあるのは、更新確認まわりの表示を
+mpv や WebEngine 抜きでテストできるようにするため。
+"""
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QCheckBox, QDialog, QGroupBox, QHBoxLayout, QLabel, QPushButton,
+    QSlider, QSpinBox, QVBoxLayout,
+)
+
+import nico_api
+
+
+class SettingsDialog(QDialog):
+    """設定: アカウント・最前面・文字サイズ・テーマ・アップデートを1つの窓にまとめる"""
+
+    def __init__(self, host):
+        super().__init__(host)
+        self.host = host
+        self.setWindowTitle("設定")
+        self.setMinimumWidth(440)
+        self.setModal(False)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
+
+        # --- 1. アカウント ---
+        acc_box = QGroupBox("アカウント")
+        acc_lay = QVBoxLayout(acc_box)
+        acc_lay.setSpacing(6)
+        self.account_lbl = QLabel("未ログイン")
+        self.account_lbl.setStyleSheet("font-weight: bold; font-size: 14px;")
+        self.login_btn = QPushButton("ログイン画面を開く")
+        self.login_btn.setCursor(Qt.PointingHandCursor)
+        self.login_btn.setToolTip(
+            "ニコニコ動画のログイン画面を開きます。\n"
+            "ログイン後にウィンドウを閉じると、プレミアム画質や履歴が使えるようになります。"
+        )
+        self.login_btn.clicked.connect(self.host.open_login_dialog)
+        acc_lay.addWidget(self.account_lbl)
+        acc_lay.addWidget(self.login_btn)
+        root.addWidget(acc_box)
+
+        # --- 2. ウィンドウ ---
+        win_box = QGroupBox("ウィンドウ")
+        win_lay = QVBoxLayout(win_box)
+        self.ontop_chk = QCheckBox("常に最前面に固定する")
+        self.ontop_chk.setToolTip(
+            "ほかのソフトを使っているときも、このウィンドウ（分離したパネルを含む）を最前面に表示します。"
+        )
+        self.ontop_chk.toggled.connect(self.host.set_always_on_top)
+        win_lay.addWidget(self.ontop_chk)
+        root.addWidget(win_box)
+
+        # --- 3. コメント文字サイズ ---
+        size_box = QGroupBox("コメント文字サイズ")
+        s_lay = QVBoxLayout(size_box)
+        s_lay.setSpacing(8)
+
+        row1 = QHBoxLayout()
+        row1.addWidget(QLabel("コメント欄のサイズ:"))
+        row1.addStretch(1)
+        self.font_spin = QSpinBox()
+        self.font_spin.setRange(10, 24)
+        self.font_spin.setSingleStep(1)
+        self.font_spin.setSuffix(" pt")
+        self.font_spin.setFixedWidth(86)
+        self.font_spin.setValue(getattr(host, "comment_font_size", 13))
+        self.font_spin.valueChanged.connect(self._on_font_changed)
+        row1.addWidget(self.font_spin)
+        s_lay.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("動画上のコメントサイズ:"))
+        row2.addStretch(1)
+        s_lay.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        # 10%刻みにするため、スライダーは 7〜15（=70%〜150%）で持つ
+        self.scale_slider = QSlider(Qt.Horizontal)
+        self.scale_slider.setRange(7, 15)
+        self.scale_slider.setSingleStep(1)
+        self.scale_slider.setPageStep(1)
+        self.scale_slider.setTickPosition(QSlider.TicksBelow)
+        self.scale_slider.setTickInterval(1)
+        try:
+            self.scale_slider.setValue(int(round(host.danmaku_scale * 10)))
+        except Exception:
+            self.scale_slider.setValue(10)
+        self.scale_slider.valueChanged.connect(self._on_scale_changed)
+        self.scale_lbl = QLabel(f"{self.scale_slider.value() * 10}%")
+        self.scale_lbl.setFixedWidth(48)
+        self.scale_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row3.addWidget(self.scale_slider, 1)
+        row3.addWidget(self.scale_lbl)
+        s_lay.addLayout(row3)
+        root.addWidget(size_box)
+
+        # --- 4. テーマ ---
+        theme_box = QGroupBox("テーマ")
+        t_lay = QVBoxLayout(theme_box)
+        t_lay.setSpacing(6)
+        self.theme_state_lbl = QLabel("現在: ライト")
+        t_lay.addWidget(self.theme_state_lbl)
+        t_row = QHBoxLayout()
+        self.light_btn = QPushButton("ライト")
+        self.dark_btn = QPushButton("ダーク")
+        for b in (self.light_btn, self.dark_btn):
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedHeight(28)
+        self.light_btn.clicked.connect(lambda: self.host.set_theme("light"))
+        self.dark_btn.clicked.connect(lambda: self.host.set_theme("dark"))
+        t_row.addWidget(self.light_btn)
+        t_row.addWidget(self.dark_btn)
+        t_lay.addLayout(t_row)
+        root.addWidget(theme_box)
+
+        # --- 5. アプリ情報 / アップデート ---
+        info_box = QGroupBox("アプリ情報")
+        info_lay = QVBoxLayout(info_box)
+        info_lay.setSpacing(6)
+        self.version_lbl = QLabel(f"バージョン: v{nico_api.CURRENT_VERSION}")
+        self.version_lbl.setStyleSheet("font-weight: bold; font-size: 13px;")
+        info_lay.addWidget(self.version_lbl)
+
+        self.auto_update_chk = QCheckBox("起動時にアップデートを確認する")
+        self.auto_update_chk.setToolTip(
+            "起動時に1回だけ、新しいバージョンが出ていないかを確認します。\n"
+            "見つかっても自動では更新しません。更新するかどうかは確認してから選べます。"
+        )
+        self.auto_update_chk.setChecked(bool(host.config.get("check_updates_on_startup", True)))
+        self.auto_update_chk.toggled.connect(self.host.set_check_updates_on_startup)
+        info_lay.addWidget(self.auto_update_chk)
+
+        up_row = QHBoxLayout()
+        self.update_btn = QPushButton("アップデートを確認")
+        self.update_btn.setCursor(Qt.PointingHandCursor)
+        self.update_btn.clicked.connect(lambda: self.host.check_for_updates(manual=True))
+        up_row.addWidget(self.update_btn)
+        up_row.addStretch(1)
+        info_lay.addLayout(up_row)
+
+        self.update_status_lbl = QLabel("")
+        self.update_status_lbl.setWordWrap(True)
+        info_lay.addWidget(self.update_status_lbl)
+        root.addWidget(info_box)
+
+        root.addStretch(1)
+        close_row = QHBoxLayout()
+        close_row.addStretch(1)
+        self.close_btn = QPushButton("閉じる")
+        self.close_btn.setFixedHeight(28)
+        self.close_btn.setCursor(Qt.PointingHandCursor)
+        self.close_btn.clicked.connect(self.hide)
+        close_row.addWidget(self.close_btn)
+        root.addLayout(close_row)
+
+        self.sync_from_host()
+        # 更新確認の進み具合は、この窓が直接受け取る（mpv 無しのテストでも動く）
+        updater = getattr(host, "updater", None)
+        if updater is not None:
+            updater.checking_changed.connect(self.set_update_checking)
+            updater.status_changed.connect(self.set_update_status)
+
+    # --- 本体の状態を窓へ反映 ---
+    def sync_from_host(self):
+        self.update_account(getattr(self.host, "_login_status", ""))
+        self.update_theme(self.host.config.get("theme", "light"))
+        try:
+            self.font_spin.blockSignals(True)
+            self.font_spin.setValue(getattr(self.host, "comment_font_size", 13))
+            self.font_spin.blockSignals(False)
+            self.scale_slider.blockSignals(True)
+            self.scale_slider.setValue(max(7, min(15, int(round(self.host.danmaku_scale * 10)))))
+            self.scale_slider.blockSignals(False)
+            self.scale_lbl.setText(f"{self.scale_slider.value() * 10}%")
+        except Exception:
+            pass
+        self.ontop_chk.blockSignals(True)
+        self.ontop_chk.setChecked(bool(getattr(self.host, "_on_top", False)))
+        self.ontop_chk.blockSignals(False)
+        try:
+            self.version_lbl.setText(f"バージョン: v{nico_api.CURRENT_VERSION}")
+            self.auto_update_chk.blockSignals(True)
+            self.auto_update_chk.setChecked(
+                bool(self.host.config.get("check_updates_on_startup", True))
+            )
+            self.auto_update_chk.blockSignals(False)
+        except Exception:
+            pass
+        # 開く前に確認が終わっていても、最新の状態をそのまま出す
+        updater = getattr(self.host, "updater", None)
+        if updater is not None:
+            self.set_update_checking(updater.checking)
+            self.set_update_status(updater.status_text)
+
+    # --- アップデート表示 ---
+    def set_update_checking(self, checking: bool):
+        """確認中はボタンを押せなくする（状態ラベルの文言は status_changed が持つ）"""
+        try:
+            self.update_btn.setEnabled(not checking)
+        except Exception:
+            pass
+
+    def set_update_status(self, text: str):
+        try:
+            self.update_status_lbl.setText(text or "")
+        except Exception:
+            pass
+
+    def show_update_result(self, text_good: bool, text: str):
+        """更新の適用結果を設定画面にも出す（失敗時だけ接頭辞を付ける）"""
+        self.set_update_status(("" if text_good else "エラー: ") + text)
+
+    def update_account(self, status: str):
+        if status == "premium":
+            self.account_lbl.setText("プレミアム会員")
+            self.account_lbl.setToolTip("プレミアム会員でログイン中（高画質・履歴などが使えます）")
+        elif status == "normal":
+            self.account_lbl.setText("一般会員")
+            self.account_lbl.setToolTip("一般会員でログイン中")
+        elif not status:
+            self.account_lbl.setText("ログイン状態を確認中...")
+            self.account_lbl.setToolTip("")
+        else:
+            self.account_lbl.setText("未ログイン")
+            self.account_lbl.setToolTip(
+                "ログインすると、プレミアム画質・履歴・フォロー新着が使えます。"
+            )
+
+    def update_theme(self, theme: str):
+        dark = theme == "dark"
+        self.theme_state_lbl.setText("現在: ダーク" if dark else "現在: ライト")
+        self.light_btn.blockSignals(True)
+        self.dark_btn.blockSignals(True)
+        self.light_btn.setChecked(not dark)
+        self.dark_btn.setChecked(dark)
+        self.light_btn.blockSignals(False)
+        self.dark_btn.blockSignals(False)
+
+    # --- 操作 ---
+    def _on_font_changed(self, value: int):
+        self.host.set_comment_font_size(value)
+
+    def _on_scale_changed(self, value: int):
+        pct = int(value) * 10
+        self.scale_lbl.setText(f"{pct}%")
+        self.host.set_danmaku_scale(pct)
+
+    def closeEvent(self, event):
+        # ✕ で閉じても破棄せず隠すだけ（次に開くとき同じ窓を使い回す）
+        event.ignore()
+        self.hide()
