@@ -50,17 +50,6 @@ python nico_player.py
 4. `💬` ボタンで弾幕コメントの表示を ON / OFF、パネルは `↗ 分離` で分離ウィンドウにも出せます。
 5. 動画が途中で止まってしまうときは `📦 安定再生`。いま観ている動画を残したいときは `⬇` で MP4 保存します。
 
-## exe ビルド
-
-PyInstaller で `--onedir` ビルドします。
-
-```
-pyinstaller --noconsole --onedir --add-binary "libmpv-2.dll;." --collect-all imageio_ffmpeg --collect-all Cryptodome nico_player.py
-```
-
-- `dist\nico_player\nico_player.exe` ができます。
-- `--collect-all Cryptodome` は `pycryptodomex` を入れた環境向けの指定です。入れていないときはこの部分を外してください（無くても再生・保存はできます）。
-
 ## ローカルに作られるファイル（Git 管理外）
 
 `.gitignore` で以下を除外しています。個人の Cookie や設定、ビルド成果物はコミットしないでください。
