@@ -272,6 +272,16 @@ class DiagLoggingTest(unittest.TestCase):
             host._run_playback_diag(1, False)
         self.assertEqual(buf.getvalue(), "")
 
+    def test_early_stage_waits_when_video_info_missing(self):
+        """2秒で hwdec は決まっていても codec/解像度が無ければ「?」の行を出さない"""
+        host = _host(_FakePlayer({"hwdec-current": "no", "current-vo": "gpu"}))
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            host._run_playback_diag(1, False)
+        self.assertEqual(buf.getvalue(), "")
+
     def test_stale_token_is_ignored(self):
         """次の動画の再生が始まっていたら、古いタイマーは何もしない"""
         dlg = mock.Mock()

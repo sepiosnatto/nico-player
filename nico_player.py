@@ -1430,10 +1430,10 @@ class NicoPlayerWindow(QMainWindow):
         except Exception:
             return
         hw = diag.get("hwdec")
-        if not final and hw in (None, ""):
-            return  # まだ決まっていない。5秒後の final に任せる
-        if final and not last and not _diag_complete(diag):
-            return  # codec / 解像度がまだ揃わない。9秒後の last に任せる
+        # デコーダ・コーデック・解像度が揃うまでは出さない（"?" のままの行を
+        # 出さないため）。9秒後の last だけは、揃わなくてもそのまま1回出す。
+        if not last and not _diag_complete(diag):
+            return
         self._diag_printed_token = token
         line = self.format_playback_diag(diag)
         print(f"[mpv:diag] {line}", flush=True)
