@@ -5,12 +5,12 @@ import webbrowser
 import threading
 import requests
 from concurrent.futures import ThreadPoolExecutor
-from PySide6.QtCore import Qt, Signal, QObject, QSize, QEvent
+from PySide6.QtCore import Qt, Signal, QObject, QSize, QEvent, QRect, QPoint
 from PySide6.QtGui import QPixmap, QIcon, QFontMetrics
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QPushButton,
     QListWidget, QListWidgetItem, QLineEdit, QComboBox, QLabel,
-    QTextBrowser, QMainWindow, QScrollArea, QGridLayout,
+    QTextBrowser, QMainWindow, QScrollArea, QLayout, QSizePolicy,
     QAbstractItemView, QStackedWidget, QToolTip
 )
 import nico_api
@@ -145,6 +145,173 @@ class CommentListWidget(QListWidget):
         # ツールチップは古い判定のままなので閉じる（次のホバーで再判定）。
         self.hide_tooltip()
         super().resizeEvent(event)
+
+
+class FlowLayout(QLayout):
+    """横幅に合わせて自動で折り返すレイアウト（Qt 標準の FlowLayout パターン）
+
+    タグ一覧のように数も文字幅もまちまちなボタンを、2列固定ではなく
+    パネルの幅に合わせて自然に並べるためのもの。行に収まらなくなった
+    アイテムは次の行へ送られ、1つだけの行が親幅を超える場合は親幅に
+    収まるよう切り詰める（横スクロール・横はみ出しを出さない）。
+    """
+
+    def __init__(self, parent=None, margin: int = 0,
+                 h_spacing: int = 6, v_spacing: int = 4):
+        super().__init__(parent)
+        self._items = []
+        self._h_spacing = h_spacing
+        self._v_spacing = v_spacing
+        self.setContentsMargins(margin, margin, margin, margin)
+
+    # ------------------------------------------------ QLayout の必須実装
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int):
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int):
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self):
+        return Qt.Orientations(Qt.Orientation(0))
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, max(0, int(width)), 0), test_only=True)
+
+    def setGeometry(self, rect: QRect):
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        # 幅はごく小さくてよい（狭くなったら折り返すのがこのレイアウトの役目）。
+        # 幅をアイテム幅まで広げると、パネルを細くしたときに容器が縮まなくなる。
+        h = 0
+        for item in self._items:
+            h = max(h, item.sizeHint().height())
+        m = self.contentsMargins()
+        return QSize(24 + m.left() + m.right(), h + m.top() + m.bottom())
+
+    # ------------------------------------------------------------- 本体
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        """rect 幅に並べたときの高さを返す（test_only=False なら実際に配置する）"""
+        m = self.contentsMargins()
+        left = rect.x() + m.left()
+        right = rect.right() - m.right()
+        avail = max(0, right - left + 1)
+        x = left
+        y = rect.y() + m.top()
+        line_h = 0
+
+        for item in self._items:
+            hint = item.sizeHint()
+            # 1つで親幅を超えるアイテムは親幅に収める（横はみ出し防止）
+            w = min(hint.width(), avail) if avail > 0 else hint.width()
+            h = hint.height()
+            next_x = x + w + self._h_spacing
+            if next_x - self._h_spacing > right + 1 and line_h > 0:
+                # この行にはもう入らない → 次の行へ
+                x = left
+                y = y + line_h + self._v_spacing
+                next_x = x + w + self._h_spacing
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), QSize(w, h)))
+            x = next_x
+            line_h = max(line_h, h)
+
+        return y + line_h - rect.y() + m.bottom()
+
+
+class FlowContainer(QWidget):
+    """FlowLayout を入れる容器
+
+    QScrollArea(widgetResizable=True) は子の heightForWidth を見てくれず、
+    そのままだと折り返した2行目以降が切れてスクロールもできない。
+    自分の幅に対して必要な高さを minimumHeight に反映して、縦スクロールを
+    正しく効かせる。
+    """
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.update_flow_height()
+
+    def update_flow_height(self):
+        lay = self.layout()
+        if lay is None or not lay.hasHeightForWidth():
+            return
+        h = lay.heightForWidth(self.width())
+        if self.minimumHeight() != h:
+            self.setMinimumHeight(h)
+
+
+class TagButton(QPushButton):
+    """タグ1つ分のチップ風ボタン
+
+    文字幅に合わせた自然なサイズで、横には不自然に伸びない（行の残りを
+    埋めない）。親幅に収まらない長いタグは末尾を「…」で省略し、全文は
+    ツールチップで読めるようにする。
+    """
+
+    #: 省略判定の保険（スタイルの文字描画マージンぶん、末尾の「…」が
+    #: ボタン端で切れないように少し多めに空ける）
+    ELIDE_MARGIN = 8
+
+    def __init__(self, tag: str, parent=None):
+        super().__init__(tag, parent)
+        self.full_text = tag
+        self.setToolTip(tag)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setStyleSheet(
+            # 縦は絶対に潰さない: 文字の上下に十分な余白をとり、最小高さも明示する
+            "padding: 4px 10px; font-size: 11px; min-height: 16px;"
+        )
+        # 横は文字幅なり（行の残りを埋めない）/ 縦は固定で圧縮させない
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+
+    def minimumSizeHint(self) -> QSize:
+        # 長いタグ1つでパネルの最小幅を押し上げない（縮めたら … で省略する）
+        return QSize(24, super().minimumSizeHint().height())
+
+    def _overhead(self) -> int:
+        """文字以外に必要な幅（padding・border など）を実測する"""
+        fm = self.fontMetrics()
+        full_w = fm.horizontalAdvance(self.full_text)
+        if self.text() != self.full_text:
+            self.setText(self.full_text)
+        return max(0, self.sizeHint().width() - full_w)
+
+    def fit_to_width(self, avail: int) -> bool:
+        """幅 avail に収まるようテキストを省略する（変化があれば True）"""
+        fm = self.fontMetrics()
+        overhead = self._overhead()
+        total = fm.horizontalAdvance(self.full_text) + overhead
+        if total <= avail:
+            new_text = self.full_text
+        else:
+            room = max(0, avail - overhead - self.ELIDE_MARGIN)
+            new_text = fm.elidedText(self.full_text, Qt.ElideRight, room)
+        if new_text != self.text():
+            self.setText(new_text)
+            return True
+        return False
+
+    def is_elided(self) -> bool:
+        return self.text() != self.full_text
 
 
 class SidePanelWidget(QWidget):
@@ -462,15 +629,21 @@ class SidePanelWidget(QWidget):
         i_lay.addWidget(self.series_box)
 
         i_lay.addWidget(QLabel("🏷 タグ（クリックで検索）"))
+        # タグは2列固定ではなく、パネルの幅に合わせて折り返す FlowLayout で並べる
         self.tag_scroll = QScrollArea()
         self.tag_scroll.setWidgetResizable(True)
-        self.tag_scroll.setMaximumHeight(120)
-        self.tag_container = QWidget()
-        self.tag_grid = QGridLayout(self.tag_container)
-        self.tag_grid.setContentsMargins(2, 2, 2, 2)
-        self.tag_grid.setSpacing(4)
+        self.tag_scroll.setMaximumHeight(self.TAG_AREA_MAX_HEIGHT + 8)
+        self.tag_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.tag_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.tag_container = FlowContainer()
+        self.tag_flow = FlowLayout(self.tag_container, margin=2,
+                                   h_spacing=6, v_spacing=4)
         self.tag_scroll.setWidget(self.tag_container)
         i_lay.addWidget(self.tag_scroll)
+        self.tag_buttons = []
+        # 幅が変わったら省略幅とタグ欄の高さを合わせ直す
+        self.tag_container.installEventFilter(self)
+        self._sync_tag_area()
         self.sub_stack.addWidget(info_page)
 
         self.tabs.addTab(w, "💬 コメント")
@@ -566,17 +739,71 @@ class SidePanelWidget(QWidget):
 
         self.set_series_info(detail.get("series"))
 
-        while self.tag_grid.count():
-            child = self.tag_grid.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
+        while self.tag_flow.count():
+            item = self.tag_flow.takeAt(0)
+            child = item.widget() if item is not None else None
+            if child is not None:
+                child.setParent(None)
+                child.deleteLater()
 
         tags = detail.get("tags") or []
-        for idx, tag in enumerate(tags):
-            btn = QPushButton(tag)
-            btn.setStyleSheet("padding: 2px 6px; font-size: 11px;")
-            btn.clicked.connect(lambda checked=False, t=tag: self.run_tag_search(t))
-            self.tag_grid.addWidget(btn, idx // 2, idx % 2)
+        self.tag_buttons = []
+        if tags:
+            for tag in tags:
+                btn = TagButton(tag)
+                btn.clicked.connect(lambda checked=False, t=tag: self.run_tag_search(t))
+                self.tag_flow.addWidget(btn)
+                self.tag_buttons.append(btn)
+        else:
+            # タグが0件でもラベルと余白が崩れないように、控えめな代わりを出す
+            empty = QLabel("タグなし")
+            empty.setStyleSheet("color: #888; font-size: 11px;")
+            self.tag_flow.addWidget(empty)
+        self._sync_tag_area()
+
+    # --------------------------------------------------------- タグ一覧
+    #: タグ欄（QScrollArea）の高さの上限。これを超えたら縦スクロール。
+    TAG_AREA_MAX_HEIGHT = 120
+
+    def _sync_tag_area(self):
+        """タグ欄の幅・高さを今のレイアウトに合わせ直す
+
+        細長いタグの省略（fit_to_width）と、折り返し後の必要な高さ
+        （縦スクロールの有無）を同時に更新する。
+        """
+        lay = getattr(self, "tag_flow", None)
+        if lay is None:
+            return
+        m = lay.contentsMargins()
+        avail = self.tag_container.width() - m.left() - m.right()
+        if avail <= 0:
+            avail = self.tag_scroll.viewport().width() - m.left() - m.right()
+        if avail > 0:
+            changed = False
+            for btn in self.tag_buttons:
+                if btn.fit_to_width(avail):
+                    changed = True
+            if changed:
+                lay.invalidate()
+                self.tag_container.updateGeometry()
+
+        width = self.tag_container.width()
+        if width <= 0:
+            width = self.tag_scroll.viewport().width()
+        content_h = lay.heightForWidth(max(1, width))
+        self.tag_container.update_flow_height()
+        frame = 2 * self.tag_scroll.frameWidth()
+        # 上限は「中身の高さ」で数える（枠の分を足しておかないと、上限ちょうどのとき
+        # 2px だけ入り切らずに不要なスクロールバーが出る）
+        target = min(content_h, self.TAG_AREA_MAX_HEIGHT) + frame
+        if self.tag_scroll.height() != target or self.tag_scroll.minimumHeight() != target:
+            # 中身が少ないときは余白を残さず、多いときは上限で縦スクロール
+            self.tag_scroll.setFixedHeight(target)
+
+    def eventFilter(self, obj, event):
+        if obj is self.tag_container and event.type() == QEvent.Resize:
+            self._sync_tag_area()
+        return super().eventFilter(obj, event)
 
     def set_series_info(self, series):
         """概要タブのシリーズ表示を更新する。

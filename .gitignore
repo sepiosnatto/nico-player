@@ -11,3 +11,4 @@ build/
 dist/
 *.spec
 installed_version.txt
+tmp/
