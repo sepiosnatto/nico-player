@@ -131,20 +131,77 @@ class GpuDecodeTest(unittest.TestCase):
         self.src = _src()
         self.kwargs = _block(self.src, "mpv_kwargs = {", "self.player = mpv.MPV")
 
-    def test_hwdec_auto_safe(self):
-        self.assertIn('"hwdec": "auto-safe"', self.kwargs)
+    def test_hwdec_defaults_to_auto(self):
+        # 既定は auto（auto-safe が no に落ちた実機対策）。設定画面の選択値を使う
+        self.assertIn('HWDEC_DEFAULT = "auto"', self.src)
+        self.assertIn('"hwdec": hwdec_mode', self.kwargs)
+        self.assertIn('.get("hwdec", self.HWDEC_DEFAULT)', self.src)
+
+    def test_profile_fast(self):
+        # mpv 推奨の軽量プロファイルを指定する
+        self.assertIn('"profile": "fast"', self.kwargs)
 
     def test_vo_gpu(self):
         self.assertIn('"vo": "gpu"', self.kwargs)
 
-    def test_vo_fallback_keeps_starting(self):
-        # vo=gpu で初期化できない古い環境では、vo だけ外して再試行する
+    def test_profile_fallback_then_vo_fallback(self):
+        # 古い libmpv では profile=fast → vo=gpu の順に外して起動を続ける
         after = self.src[self.src.index("try:\n            self.player = mpv.MPV(**mpv_kwargs)"):]
         block = after[:after.index("self.player.volume")]
+        self.assertIn('mpv_kwargs.pop("profile", None)', block)
         self.assertIn('mpv_kwargs.pop("vo", None)', block)
-        self.assertIn("self.player = mpv.MPV(**mpv_kwargs)", block)
-        # hwdec は auto-safe なので、フォールバック時も残す
+        self.assertLess(block.index('mpv_kwargs.pop("profile", None)'),
+                        block.index('mpv_kwargs.pop("vo", None)'))
+        # hwdec はフォールバック時も外さない
         self.assertNotIn('mpv_kwargs.pop("hwdec"', block)
+
+    def test_hwdec_modes_are_known_values(self):
+        window_cls = _import_window()
+        if window_cls is None:
+            self.skipTest("nico_player を読み込めない環境")
+        for mode in ("auto", "auto-copy", "auto-safe", "no"):
+            self.assertIn(mode, window_cls.HWDEC_MODES)
+
+    @staticmethod
+    def _host(window_cls, config, player=None):
+        """クラス定数が見える軽い入れ物（GUI を起こさずにメソッドだけ借りる）"""
+        class _Host(types.SimpleNamespace):
+            HWDEC_MODES = window_cls.HWDEC_MODES
+            HWDEC_DEFAULT = window_cls.HWDEC_DEFAULT
+        return _Host(config=config, player={} if player is None else player,
+                     hwdec_mode="auto")
+
+    def test_load_hwdec_mode_falls_back_for_unknown(self):
+        window_cls = _import_window()
+        if window_cls is None:
+            self.skipTest("nico_player を読み込めない環境")
+        host = self._host(window_cls, {"hwdec": "bogus"})
+        self.assertEqual(window_cls._load_hwdec_mode(host), "auto")
+        host.config = {"hwdec": "auto-copy"}
+        self.assertEqual(window_cls._load_hwdec_mode(host), "auto-copy")
+        host.config = {}
+        self.assertEqual(window_cls._load_hwdec_mode(host), "auto")
+
+    def test_set_hwdec_applies_and_saves(self):
+        window_cls = _import_window()
+        if window_cls is None:
+            self.skipTest("nico_player を読み込めない環境")
+        host = self._host(window_cls, {"theme": "light", "hwdec": "auto"})
+        with mock.patch("nico_player.nico_api.save_config") as save:
+            window_cls.set_hwdec(host, "auto-copy")
+        self.assertEqual(host.hwdec_mode, "auto-copy")
+        self.assertEqual(host.config["hwdec"], "auto-copy")
+        save.assert_called_once_with(host.config)
+        # 実行中の player にも即時適用する
+        self.assertEqual(host.player["hwdec"], "auto-copy")
+
+    def test_set_hwdec_ignores_unknown(self):
+        window_cls = _import_window()
+        if window_cls is None:
+            self.skipTest("nico_player を読み込めない環境")
+        host = self._host(window_cls, {"hwdec": "auto"})
+        window_cls.set_hwdec(host, "magic")
+        self.assertNotIn("hwdec", host.player)
 
 
 class RepeatAndEofTest(unittest.TestCase):

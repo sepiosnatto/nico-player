@@ -240,7 +240,59 @@ class LoginDialog(QDialog):
         self.finish_login()
 
 
+def _format_vo(value) -> str:
+    """vo プロパティを「gpu」のような短い文字列にする
+
+    current-vo は文字列で返るが、libmpv によっては vo を読むと
+    [{'name': 'gpu', 'enabled': True, 'params': {}}] のような辞書リストで
+    返ることがあるので、enabled な要素の name だけを取り出す。
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        value = [value]
+    if isinstance(value, (list, tuple)):
+        names = []
+        for item in value:
+            if isinstance(item, dict):
+                # enabled=False の候補は使われていないので飛ばす
+                if item.get("enabled") is False:
+                    continue
+                name = item.get("name") or ""
+            else:
+                name = str(item or "")
+            name = str(name).strip()
+            if name and name not in names:
+                names.append(name)
+        return ",".join(names)
+    return str(value).strip()
+
+
+def _diag_complete(diag: dict) -> bool:
+    """デコーダ・コーデック・解像度が揃っているか（fps は無いこともある）"""
+    diag = diag or {}
+    return bool(diag.get("hwdec") and diag.get("codec")
+                and diag.get("width") and diag.get("height"))
+
+
+def _fmt_size(value) -> str:
+    """1920.0 のような float を「1920」と表示する"""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if num <= 0:
+        return ""
+    return str(int(num)) if num.is_integer() else str(value)
+
+
 class NicoPlayerWindow(QMainWindow):
+    # ⚙ 設定の「再生（GPU）」で選べるデコード方式（nico_config.json の hwdec に保存）
+    HWDEC_MODES = ("auto", "auto-copy", "auto-safe", "no")
+    HWDEC_DEFAULT = "auto"
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("ニコ動 ASS弾幕プレイヤー（統合版）")
@@ -292,6 +344,8 @@ class NicoPlayerWindow(QMainWindow):
         self._diag_token = 0
         self._diag_printed_token = 0
         self.config = nico_api.load_config()
+        # 実際に要求するデコーダ（設定画面で変更できる。既定は auto）
+        self.hwdec_mode = self._load_hwdec_mode()
         # コメント欄の文字サイズ（⚙ 設定で変更。未保存なら 13pt）
         try:
             self.comment_font_size = int(self.config.get("comment_font_size", 13))
@@ -529,6 +583,8 @@ class NicoPlayerWindow(QMainWindow):
 
         # mpv 初期化
         ytdlp_path = shutil.which("yt-dlp") or os.path.join(os.path.dirname(sys.executable), "Scripts", "yt-dlp.exe")
+        # hwdec は設定画面の値（未設定なら auto）を使う
+        hwdec_mode = self.hwdec_mode
         mpv_kwargs = {
             "wid": str(int(self.video_container.winId())),
             "keep_open": "yes",
@@ -551,11 +607,15 @@ class NicoPlayerWindow(QMainWindow):
             # 上の log_handler には warn 以上だけを流す（info/debug は出さない）
             "loglevel": "warn",
             # 高解像度動画＋コメント再生の軽量化:
-            #   hwdec=auto-safe … GPU デコード（Windows なら D3D11VA 等）を安全に使う。
-            #                     非対応の環境では自動でソフトウェアデコードに戻る。
+            #   hwdec=auto      … GPU デコード（Windows なら D3D11VA 等）を試す。
+            #                     auto-safe より対応デコーダの幅が広く、実機で
+            #                     auto-safe が no に落ちた環境でも GPU に乗りやすい。
+            #   profile=fast    … mpv 推奨の軽量設定（描画の簡略化）。mpv 自身が
+            #                     「profile=fast / hwdec=auto を試して」と出す警告に合わせる。
             #   vo=gpu          … 映像を GPU で描画する。コメント（ASS 字幕）は映像に
             #                     焼き込まず、GPU 側で別レイヤーとして合成される。
-            "hwdec": "auto-safe",
+            "hwdec": hwdec_mode,
+            "profile": "fast",
             "vo": "gpu",
         }
         if os.path.exists(ytdlp_path):
@@ -564,11 +624,17 @@ class NicoPlayerWindow(QMainWindow):
         try:
             self.player = mpv.MPV(**mpv_kwargs)
         except Exception as e:
-            # 古い libmpv ビルドなどで vo=gpu が使えない場合でも起動できるように、
-            # vo の明示指定だけを外して再試行する（hwdec は auto-safe なので残す）
-            print(f"[mpv:init] vo=gpu で初期化できなかったため既定の vo で再試行: {e}")
-            mpv_kwargs.pop("vo", None)
-            self.player = mpv.MPV(**mpv_kwargs)
+            # 古い libmpv ビルドには profile=fast が無いことがあるので、まず
+            # profile だけを外して再試行する（hwdec / vo はそのまま残す）
+            print(f"[mpv:init] profile=fast で初期化できなかったため profile を外して再試行: {e}")
+            mpv_kwargs.pop("profile", None)
+            try:
+                self.player = mpv.MPV(**mpv_kwargs)
+            except Exception as e2:
+                # さらに古い環境では vo=gpu も使えないので、vo も外して再試行する
+                print(f"[mpv:init] vo=gpu で初期化できなかったため既定の vo で再試行: {e2}")
+                mpv_kwargs.pop("vo", None)
+                self.player = mpv.MPV(**mpv_kwargs)
         # HTTP/3 (QUIC) 起因で映像ストリームだけ切れるのを避けるため HTTP/2 を試す。
         # 対応していない libmpv ビルドでも落ちないように best-effort で設定する。
         try:
@@ -1250,6 +1316,33 @@ class NicoPlayerWindow(QMainWindow):
             return
         print(f"[mpv:{level}] {component}: {text}", flush=True)
 
+    # --- GPU（hwdec）の選択 -------------------------------------------
+    def _load_hwdec_mode(self) -> str:
+        """nico_config.json の hwdec を読み、知らない値なら既定の auto に戻す"""
+        raw = (self.config or {}).get("hwdec", self.HWDEC_DEFAULT)
+        mode = str(raw or "").strip().lower()
+        return mode if mode in self.HWDEC_MODES else self.HWDEC_DEFAULT
+
+    def set_hwdec(self, mode: str):
+        """⚙ 設定のコンボから呼ばれる。設定を保存し、再生中の player にも反映する"""
+        mode = str(mode or "").strip().lower()
+        if mode not in self.HWDEC_MODES:
+            print(f"[mpv:hwdec] 未対応のデコード方式: {mode}", flush=True)
+            return
+        self.hwdec_mode = mode
+        try:
+            self.config["hwdec"] = mode
+            nico_api.save_config(self.config)
+        except Exception as e:
+            print(f"[mpv:hwdec] 設定を保存できませんでした: {e}", flush=True)
+        try:
+            # hwdec は実行中に変えられる。デコーダは次に映像を開き直したとき
+            # （再生開始・シーク）から切り替わる。
+            self.player["hwdec"] = mode
+            print(f"[mpv:hwdec] デコーダを hwdec={mode} に変更（次の再生・シークから反映）", flush=True)
+        except Exception as e:
+            print(f"[mpv:hwdec] 再生中の変更に失敗（次回起動から適用）: {e}", flush=True)
+
     # --- GPU（hwdec）診断 ---------------------------------------------
     # 「本当に GPU で動いているのか」を、憶測ではなく mpv が実際に使っている
     # デコーダ（hwdec-current）と描画先（current-vo）で確かめる。
@@ -1267,29 +1360,42 @@ class NicoPlayerWindow(QMainWindow):
         params = self._mpv_prop("video-params") or {}
         if not isinstance(params, dict):
             params = {}
+        # file-loaded 直後は一部のプロパティが空なので、複数の名前を順に試す
+        codec = (self._mpv_prop("video-codec")
+                 or self._mpv_prop("video-params/codec")
+                 or params.get("codec") or "")
+        width = self._mpv_prop("width") or self._mpv_prop("video-params/w") or params.get("w")
+        height = self._mpv_prop("height") or self._mpv_prop("video-params/h") or params.get("h")
+        fps = (self._mpv_prop("estimated-vf-fps")
+               or self._mpv_prop("container-fps"))
+        vo = _format_vo(
+            self._mpv_prop("current-vo") or self._mpv_prop("vo")
+        )
         return {
-            "vo": str(self._mpv_prop("current-vo") or self._mpv_prop("vo") or ""),
+            "vo": vo,
             # まだデコードが始まっていないときは空のまま返す（"no" と区別する）
             "hwdec": str(self._mpv_prop("hwdec-current") or ""),
-            "codec": str(self._mpv_prop("video-codec") or params.get("codec") or ""),
-            "width": params.get("w") or self._mpv_prop("width"),
-            "height": params.get("h") or self._mpv_prop("height"),
-            "fps": self._mpv_prop("container-fps"),
+            "codec": str(codec or ""),
+            "width": width,
+            "height": height,
+            "fps": fps,
         }
 
     def format_playback_diag(self, diag: dict) -> str:
         """ターミナルに出す1行（vo / hwdec / codec / 解像度@fps）"""
-        fps = (diag or {}).get("fps")
+        diag = diag or {}
+        fps = diag.get("fps")
         try:
             fps_text = f"{float(fps):.2f}"
         except (TypeError, ValueError):
             fps_text = "?"
-        w, h = (diag or {}).get("width"), (diag or {}).get("height")
+        w = _fmt_size(diag.get("width"))
+        h = _fmt_size(diag.get("height"))
         size = f"{w}x{h}" if w and h else "?x?"
         return (
-            f"vo={(diag or {}).get('vo') or '?'} "
-            f"hwdec={(diag or {}).get('hwdec') or 'no'} "
-            f"codec={(diag or {}).get('codec') or '?'} {size}@{fps_text}fps"
+            f"vo={_format_vo(diag.get('vo')) or '?'} "
+            f"hwdec={diag.get('hwdec') or 'no'} "
+            f"codec={diag.get('codec') or '?'} {size}@{fps_text}fps"
         )
 
     def describe_playback_diag(self, diag: dict) -> str:
@@ -1297,7 +1403,7 @@ class NicoPlayerWindow(QMainWindow):
         if not diag:
             return "再生状態: 未再生"
         hw = diag.get("hwdec") or "no"
-        vo = diag.get("vo") or "?"
+        vo = _format_vo(diag.get("vo")) or "?"
         if hw and hw != "no":
             return f"再生状態: GPU デコード中（hwdec={hw} / vo={vo}）"
         return f"再生状態: ソフトウェアデコード（hwdec=no / vo={vo}）"
@@ -1305,15 +1411,18 @@ class NicoPlayerWindow(QMainWindow):
     def on_playback_started(self):
         """file-loaded のあと、デコーダが決まるまで少し待って1回だけ診断する
 
-        file-loaded 直後は hwdec-current がまだ空のことがあるので、2秒後に
-        読み、それでも決まっていなければ5秒後に読み直す（出力は1回だけ）。
+        file-loaded 直後は hwdec-current や video-params がまだ空のことが
+        あるので、2秒後に読み、揃っていなければ5秒後に読み直す。回線が遅くて
+        5秒でも codec / 解像度が読めないときは9秒後にもう一度だけ読む
+        （出力はどの場合も1回だけ）。
         """
         self._diag_token += 1
         token = self._diag_token
         QTimer.singleShot(2000, lambda: self._run_playback_diag(token, False))
         QTimer.singleShot(5000, lambda: self._run_playback_diag(token, True))
+        QTimer.singleShot(9000, lambda: self._run_playback_diag(token, True, True))
 
-    def _run_playback_diag(self, token: int, final: bool):
+    def _run_playback_diag(self, token: int, final: bool, last: bool = False):
         if token != self._diag_token or token == self._diag_printed_token:
             return
         try:
@@ -1323,12 +1432,16 @@ class NicoPlayerWindow(QMainWindow):
         hw = diag.get("hwdec")
         if not final and hw in (None, ""):
             return  # まだ決まっていない。5秒後の final に任せる
+        if final and not last and not _diag_complete(diag):
+            return  # codec / 解像度がまだ揃わない。9秒後の last に任せる
         self._diag_printed_token = token
-        print(f"[mpv:diag] {self.format_playback_diag(diag)}", flush=True)
+        line = self.format_playback_diag(diag)
+        print(f"[mpv:diag] {line}", flush=True)
         if hw in (None, "", "no"):
             print(
                 "[mpv:diag] GPU デコードは使われていない（hwdec=no）。"
-                "GPU ドライバか libmpv の hwdec 対応を確認してね",
+                "GPU ドライバか libmpv の hwdec 対応、または ⚙ 設定の"
+                "「再生（GPU）」のデコード方式を確認してください。",
                 flush=True,
             )
         self.playback_diag = diag

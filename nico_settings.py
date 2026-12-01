@@ -9,7 +9,7 @@ mpv や WebEngine 抜きでテストできるようにするため。
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QGroupBox, QHBoxLayout, QLabel, QPushButton,
+    QCheckBox, QComboBox, QDialog, QGroupBox, QHBoxLayout, QLabel, QPushButton,
     QSlider, QSpinBox, QVBoxLayout,
 )
 
@@ -128,6 +128,36 @@ class SettingsDialog(QDialog):
         gpu_box = QGroupBox("再生（GPU）")
         g_lay = QVBoxLayout(gpu_box)
         g_lay.setSpacing(4)
+
+        # デコード方式の切替（auto で GPU に乗らない環境で auto-copy / no を
+        # すぐ試せるようにする）。変更は設定に保存し、次の再生・シークから反映。
+        hw_row = QHBoxLayout()
+        hw_row.addWidget(QLabel("デコード方式:"))
+        hw_row.addStretch(1)
+        self.hwdec_combo = QComboBox()
+        for label, value in (
+            ("自動（auto）", "auto"),
+            ("コピーバック（auto-copy）", "auto-copy"),
+            ("自動・安全のみ（auto-safe）", "auto-safe"),
+            ("無効・CPU（no）", "no"),
+        ):
+            self.hwdec_combo.addItem(label, value)
+        self.hwdec_combo.setToolTip(
+            "動画のデコード方法を選びます。\n"
+            "auto: GPU デコードを試す（推奨）\n"
+            "auto-copy: GPU でデコードしてからメモリにコピーする（映像が乱れるとき用）\n"
+            "auto-safe: 安全とされるデコーダのみ使う\n"
+            "no: CPU でデコードする\n"
+            "変更は次の再生・シークから反映されます。"
+        )
+        current = getattr(host, "hwdec_mode", None) or getattr(host, "HWDEC_DEFAULT", "auto")
+        idx = self.hwdec_combo.findData(current)
+        if idx >= 0:
+            self.hwdec_combo.setCurrentIndex(idx)
+        self.hwdec_combo.currentIndexChanged.connect(self._on_hwdec_changed)
+        hw_row.addWidget(self.hwdec_combo)
+        g_lay.addLayout(hw_row)
+
         self.diag_lbl = QLabel("再生状態: 未再生")
         self.diag_lbl.setWordWrap(True)
         self.diag_lbl.setStyleSheet("font-size: 12px;")
@@ -220,6 +250,15 @@ class SettingsDialog(QDialog):
             )
         except Exception:
             pass
+        # デコード方式のコンボも本体側の値に合わせる
+        try:
+            index = self.hwdec_combo.findData(getattr(self.host, "hwdec_mode", "auto"))
+            if index >= 0:
+                self.hwdec_combo.blockSignals(True)
+                self.hwdec_combo.setCurrentIndex(index)
+                self.hwdec_combo.blockSignals(False)
+        except Exception:
+            pass
         try:
             self.version_lbl.setText(f"バージョン: v{nico_api.CURRENT_VERSION}")
             self.auto_update_chk.blockSignals(True)
@@ -286,6 +325,16 @@ class SettingsDialog(QDialog):
             self.diag_detail_lbl.setText(detail or "")
         except Exception:
             pass
+
+    def _on_hwdec_changed(self, index: int):
+        """デコード方式のコンボが変わったら本体に即時適用してもらう"""
+        try:
+            mode = self.hwdec_combo.itemData(index)
+        except Exception:
+            return
+        setter = getattr(self.host, "set_hwdec", None)
+        if mode and callable(setter):
+            setter(mode)
 
     # --- 操作 ---
     def _on_font_changed(self, value: int):

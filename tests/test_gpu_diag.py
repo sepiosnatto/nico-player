@@ -129,6 +129,51 @@ class CollectDiagTest(unittest.TestCase):
         line = host.format_playback_diag(host.collect_playback_diag())
         self.assertEqual(line, "vo=gpu hwdec=d3d11va codec=h264 1920x1080@59.94fps")
 
+    def test_vo_dict_list_is_shortened(self):
+        """vo が辞書リストで返っても vo=gpu と簡潔に出す"""
+        player = _FakePlayer({
+            "video-params": {"w": 1920, "h": 1080, "codec": "h264"},
+            "hwdec-current": "d3d11va",
+            "vo": [{"name": "gpu", "enabled": True, "params": {}},
+                   {"name": "null", "enabled": False, "params": {}}],
+            "container-fps": 60,
+        })
+        host = _host(player)
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        diag = host.collect_playback_diag()
+        self.assertEqual(diag["vo"], "gpu")
+        line = host.format_playback_diag(diag)
+        self.assertEqual(line, "vo=gpu hwdec=d3d11va codec=h264 1920x1080@60.00fps")
+        self.assertIn("vo=gpu", host.describe_playback_diag(diag))
+
+    def test_falls_back_to_video_params_paths(self):
+        """video-codec / width が読めないときは video-params 側から拾う"""
+        player = _FakePlayer({
+            "hwdec-current": "d3d11va",
+            "current-vo": "gpu",
+            "video-params/codec": "h264",
+            "video-params/w": 1280,
+            "video-params/h": 720,
+            "estimated-vf-fps": 29.97,
+        })
+        host = _host(player)
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        diag = host.collect_playback_diag()
+        self.assertEqual(diag["codec"], "h264")
+        self.assertEqual((diag["width"], diag["height"]), (1280, 720))
+        self.assertAlmostEqual(diag["fps"], 29.97)
+        self.assertEqual(host.format_playback_diag(diag),
+                         "vo=gpu hwdec=d3d11va codec=h264 1280x720@29.97fps")
+
+    def test_float_size_is_shown_as_int(self):
+        host = _host(_FakePlayer({"width": 1920.0, "height": 1080.0}))
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        line = host.format_playback_diag({"width": 1920.0, "height": 1080.0})
+        self.assertIn("1920x1080", line)
+
     def test_describe_says_gpu(self):
         host = _host(_gpu_player())
         if host is None:
@@ -173,7 +218,12 @@ class DiagLoggingTest(unittest.TestCase):
         self.assertEqual(buf.getvalue().count("[mpv:diag]"), 1, buf.getvalue())
 
     def test_warns_when_software(self):
-        player = _FakePlayer({"hwdec-current": "no", "current-vo": "gpu"})
+        player = _FakePlayer({
+            "video-params": {"w": 640, "h": 360, "codec": "vp9"},
+            "hwdec-current": "no",
+            "current-vo": "gpu",
+            "container-fps": 30,
+        })
         host = _host(player)
         if host is None:
             self.skipTest("nico_player を読み込めない環境")
@@ -181,6 +231,36 @@ class DiagLoggingTest(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             host._run_playback_diag(1, True)
         self.assertIn("GPU デコードは使われていない", buf.getvalue())
+        self.assertIn("確認してください", buf.getvalue())
+        self.assertNotIn("確認してね", buf.getvalue())
+
+    def test_waits_until_codec_is_ready_then_prints_once(self):
+        """5秒で codec / 解像度が揃わなければ 9秒の last まで待ち、出力は1回だけ"""
+        player = _FakePlayer({"hwdec-current": "d3d11va", "current-vo": "gpu"})
+        host = _host(player)
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            host._run_playback_diag(1, True)          # 5秒: まだ codec が無い
+            self.assertEqual(buf.getvalue(), "")
+            player.update({"video-params": {"w": 1920, "h": 1080, "codec": "h264"}})
+            host._run_playback_diag(1, True, True)    # 9秒: 揃ったので出す
+            host._run_playback_diag(1, True, True)    # それ以降は出さない
+        out = buf.getvalue()
+        self.assertEqual(out.count("[mpv:diag]"), 1, out)
+        self.assertIn("codec=h264 1920x1080", out)
+
+    def test_last_prints_even_if_still_incomplete(self):
+        """9秒になっても解像度が取れないときは、?のまま1回出す"""
+        host = _host(_FakePlayer({"hwdec-current": "d3d11va", "current-vo": "gpu"}))
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            host._run_playback_diag(1, True, True)
+        self.assertEqual(buf.getvalue().count("[mpv:diag]"), 1, buf.getvalue())
+        self.assertIn("codec=? ?x?", buf.getvalue())
 
     def test_waits_when_hwdec_not_decided_yet(self):
         """2秒時点で hwdec-current が空なら、まだ何も出さず5秒後に任せる"""
@@ -225,13 +305,14 @@ class PlayerSourceTest(unittest.TestCase):
             self.assertIn(f'"{prop}"', self.src)
 
     def test_diag_prints_tag(self):
-        self.assertIn('f"[mpv:diag] {self.format_playback_diag(diag)}"', self.src)
+        self.assertIn('print(f"[mpv:diag] {line}"', self.src)
 
     def test_scheduled_twice_per_file(self):
         block = self.src[self.src.index("def on_playback_started"):]
         block = block[:block.index("def _run_playback_diag")]
         self.assertIn("QTimer.singleShot(2000", block)
         self.assertIn("QTimer.singleShot(5000", block)
+        self.assertIn("QTimer.singleShot(9000", block)
 
 
 class SettingsDialogSourceTest(unittest.TestCase):
@@ -241,6 +322,43 @@ class SettingsDialogSourceTest(unittest.TestCase):
         self.assertIn('"再生状態: 未再生"', src)
         self.assertIn("def update_playback_diag", src)
         self.assertIn("self.diag_lbl", src)
+
+    def test_settings_has_hwdec_combo(self):
+        """設定の「再生（GPU）」からデコード方式を切り替えられる"""
+        src = _src("nico_settings.py")
+        self.assertIn("QComboBox", src)
+        self.assertIn("self.hwdec_combo", src)
+        self.assertIn("def _on_hwdec_changed", src)
+        for mode in ("auto", "auto-copy", "auto-safe", "no"):
+            self.assertIn(f'"{mode}"', src)
+
+    def test_hwdec_combo_calls_host(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtWidgets import QApplication, QWidget
+            from nico_settings import SettingsDialog
+        except ImportError as e:
+            self.skipTest(f"PySide6 unavailable: {e}")
+        app = QApplication.instance() or QApplication([])
+        host = QWidget()
+        host.config = {"theme": "light", "check_updates_on_startup": False}
+        host._login_status = "normal"
+        host.danmaku_scale = 1.0
+        host.comment_font_size = 13
+        host._on_top = False
+        host.updater = None
+        host.hwdec_mode = "auto"
+        for name in ("open_login_dialog", "set_always_on_top", "set_comment_font_size",
+                     "set_danmaku_scale", "set_theme", "set_check_updates_on_startup",
+                     "check_for_updates", "set_hwdec"):
+            setattr(host, name, mock.Mock())
+        dlg = SettingsDialog(host)
+        self.addCleanup(dlg.deleteLater)
+        self.addCleanup(host.deleteLater)
+        # 最初は保存済みの auto が選ばれている
+        self.assertEqual(dlg.hwdec_combo.currentData(), "auto")
+        dlg.hwdec_combo.setCurrentIndex(dlg.hwdec_combo.findData("auto-copy"))
+        host.set_hwdec.assert_called_once_with("auto-copy")
 
     def test_opening_settings_syncs_last_diag(self):
         src = _src("nico_settings.py")
