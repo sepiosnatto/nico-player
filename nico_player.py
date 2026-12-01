@@ -25,6 +25,7 @@ from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
 import nico_api
+import nico_stream
 import nico_updater
 import nico_vo
 from nico_panel import SidePanelWidget, DetachedPanelWindow
@@ -186,6 +187,11 @@ class MainSignals(QObject):
     update_progress = Signal(int, str)
     update_ready = Signal(object)
     update_failed = Signal(str)
+    # 通常再生のストリーム解決（yt_dlp をバックグラウンドで実行）
+    #   stream_ready  : (トークン, nico_stream.StreamInfo)
+    #   stream_failed : (トークン, エラー内容)
+    stream_ready = Signal(int, object)
+    stream_failed = Signal(int, str)
 
 
 class LoginDialog(QDialog):
@@ -381,6 +387,9 @@ class NicoPlayerWindow(QMainWindow):
         self.signals.cache_progress.connect(self.on_cache_progress)
         self.signals.cache_ready.connect(self.on_cache_ready)
         self.signals.cache_failed.connect(self.on_cache_failed)
+        # 通常再生のストリーム解決（yt_dlp → mpv）
+        self.signals.stream_ready.connect(self.on_stream_ready)
+        self.signals.stream_failed.connect(self.on_stream_failed)
         # file-loaded（mpv スレッド）→ メインスレッドで GPU 診断
         self.signals.playback_started.connect(self.on_playback_started)
         # アップデートのダウンロード（シグナルを繋ぎ忘れると進捗・完了が
@@ -395,6 +404,15 @@ class NicoPlayerWindow(QMainWindow):
         self.is_fullscreen_mode = False
         self._was_maximized_before_fs = False
         self.current_url = ""
+        # 通常再生のストリーム解決（yt_dlp）の状態
+        #   _stream_resolve_token : 読み込み要求ごとに増やす。古い結果の破棄用
+        #   _resolved_stream      : 直前の StreamInfo（再接続で使い回す）
+        #   _resolved_stream_at   : 解決した時刻（HLS URL の有効期限判定）
+        #   _pending_stream_start : 解決後に開始する秒数（自動復帰用）
+        self._stream_resolve_token = 0
+        self._resolved_stream = None
+        self._resolved_stream_at = 0.0
+        self._pending_stream_start = 0.0
         self._retry_count = 0
         self._last_click_toggle = 0.0
         # 再生フリーズ（時間停止）検知ウォッチドッグ用の状態
@@ -665,13 +683,16 @@ class NicoPlayerWindow(QMainWindow):
         QShortcut(QKeySequence("F11"), self, activated=self.toggle_video_fullscreen)
 
         # mpv 初期化
-        ytdlp_path = shutil.which("yt-dlp") or os.path.join(os.path.dirname(sys.executable), "Scripts", "yt-dlp.exe")
+        # ytdl_hook（外部の yt-dlp(.exe) を起動する仕組み）は使わない。
+        # 通常再生は nico_stream（Python 同梱の yt_dlp）で URL を解決してから
+        # mpv に直接渡す。こうしないと yt-dlp.exe が無い EXE 配布先で
+        # 再生が始まらない（一括読込再生だけが動く）状態になる。
         # hwdec は設定画面の値（未設定なら auto）を使う
         hwdec_mode = self.hwdec_mode
         mpv_kwargs = {
             "wid": str(int(self.video_container.winId())),
             "keep_open": "yes",
-            "ytdl": True,
+            "ytdl": False,
             "sub_auto": "no",
             "input_default_bindings": True,
             "input_vo_keyboard": True,
@@ -706,8 +727,6 @@ class NicoPlayerWindow(QMainWindow):
         # その組み合わせを渡す（切り分け用）。
         # vo は起動時オプションなので、変更はアプリ再起動後に反映される。
         mpv_kwargs.update(vo_kwargs(self.vo_mode))
-        if os.path.exists(ytdlp_path):
-            mpv_kwargs["script_opts"] = f"ytdl_hook-ytdl_path={ytdlp_path}"
 
         # 古い libmpv ビルドは profile=fast / gpu-api / vo を知らないことが
         # ある。初期化に失敗したら「新しいオプションから順に外して」再試行し、
@@ -801,10 +820,18 @@ class NicoPlayerWindow(QMainWindow):
         }
 
     def _apply_mpv_ytdl_options(self):
+        """mpv の ytdl_hook 向けオプション（今は使っていないが保険として残す）
+
+        Cookie は相対パスだとカレントディレクトリ次第で読めないため、
+        nico_api.COOKIES_TXT_PATH（絶対パス）をそのまま渡す。
+        """
         opts = "sub-langs=-all"
         if os.path.exists(nico_api.COOKIES_TXT_PATH):
-            opts += ",cookies=nico_cookies.txt"
-        self.player["ytdl-raw-options"] = opts
+            opts += f",cookies={nico_api.COOKIES_TXT_PATH}"
+        try:
+            self.player["ytdl-raw-options"] = opts
+        except Exception:
+            pass
 
     def refresh_login_status(self):
         if self.captured_cookies:
@@ -1357,6 +1384,11 @@ class NicoPlayerWindow(QMainWindow):
         self._reset_low_fps_boost()
         # 準備中の「一括読込再生」があれば、その結果はもう古いので捨てる
         self._cache_token += 1
+        # 準備中のストリーム解決（yt_dlp）も、この動画の結果はもう古いので捨てる
+        self._stream_resolve_token += 1
+        self._resolved_stream = None
+        self._resolved_stream_at = 0.0
+        self._pending_stream_start = 0.0
         # 新規読込時はフリーズ監視の基準をリセット
         self._last_tick_pos = None
         self._last_progress_time = time.monotonic()
@@ -1369,6 +1401,7 @@ class NicoPlayerWindow(QMainWindow):
         self._audio_retry_count = 0
         self.play_btn.setEnabled(False)
         self.play_btn.setText("読込中...")
+        self.play_btn.setToolTip("動画を読み込み中...")
         self._apply_mpv_ytdl_options()
         # 復帰時に設定した start（開始位置）が残っていると通常再生が途中から
         # 始まってしまうので、新規読み込み時は必ずデフォルトに戻す
@@ -1788,18 +1821,145 @@ class NicoPlayerWindow(QMainWindow):
         self._desync_since = None
         self._video_dry_since = None
         self._audio_dry_since = None
-        # 再接続時も yt-dlp のオプション（Cookie 等）を効かせ直す
-        self._apply_mpv_ytdl_options()
-        # play() してから seek する方式だと、映像トラックだけ 0 秒から開かれて
-        # シークバーだけ先に進む（A/V が別々に開かれる）ことがあるため、
-        # mpv の start オプションで「最初からこの秒数で開く」ように指定する
+        # 解決済みの URL がまだ新しいうちはそれを使い回す（ニコ動の HLS URL には
+        # 有効期限があるので、古い場合は取り直してから再生する）
+        stream = self._resolved_stream
+        age = None
+        if stream is not None:
+            age = time.monotonic() - self._resolved_stream_at
+        if (stream is not None and age is not None
+                and age <= nico_stream.STREAM_URL_TTL_SECONDS):
+            # play() してから seek する方式だと、映像トラックだけ 0 秒から開かれて
+            # シークバーだけ先に進む（A/V が別々に開かれる）ことがあるため、
+            # mpv の start オプションで「最初からこの秒数で開く」ように指定する
+            self._play_stream(stream, start=sec)
+            self._start_resume_seek_worker(sec)
+        else:
+            if stream is not None:
+                _log("[stream] 再生 URL の有効期限が切れたため取り直す")
+            self._request_stream(self.current_url, start=sec, show_status=False)
+
+    # --- 通常再生のストリーム解決（yt_dlp） ---------------------------
+    # mpv の ytdl_hook（外部 yt-dlp.exe の起動）に頼らず、Python 同梱の
+    # yt_dlp で再生 URL を取り出して mpv に渡す。extract_info は数秒かかる
+    # ことがあるので、必ずバックグラウンドスレッドで実行する。
+    def _set_stream_status(self, message: str):
+        """読み込み状態を再生ボタンの表示で伝える（空文字で通常へ戻す）"""
         try:
-            self.player["start"] = f"{sec:.2f}"
+            if message:
+                self.play_btn.setEnabled(False)
+                self.play_btn.setText("読込中...")
+                self.play_btn.setToolTip(message)
+                _log(f"[stream] {message}")
+            else:
+                self.play_btn.setEnabled(True)
+                self.play_btn.setText("再生")
+                self.play_btn.setToolTip("読込・再生")
         except Exception:
             pass
-        self.player.play(self.current_url)
+
+    def _stream_token_ok(self, token) -> bool:
+        """読み込み結果が最新の要求のものか（古い結果は捨てる）"""
+        return nico_stream.is_latest(token, self._stream_resolve_token)
+
+    def _request_stream(self, url: str, start: float = 0.0, show_status: bool = True):
+        """yt_dlp で再生 URL を解決して再生する（バックグラウンド）"""
+        self._stream_resolve_token += 1
+        token = self._stream_resolve_token
+        try:
+            self._pending_stream_start = max(0.0, float(start or 0.0))
+        except (TypeError, ValueError):
+            self._pending_stream_start = 0.0
+        if show_status:
+            self._set_stream_status("動画を読み込み中...")
+
+        cookiefile = nico_api.COOKIES_TXT_PATH
+
+        def worker():
+            try:
+                stream = nico_stream.resolve_stream(
+                    url, cookiefile=cookiefile, logger=YtdlLogger()
+                )
+            except Exception as e:
+                err = e
+                # yt_dlp で解決できないときだけ、外部 yt-dlp(.exe) を試す
+                exe = nico_stream.find_external_ytdlp()
+                if not exe:
+                    _log(f"[stream] yt_dlp で解決できませんでした: {err}")
+                    self.signals.stream_failed.emit(token, str(err))
+                    return
+                _log(f"[stream] yt_dlp で解決できなかったため yt-dlp で再試行: {err}")
+                try:
+                    stream = nico_stream.resolve_stream_with_exe(
+                        exe, url, cookiefile=cookiefile
+                    )
+                except Exception as e2:
+                    _log(f"[stream] yt-dlp でも解決できませんでした: {e2}")
+                    self.signals.stream_failed.emit(token, f"{err} / {e2}")
+                    return
+            _log(f"[stream] 解決OK {stream.summary()}")
+            self.signals.stream_ready.emit(token, stream)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_stream_ready(self, token: int, stream):
+        """ストリーム解決完了（メインスレッド）→ mpv で再生開始"""
+        if not self._stream_token_ok(token):
+            _log(f"[stream] 古い読み込み結果を破棄 (token={token})")
+            return
+        self._resolved_stream = stream
+        self._resolved_stream_at = time.monotonic()
+        start = self._pending_stream_start
+        self._play_stream(stream, start=start)
+        if start > 0:
+            self._start_resume_seek_worker(start)
+        self._set_stream_status("")
+
+    def on_stream_failed(self, token: int, message: str):
+        """ストリーム解決失敗（メインスレッド）"""
+        if not self._stream_token_ok(token):
+            _log(f"[stream] 古い読み込み失敗を破棄 (token={token})")
+            return
+        resume = self._pending_stream_start > 0
+        self._is_resuming = False
+        self._set_stream_status("")
+        if resume:
+            # 自動復帰の再解決に失敗しただけなら、次のウォッチドッグに任せる
+            _log(f"[stream] 再接続用の解決に失敗: {message}")
+            self._last_progress_time = time.monotonic()
+            return
+        self.signals.error.emit(
+            "動画の読み込みに失敗しました。\n"
+            "ログイン状態やネットワークを確認して、もう一度お試しください。\n"
+            f"詳細: {message}"
+        )
+
+    def _play_stream(self, stream, start: float = 0.0):
+        """StreamInfo を mpv に渡して再生する"""
+        nico_stream.apply_to_player(self.player, stream, log=_log)
+        try:
+            self.player["start"] = f"{start:.2f}" if start > 0 else "none"
+        except Exception:
+            pass
+        self.player.play(stream.video_url)
         self.player.pause = False
 
+        if start <= 0:
+            self._select_embedded_sub()
+
+    def _select_embedded_sub(self):
+        """読み込んだ ASS 弾幕の字幕トラックを選ぶ（待機は別スレッド）"""
+        def select_sub():
+            try:
+                self.player.wait_until_playing(timeout=20)
+                self.player.sid = 1
+            except Exception:
+                pass
+
+        threading.Thread(target=select_sub, daemon=True).start()
+
+    def _start_resume_seek_worker(self, sec: float):
+        """自動復帰時: 再生開始（または目的の秒数へのシーク）後に監視を再開する"""
         def seek_worker():
             try:
                 self.player.wait_until_playing(timeout=20)
@@ -1833,6 +1993,10 @@ class NicoPlayerWindow(QMainWindow):
         threading.Thread(target=seek_worker, daemon=True).start()
 
     def on_video_loaded(self, detail: dict, url: str, ass_path: str, comments: list):
+        if url and self.current_url and url != self.current_url:
+            # 読み込み中に別の動画へ切り替わっていたら、この結果は捨てる
+            _log(f"[stream] 別の動画に切り替わったため古い読込結果を破棄: {url}")
+            return
         self.play_btn.setEnabled(True)
         self.play_btn.setText("再生")
         self.setWindowTitle(f"{detail.get('title', '')} - ニコ動プレイヤー")
@@ -1869,17 +2033,8 @@ class NicoPlayerWindow(QMainWindow):
             pass
         self.player["sub-files"] = [ass_path]
         self.player.sub_visibility = self.danmaku_btn.isChecked()
-        self.player.play(url)
-        self.player.pause = False
-
-        def select_sub():
-            try:
-                self.player.wait_until_playing()
-                self.player.sid = 1
-            except Exception:
-                pass
-
-        threading.Thread(target=select_sub, daemon=True).start()
+        # 再生 URL は yt_dlp（Python ライブラリ）で解決する（バックグラウンド）
+        self._request_stream(url, start=0.0)
 
     def on_error(self, msg: str):
         self.play_btn.setEnabled(True)
@@ -2171,6 +2326,11 @@ class NicoPlayerWindow(QMainWindow):
             if is_new and ass_path:
                 self._schedule_delete(ass_path, 1.0)
             return
+        # ローカル再生に切り替わるので、進行中のストリーム解決は捨てる
+        self._stream_resolve_token += 1
+        self._resolved_stream = None
+        self._resolved_stream_at = 0.0
+        self._pending_stream_start = 0.0
         if not local_path or not os.path.exists(local_path):
             self.signals.error.emit("一括読込再生の一時ファイルが見つかりませんでした")
             return

@@ -1,0 +1,391 @@
+"""ニコニコ動画の再生 URL を yt_dlp（Python ライブラリ）で解決する
+
+これまでの「通常の再生」は mpv の ytdl_hook に任せていたため、mpv が外部の
+``yt-dlp`` / ``yt-dlp.exe`` を起動できない環境（Python も yt-dlp.exe も無い
+EXE 配布先）では再生が始まらなかった。「一括読込再生」は Python 同梱の
+``yt_dlp`` を使っていたので動いていた、という差がそのまま不具合になっていた。
+
+ここでは ``yt_dlp`` をライブラリとして呼び、mpv に渡す再生 URL（映像 / 音声 /
+HTTP ヘッダ / Cookie）を取り出す。mpv 側は URL をそのまま再生するだけで、
+外部プロセスには依存しない。
+
+ニコニコ動画（domand）の典型的な返り値は次の 2 通り:
+
+* 単一ストリーム: ``info["url"]`` に映像＋音声の URL が入る
+* 分離ストリーム: ``info["requested_formats"]`` に映像（``vcodec != "none"``）と
+  音声（``vcodec == "none"`` かつ ``acodec != "none"``）の 2 本が入り、
+  トップレベルの ``url`` は ``None``。ヘッダは各 format の ``http_headers`` に
+  ``User-Agent`` などが入る。
+
+このモジュールは Qt / mpv に依存しないので、テストからそのまま呼べる。
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from typing import Optional
+
+#: 映像＋音声を別々に取る（結合は mpv 側が行うので ffmpeg は不要）
+DEFAULT_FORMAT = "bestvideo+bestaudio/best"
+
+#: 解決した URL を使い回す上限（秒）。ニコ動の HLS URL には有効期限があるので、
+#: これを超えたら再接続時に取り直す。
+STREAM_URL_TTL_SECONDS = 600.0
+
+
+class StreamResolveError(RuntimeError):
+    """ストリーム URL を解決できなかった"""
+
+
+@dataclass
+class StreamInfo:
+    """mpv に渡す再生情報"""
+
+    video_url: str
+    audio_url: Optional[str] = None
+    http_headers: dict = field(default_factory=dict)
+    cookies: Optional[str] = None
+    title: str = ""
+
+    @property
+    def has_audio(self) -> bool:
+        """音声を別ストリームで渡すか"""
+        return bool(self.audio_url)
+
+    def summary(self) -> str:
+        """ログ用の短い説明"""
+        return (
+            f"video={'あり' if self.video_url else 'なし'} "
+            f"audio={'あり' if self.audio_url else 'なし'} "
+            f"headers={len(self.http_headers or {})}"
+        )
+
+
+def is_latest(token, current_token) -> bool:
+    """読み込み結果が最新の要求のものか（古い結果は捨てる）"""
+    return token == current_token
+
+
+# Set-Cookie の属性。Cookie ヘッダには入れない
+_COOKIE_ATTRIBUTES = {
+    "domain", "path", "expires", "max-age", "secure", "httponly", "samesite",
+}
+
+
+def cookie_header_value(cookies) -> str:
+    """yt-dlp の ``cookies`` 文字列を Cookie ヘッダ用の ``name=value; ...`` に直す
+
+    ``info["cookies"]`` は Set-Cookie 風で ``Domain=.nicovideo.jp; Path=/;``
+    などの属性が混ざる。これをそのまま ``Cookie:`` ヘッダに入れると不正な値に
+    なり、ニコ動の HLS プレイリストが 403 で取得できなくなる（実測）。
+    属性を落として名前と値だけをつなぐ。
+    """
+    if not cookies:
+        return ""
+    pairs = []
+    for stem in str(cookies).split(";"):
+        stem = stem.strip()
+        if not stem or "=" not in stem:
+            continue
+        name, _, value = stem.partition("=")
+        name = name.strip()
+        value = value.strip()
+        if not name or name.lower() in _COOKIE_ATTRIBUTES:
+            continue
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+        pairs.append(f"{name}={value}")
+    return "; ".join(pairs)
+
+
+def _format_url(fmt) -> str:
+    """format / info から再生に使う URL を取り出す
+
+    分離ストリームでは ``url`` が HLS のメディアプレイリスト（m3u8）、
+    単一ストリームでは ``url`` がそのまま再生 URL になる。
+    """
+    if not isinstance(fmt, dict):
+        return ""
+    for key in ("url", "manifest_url", "fragment_base_url"):
+        value = fmt.get(key)
+        if value:
+            return str(value)
+    return ""
+
+
+def _has_video(fmt) -> bool:
+    vcodec = (fmt or {}).get("vcodec")
+    return bool(vcodec) and str(vcodec).lower() != "none"
+
+
+def _is_audio_only(fmt) -> bool:
+    fmt = fmt or {}
+    acodec = fmt.get("acodec")
+    vcodec = fmt.get("vcodec")
+    has_audio = bool(acodec) and str(acodec).lower() != "none"
+    no_video = (not vcodec) or str(vcodec).lower() == "none"
+    return has_audio and no_video
+
+
+def _merge_headers(*sources) -> dict:
+    """http_headers を先勝ちでまとめる（キーの大文字小文字は無視）"""
+    merged = {}
+    seen = set()
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for key, value in src.items():
+            if not key or not value:
+                continue
+            lowered = str(key).lower()
+            if lowered in seen:
+                continue
+            seen.add(lowered)
+            merged[str(key)] = str(value)
+    return merged
+
+
+def stream_info_from_info(info) -> StreamInfo:
+    """``yt_dlp`` の info dict から StreamInfo を作る（純粋関数）"""
+    if not isinstance(info, dict):
+        raise StreamResolveError("再生情報を取得できませんでした")
+
+    requested = [
+        f for f in (info.get("requested_formats") or [])
+        if isinstance(f, dict) and _format_url(f)
+    ]
+
+    video_fmt = audio_fmt = None
+    if requested:
+        video_fmt = next((f for f in requested if _has_video(f)), None)
+        if video_fmt is None:
+            # 映像かどうか判定できない形式しか無い場合は先頭を使う
+            video_fmt = requested[0]
+        audio_fmt = next((f for f in requested if _is_audio_only(f)), None)
+        if audio_fmt is video_fmt:
+            audio_fmt = None
+        video_url = _format_url(video_fmt)
+        audio_url = _format_url(audio_fmt) if audio_fmt is not None else None
+    else:
+        video_url = _format_url(info)
+        audio_url = None
+        if not video_url:
+            raise StreamResolveError(
+                "再生 URL を取得できませんでした"
+                f"（format={info.get('format') or info.get('format_id') or '不明'}）"
+            )
+
+    cookies = info.get("cookies") or None
+    for fmt in (video_fmt, audio_fmt):
+        if not cookies and isinstance(fmt, dict) and fmt.get("cookies"):
+            cookies = fmt["cookies"]
+    if not isinstance(cookies, str):
+        cookies = None
+
+    headers = _merge_headers(
+        (video_fmt or {}).get("http_headers"),
+        (audio_fmt or {}).get("http_headers"),
+        info.get("http_headers"),
+    )
+
+    return StreamInfo(
+        video_url=video_url,
+        audio_url=audio_url,
+        http_headers=headers,
+        cookies=cookies,
+        title=str(info.get("title") or info.get("fulltitle") or ""),
+    )
+
+
+def _short_error(err) -> str:
+    text = str(err or "").strip().replace("\n", " ")
+    return text[:300] if text else err.__class__.__name__
+
+
+def resolve_stream(watch_url: str, cookiefile: Optional[str] = None,
+                   ydl_factory=None, logger=None,
+                   fmt: str = DEFAULT_FORMAT) -> StreamInfo:
+    """watch URL から再生用の StreamInfo を取り出す（ネットワークアクセスあり）
+
+    :param cookiefile: ログイン Cookie（Netscape 形式）。存在するときだけ渡す
+    :param ydl_factory: テスト用。``yt_dlp.YoutubeDL`` と同じ呼び出し方のもの
+    :param logger: yt-dlp のログ受け口（debug/info/warning/error）
+    """
+    if not watch_url:
+        raise StreamResolveError("URL が空です")
+
+    if ydl_factory is None:
+        try:
+            import yt_dlp
+        except Exception as e:  # pragma: no cover - 通常は同梱されている
+            raise StreamResolveError(f"yt_dlp を読み込めません: {e}") from e
+        ydl_factory = yt_dlp.YoutubeDL
+
+    opts = {
+        "format": fmt,
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+    }
+    if logger is not None:
+        opts["logger"] = logger
+    if cookiefile and os.path.exists(cookiefile):
+        opts["cookiefile"] = cookiefile
+
+    try:
+        with ydl_factory(opts) as ydl:
+            info = ydl.extract_info(watch_url, download=False)
+    except StreamResolveError:
+        raise
+    except Exception as e:
+        raise StreamResolveError(_short_error(e)) from e
+
+    return stream_info_from_info(info)
+
+
+def find_external_ytdlp(which=None, isfile=None) -> Optional[str]:
+    """外部の yt-dlp 実行ファイルを探す（無ければ None）
+
+    Python の yt_dlp での解決に失敗したときの保険。EXE 配布先には無いのが普通。
+    """
+    which = which or shutil.which
+    isfile = isfile or os.path.isfile
+    exe_name = "yt-dlp.exe" if os.name == "nt" else "yt-dlp"
+
+    try:
+        found = which("yt-dlp")
+        if found and isfile(found):
+            return found
+    except Exception:
+        pass
+
+    candidates = []
+    try:
+        candidates.append(os.path.join(os.path.dirname(sys.executable), "Scripts", exe_name))
+    except Exception:
+        pass
+    try:
+        candidates.append(os.path.join(os.getcwd(), exe_name))
+    except Exception:
+        pass
+    try:
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), exe_name))
+    except Exception:
+        pass
+
+    for cand in candidates:
+        try:
+            if cand and isfile(cand):
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+def resolve_stream_with_exe(exe_path: str, watch_url: str,
+                            cookiefile: Optional[str] = None,
+                            runner=None, timeout: int = 90) -> StreamInfo:
+    """外部の yt-dlp(.exe) を ``-J`` で呼んで StreamInfo を取り出す（保険）
+
+    mpv の ytdl_hook は使わず、ここで JSON を受け取って同じ経路で再生する。
+    """
+    if not exe_path:
+        raise StreamResolveError("yt-dlp の実行ファイルが見つかりません")
+    if not watch_url:
+        raise StreamResolveError("URL が空です")
+
+    cmd = [exe_path, "--no-warnings", "-J", "--no-playlist", "--format", DEFAULT_FORMAT]
+    if cookiefile and os.path.exists(cookiefile):
+        cmd += ["--cookies", cookiefile]
+    cmd += ["--", watch_url]
+
+    run = runner or subprocess.run
+    kwargs = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+    }
+    if runner is None and os.name == "nt":
+        # コンソール無し起動でも黒い窓が出ないようにする
+        kwargs["creationflags"] = 0x08000000
+
+    try:
+        proc = run(cmd, **kwargs)
+    except Exception as e:
+        raise StreamResolveError(f"yt-dlp を実行できません: {e}") from e
+
+    stdout = getattr(proc, "stdout", "") or ""
+    returncode = getattr(proc, "returncode", 1)
+    if returncode != 0 or not stdout.strip():
+        stderr = (getattr(proc, "stderr", "") or "").strip().splitlines()
+        detail = f": {stderr[-1]}" if stderr else ""
+        raise StreamResolveError(f"yt-dlp での取得に失敗しました{detail}")
+
+    try:
+        info = json.loads(stdout)
+    except Exception as e:
+        raise StreamResolveError(f"yt-dlp の出力を解釈できません: {e}") from e
+
+    return stream_info_from_info(info)
+
+
+def _set_prop(player, name: str, value) -> bool:
+    """mpv のプロパティを（使える方法で）設定する。失敗しても落とさない"""
+    try:
+        setter = getattr(player, "_set_property", None)
+        if callable(setter):
+            setter(name, value)
+        else:
+            player[name] = value
+        return True
+    except Exception:
+        try:
+            player.command("set", name, value)
+            return True
+        except Exception:
+            return False
+
+
+def apply_to_player(player, stream: StreamInfo, log=None) -> bool:
+    """StreamInfo を mpv に反映する（play() の前に呼ぶ）
+
+    * 音声が分離している場合は ``audio-files`` に音声 URL を入れる
+    * ``User-Agent`` / ``Referer`` は mpv の専用プロパティへ
+    * 残りのヘッダ（Cookie など）は ``http-header-fields`` へ
+
+    :return: ``audio-files`` の設定に成功したか
+    """
+    log = log or (lambda *_a, **_k: None)
+    headers = dict(stream.http_headers or {})
+
+    # 大文字小文字を無視して専用プロパティ行きのヘッダを取り出す
+    lowered = {str(k).lower(): k for k in headers}
+    user_agent = headers.pop(lowered["user-agent"], None) if "user-agent" in lowered else None
+    referer = headers.pop(lowered["referer"], None) if "referer" in lowered else None
+    cookie = headers.pop(lowered["cookie"], None) if "cookie" in lowered else None
+    if not cookie and stream.cookies:
+        cookie = stream.cookies
+    if cookie:
+        cookie = cookie_header_value(cookie)
+    if cookie:
+        headers["Cookie"] = cookie
+
+    if stream.audio_url:
+        ok = _set_prop(player, "audio-files", [stream.audio_url])
+        if not ok:
+            log(f"[stream] audio-files を設定できませんでした: {stream.audio_url[:80]}")
+    else:
+        ok = _set_prop(player, "audio-files", [])
+
+    _set_prop(player, "user-agent", user_agent or "")
+    _set_prop(player, "referrer", referer or "")
+
+    fields = [f"{k}: {v}" for k, v in headers.items() if v not in (None, "")]
+    _set_prop(player, "http-header-fields", fields if fields else [])
+    return ok
