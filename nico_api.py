@@ -460,8 +460,83 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         f.writelines(lines)
 
 
+# ---------------------------------------------------------------------------
+# シリーズ（前後の動画）
+# ---------------------------------------------------------------------------
+# 動画がどのシリーズに入っているかは、視聴ページの server-response には
+# 含まれない（$watchV4 の series は null）。ニコ動の視聴ページ自身も
+# watch/lazy という別 API を叩いて取得しているので、同じ手順を踏む。
+#   1. 視聴ページの $watchV4.data から lazy.authKey と client.watchTrackId を取る
+#   2. POST https://nvapi.nicovideo.jp/v4/watch/lazy/{動画ID}
+#   3. 応答 data.series = {id, title, description, thumbnailUrl,
+#                        video: {prev, next, first}}（各 * は動画か null）
+
+SERIES_LAZY_URL = "https://nvapi.nicovideo.jp/v4/watch/lazy/{video_id}"
+
+
+def _compact_series_video(v):
+    """watch/lazy の動画オブジェクトから、表示に必要な id と title だけ残す"""
+    if not isinstance(v, dict) or not v.get("id"):
+        return None
+    return {"id": str(v["id"]), "title": v.get("title", "")}
+
+
+def parse_series_from_lazy(lazy_response) -> dict:
+    """watch/lazy API の応答からシリーズ情報だけ取り出す。
+
+    lazy_response は {"meta":..., "data": {...}} でも、data の中身そのものでもよい。
+    シリーズ未所属（series が null）や想定外の形なら None を返す。
+    """
+    if not isinstance(lazy_response, dict):
+        return None
+    body = lazy_response.get("data")
+    if not isinstance(body, dict):
+        body = lazy_response
+    series = body.get("series")
+    if not isinstance(series, dict):
+        return None
+    video = series.get("video") or {}
+    return {
+        "id": series.get("id"),
+        "title": series.get("title") or "",
+        "prev": _compact_series_video(video.get("prev")),
+        "next": _compact_series_video(video.get("next")),
+    }
+
+
+def fetch_series_info(sess, video_id: str, action_track_id: str, key_token: str) -> dict:
+    """動画が属するシリーズ（シリーズ名・前の動画・次の動画）を取得する。
+
+    所属していない・取得できなかった場合は None。シリーズが取れなくても
+    動画の再生や概要表示は止めたくないので、例外は握りつぶす。
+    """
+    if not video_id or not action_track_id or not key_token:
+        return None
+    try:
+        res = sess.post(
+            SERIES_LAZY_URL.format(video_id=video_id),
+            json={
+                "actionTrackId": action_track_id,
+                "keyToken": key_token,
+                "noSideEffect": True,  # 視聴履歴や再生数を動かさない
+            },
+            headers={
+                "X-Frontend-Id": "6",
+                "X-Frontend-Version": "0",
+                "X-Request-With": "https://www.nicovideo.jp",
+                "Content-Type": "application/json",
+            },
+            timeout=10,
+        )
+        if res.status_code != 200:
+            return None
+        return parse_series_from_lazy(res.json())
+    except Exception:
+        return None
+
+
 def fetch_video_detail_and_comments(watch_url: str):
-    """動画の詳細情報（タイトル・概要・タグ・投稿者）とコメント一覧を取得する"""
+    """動画の詳細情報（タイトル・概要・タグ・投稿者・シリーズ）とコメント一覧を取得する"""
     sess = make_requests_session()
     res = sess.get(watch_url, timeout=15)
     res.raise_for_status()
@@ -506,6 +581,14 @@ def fetch_video_detail_and_comments(watch_url: str):
             "name": owner_name or "投稿者不明",
         },
     }
+
+    # シリーズ（前後の動画）。取れなくても詳細表示は続ける
+    detail["series"] = fetch_series_info(
+        sess,
+        detail["id"],
+        str((w4.get("client") or {}).get("watchTrackId") or ""),
+        str((w4.get("lazy") or {}).get("authKey") or ""),
+    )
 
     nv = w4["comment"]["nvComment"]
     c_res = sess.post(

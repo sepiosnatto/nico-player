@@ -431,6 +431,36 @@ class SidePanelWidget(QWidget):
         self.desc_browser.anchorClicked.connect(self._on_desc_link_clicked)
         i_lay.addWidget(self.desc_browser, 1)
 
+        # シリーズ（前後の動画）。概要本文の下・タグの上に置き、
+        # シリーズに属する動画のときだけ表示する
+        self.series_prev_id = ""
+        self.series_next_id = ""
+        self.series_box = QWidget()
+        s_lay = QVBoxLayout(self.series_box)
+        s_lay.setContentsMargins(0, 0, 0, 0)
+        s_lay.setSpacing(4)
+
+        self.series_title_lbl = QLabel("")
+        self.series_title_lbl.setWordWrap(True)
+        self.series_title_lbl.setStyleSheet("font-size: 12px; font-weight: bold;")
+        s_lay.addWidget(self.series_title_lbl)
+
+        s_row = QHBoxLayout()
+        s_row.setSpacing(4)
+        self.series_prev_btn = QPushButton("⏮ 前の動画")
+        self.series_next_btn = QPushButton("⏭ 次の動画")
+        for b in (self.series_prev_btn, self.series_next_btn):
+            b.setFixedHeight(24)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setStyleSheet("font-size: 11px; padding: 2px 6px;")
+            s_row.addWidget(b)
+        self.series_prev_btn.clicked.connect(lambda: self._play_series_video("prev"))
+        self.series_next_btn.clicked.connect(lambda: self._play_series_video("next"))
+        s_lay.addLayout(s_row)
+
+        self.series_box.setVisible(False)
+        i_lay.addWidget(self.series_box)
+
         i_lay.addWidget(QLabel("🏷 タグ（クリックで検索）"))
         self.tag_scroll = QScrollArea()
         self.tag_scroll.setWidgetResizable(True)
@@ -534,6 +564,8 @@ class SidePanelWidget(QWidget):
         self._last_desc_html = "".join(out_parts)
         self.desc_browser.setHtml(self._last_desc_html)
 
+        self.set_series_info(detail.get("series"))
+
         while self.tag_grid.count():
             child = self.tag_grid.takeAt(0)
             if child.widget():
@@ -545,6 +577,51 @@ class SidePanelWidget(QWidget):
             btn.setStyleSheet("padding: 2px 6px; font-size: 11px;")
             btn.clicked.connect(lambda checked=False, t=tag: self.run_tag_search(t))
             self.tag_grid.addWidget(btn, idx // 2, idx % 2)
+
+    def set_series_info(self, series):
+        """概要タブのシリーズ表示を更新する。
+
+        series が None（シリーズ未所属）のときはまるごと非表示。
+        前の動画／次の動画がない側はボタンを無効化し、理由をツールチップで出す。
+        """
+        prev = (series or {}).get("prev")
+        nxt = (series or {}).get("next")
+        if not series:
+            self.series_prev_id = ""
+            self.series_next_id = ""
+            self.series_box.setVisible(False)
+            return
+
+        title = series.get("title") or "シリーズ"
+        self.series_title_lbl.setText(f"📚 {title}")
+        self.series_title_lbl.setToolTip(
+            f"シリーズ: {title}" + (f"（ID: {series['id']}）" if series.get("id") else "")
+        )
+
+        self.series_prev_id = (prev or {}).get("id", "") or ""
+        self.series_next_id = (nxt or {}).get("id", "") or ""
+
+        if prev:
+            self.series_prev_btn.setEnabled(True)
+            self.series_prev_btn.setToolTip(f"前の動画: {prev.get('title', '')}\n{prev.get('id', '')}")
+        else:
+            self.series_prev_btn.setEnabled(False)
+            self.series_prev_btn.setToolTip("このシリーズの最初の動画です")
+
+        if nxt:
+            self.series_next_btn.setEnabled(True)
+            self.series_next_btn.setToolTip(f"次の動画: {nxt.get('title', '')}\n{nxt.get('id', '')}")
+        else:
+            self.series_next_btn.setEnabled(False)
+            self.series_next_btn.setToolTip("このシリーズの最後の動画です")
+
+        self.series_box.setVisible(True)
+
+    def _play_series_video(self, which: str):
+        """シリーズの前／次の動画を、一覧クリックと同じ経路で再生する"""
+        vid = self.series_prev_id if which == "prev" else self.series_next_id
+        if vid:
+            self.play_requested.emit(vid)
 
     def _on_desc_link_clicked(self, qurl):
         s = qurl.toString()
