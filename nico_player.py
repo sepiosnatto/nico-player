@@ -442,6 +442,9 @@ class NicoPlayerWindow(QMainWindow):
 
         self.seek_slider = QSlider(Qt.Horizontal)
         self.seek_slider.setRange(0, 1000)
+        # ウィンドウを狭くしてもシークバーが潰れないように下限を設ける
+        # （これ以上はウィンドウ自体が縮まない）
+        self.seek_slider.setMinimumWidth(80)
         self.seek_slider.sliderPressed.connect(self.on_seek_start)
         self.seek_slider.sliderReleased.connect(self.on_seek_end)
 
