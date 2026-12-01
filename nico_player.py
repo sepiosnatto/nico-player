@@ -349,7 +349,7 @@ class SettingsDialog(QDialog):
         info_box = QGroupBox("アプリ情報")
         info_lay = QVBoxLayout(info_box)
         info_lay.setSpacing(6)
-        self.version_lbl = QLabel(f"バージョン: v{nico_api.APP_VERSION}")
+        self.version_lbl = QLabel(f"バージョン: v{nico_api.CURRENT_VERSION}")
         self.version_lbl.setStyleSheet("font-weight: bold; font-size: 13px;")
         info_lay.addWidget(self.version_lbl)
 
@@ -405,7 +405,7 @@ class SettingsDialog(QDialog):
         self.ontop_chk.setChecked(bool(getattr(self.host, "_on_top", False)))
         self.ontop_chk.blockSignals(False)
         try:
-            self.version_lbl.setText(f"バージョン: v{nico_api.APP_VERSION}")
+            self.version_lbl.setText(f"バージョン: v{nico_api.CURRENT_VERSION}")
             self.auto_update_chk.blockSignals(True)
             self.auto_update_chk.setChecked(
                 bool(self.host.config.get("check_updates_on_startup", True))
@@ -886,15 +886,15 @@ class NicoPlayerWindow(QMainWindow):
             return
 
         latest = (release or {}).get("version") or (release or {}).get("tag_name") or ""
-        if release and nico_api.is_newer_version(latest, nico_api.APP_VERSION):
-            _log(f"[update] 新しいバージョン: v{latest} (現在 v{nico_api.APP_VERSION})")
+        if release and nico_api.is_newer_version(latest, nico_api.CURRENT_VERSION):
+            _log(f"[update] 新しいバージョン: v{latest} (現在 v{nico_api.CURRENT_VERSION})")
             if self.settings_dlg is not None:
                 self.settings_dlg.show_update_result(True, f"新しいバージョン v{latest} があるよ")
             # 勝手にダウンロードはせず、必ず「今すぐ更新 / あとで」を選んでもらう
             self.show_update_dialog(release)
             return
 
-        msg = f"最新版です（v{nico_api.APP_VERSION}）。"
+        msg = f"最新版です（v{nico_api.CURRENT_VERSION}）。"
         if self.settings_dlg is not None:
             self.settings_dlg.show_update_result(True, msg)
         if manual:
@@ -915,7 +915,7 @@ class NicoPlayerWindow(QMainWindow):
         head = QLabel(f"新しいバージョン v{latest} が出ています！")
         head.setStyleSheet("font-size: 15px; font-weight: bold;")
         lay.addWidget(head)
-        lay.addWidget(QLabel(f"いま: v{nico_api.APP_VERSION}  →  最新: v{latest}"))
+        lay.addWidget(QLabel(f"いま: v{nico_api.CURRENT_VERSION}  →  最新: v{latest}"))
 
         notes = QTextBrowser(dlg)
         notes.setPlainText(release.get("body") or "（リリースノートはありません）")

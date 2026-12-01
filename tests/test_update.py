@@ -75,6 +75,28 @@ class VersionTest(unittest.TestCase):
         self.assertEqual(len(parts), 3)
         self.assertTrue(all(p.isdigit() for p in parts))
 
+    def test_load_installed_version(self):
+        tmp = tempfile.mkdtemp(prefix="nico_ver_")
+        try:
+            path = os.path.join(tmp, "installed_version.txt")
+            with mock.patch("nico_api.INSTALLED_VERSION_PATH", path):
+                # ファイルが無ければソースの APP_VERSION
+                self.assertEqual(nico_api.load_installed_version("1.0.0"), "1.0.0")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("1.0.3\n")
+                self.assertEqual(nico_api.load_installed_version("1.0.0"), "1.0.3")
+                # 古い・おかしな値は無視する
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("1.0.0")
+                self.assertEqual(nico_api.load_installed_version("1.0.2"), "1.0.2")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("not-a-version")
+                self.assertEqual(nico_api.load_installed_version("1.0.2"), "1.0.2")
+        finally:
+            import shutil
+
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 class FetchLatestReleaseTest(unittest.TestCase):
     def test_picks_windows_zip_asset(self):
@@ -277,6 +299,21 @@ class ScriptTest(unittest.TestCase):
         self.assertIn("nico_player.exe.old-update", code)
         self.assertIn("Restore-Backup", code)
         self.assertIn("Remove-Item -LiteralPath $WorkDir", code)
+        self.assertIn("$NewVersion    = $null", code)
+
+    def test_script_records_new_version(self):
+        src = os.path.join(self.tmp, "pkg", "nico_player")
+        os.makedirs(src)
+        script = nico_updater.build_update_script(
+            os.path.join(self.tmp, "target"), src, 77,
+            work_dir=os.path.join(self.tmp, "w"), log_path=os.path.join(self.tmp, "log.txt"),
+            version="1.2.3",
+        )
+        with open(script, "r", encoding="utf-8-sig") as f:
+            code = f.read()
+        self.assertIn("$NewVersion    = '1.2.3'", code)
+        self.assertIn("installed_version.txt", code)
+        self.assertIn("Set-Content -LiteralPath", code)
         # UTF-8 BOM 付き（PS 5.1 で日本語が化けない）
         with open(script, "rb") as f:
             self.assertTrue(f.read(3) == b"\xef\xbb\xbf")

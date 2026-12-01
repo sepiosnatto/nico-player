@@ -237,11 +237,12 @@ def _find_powershell() -> str:
 
 
 def build_update_script(target_dir: str, package_root: str, pid: int,
-                        work_dir=None, log_path=None) -> str:
+                        work_dir=None, log_path=None, version: str = "") -> str:
     """フォルダを差し替えて新しい exe を起動する PowerShell スクリプトを書き出す
 
     日本語を含むフォルダ名でも文字化けしないよう、スクリプトは UTF-8 (BOM 付き)で
-    保存し、`powershell -File` から実行する。
+    保存し、`powershell -File` から実行する。version を渡すと、更新成功後に
+    installed_version.txt へその版を書き残す（次回起動時のバージョン表示用）。
     """
     target_dir = os.path.abspath(target_dir)
     package_root = os.path.abspath(package_root)
@@ -252,6 +253,7 @@ def build_update_script(target_dir: str, package_root: str, pid: int,
     preserve_files = ", ".join(_ps_quote(f) for f in PRESERVE_FILES)
     preserve_dirs = ", ".join(_ps_quote(os.path.join(target_dir, d)) for d in PRESERVE_DIRS)
     work_dir_line = _ps_quote(work_dir) if work_dir else "$null"
+    version_line = _ps_quote(version) if version else "$null"
 
     script = f"""# nico-player 自動アップデート用ヘルパー（アプリが自動生成）
 # 本体の終了を待ってから、展開済みの新しいファイルでフォルダを差し替え、
@@ -263,6 +265,7 @@ $WorkDir       = {work_dir_line}
 $AppPid        = {int(pid)}
 $LogPath       = {_ps_quote(log_path)}
 $ExeName       = {_ps_quote(APP_EXE_NAME)}
+$NewVersion    = {version_line}
 $PreserveFiles = @({preserve_files})
 $PreserveDirs  = @({preserve_dirs})
 $BackupDir     = Join-Path $TargetDir '_internal.old-update'
@@ -370,6 +373,14 @@ try {{
     if (Test-Path -LiteralPath $exeBackup) {{
         Remove-Item -LiteralPath $exeBackup -Force -ErrorAction SilentlyContinue
     }}
+    if ($NewVersion) {{
+        try {{
+            Set-Content -LiteralPath (Join-Path $TargetDir 'installed_version.txt') -Value $NewVersion -Encoding ASCII
+            Write-Log "wrote installed_version.txt ($NewVersion)"
+        }} catch {{
+            Write-Log "version file failed: $($_.Exception.Message)"
+        }}
+    }}
     Write-Log 'update completed'
     Start-App
 }} catch {{
@@ -420,7 +431,8 @@ def apply_update(release: dict, progress=None, cancel=None) -> dict:
     info = prepare_update(release, progress=progress, cancel=cancel)
     try:
         script = build_update_script(
-            info["target_dir"], info["package_root"], info["pid"], work_dir=info["work_dir"]
+            info["target_dir"], info["package_root"], info["pid"],
+            work_dir=info["work_dir"], version=str(release.get("version") or ""),
         )
         proc = launch_update_helper(script)
     except Exception:

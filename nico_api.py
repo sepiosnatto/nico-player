@@ -110,6 +110,32 @@ def is_newer_version(latest, current) -> bool:
     return lv > cv
 
 
+# 自動更新のヘルパーが更新後に書き残す「いま入っている版」ファイル
+INSTALLED_VERSION_PATH = os.path.join(BASE_DIR, "installed_version.txt")
+
+
+def load_installed_version(base: str = "") -> str:
+    """実際に入っているバージョンを返す
+
+    自動更新のヘルパーは、更新に成功すると installed_version.txt に新しい
+    バージョンを書き残す。CI がタグから APP_VERSION を焼き込めていない
+    ビルドでも、更新後の版を正しく認識できるように、ファイルの版が
+    ソースの APP_VERSION より新しければそちらを使う。
+    """
+    base = base or APP_VERSION
+    try:
+        with open(INSTALLED_VERSION_PATH, "r", encoding="utf-8") as f:
+            v = f.read().strip()
+    except OSError:
+        return base
+    if re.fullmatch(r"\d+(?:\.\d+)*", v) and is_newer_version(v, base):
+        return v
+    return base
+
+
+CURRENT_VERSION = load_installed_version()
+
+
 def _github_token() -> str:
     """リリース確認に使う任意のアクセストークン（非公開リポジトリ用）
 

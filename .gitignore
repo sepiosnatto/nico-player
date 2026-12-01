@@ -10,3 +10,4 @@ _danmaku_temp.ass
 build/
 dist/
 *.spec
+installed_version.txt
