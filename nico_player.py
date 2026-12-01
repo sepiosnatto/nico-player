@@ -360,6 +360,13 @@ class NicoPlayerWindow(QMainWindow):
     # ⚙ 設定の「再生（GPU）」で選べる映像出力方式（nico_config.json の vo_mode）
     VO_MODES = nico_vo.VO_MODES
     VO_DEFAULT = nico_vo.VO_DEFAULT
+    # 低 fps 動画（1fps の静止画系など）の弾幕対策。
+    # mpv は映像フレームが更新されたときだけ字幕（ASS 弾幕）を描き直すため、
+    # 1fps の動画では弾幕まで 1秒1コマになってカクカクに見える。
+    # 低 fps の動画だけ vf=fps=N で映像フレームを複製し、描き直しの回数を増やす。
+    LOW_FPS_THRESHOLD = 20.0   # これ未満を「低 fps 動画」とみなす
+    LOW_FPS_BOOST = 60         # 弾幕用の出力 fps（1fps の 60倍滑らか）
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("ニコ動 ASS弾幕プレイヤー（統合版）")
@@ -412,6 +419,9 @@ class NicoPlayerWindow(QMainWindow):
         self._mpv_prop_errors = {}
         self._diag_token = 0
         self._diag_printed_token = 0
+        # 低 fps 動画の弾幕対策: この動画用に vf=fps=N を付けたか／遅延チェック用トークン
+        self._low_fps_boosted = False
+        self._low_fps_token = 0
         self.config = nico_api.load_config()
         # 実際に要求するデコーダ（設定画面で変更できる。既定は auto）
         self.hwdec_mode = self._load_hwdec_mode()
@@ -1343,6 +1353,8 @@ class NicoPlayerWindow(QMainWindow):
             return
         self.url_input.setText(url)
         self.current_url = url
+        # 前の動画で低 fps 用に付けた vf=fps=N を外す
+        self._reset_low_fps_boost()
         # 準備中の「一括読込再生」があれば、その結果はもう古いので捨てる
         self._cache_token += 1
         # 新規読込時はフリーズ監視の基準をリセット
@@ -1383,6 +1395,101 @@ class NicoPlayerWindow(QMainWindow):
         if not text:
             return
         print(f"[mpv:{level}] {component}: {text}", flush=True)
+
+    # --- 低 fps 動画の弾幕対策（vf=fps=N） -----------------------------
+    def _set_player_vf(self, value) -> bool:
+        """mpv の vf を安全に書き換える（"" でフィルタ解除）
+
+        再生中の vf 変更はフィルタをつなぎ直す。失敗しても再生は止めず、
+        理由をログに残して False を返す。
+        """
+        try:
+            setter = getattr(self.player, "_set_property", None)
+            if callable(setter):
+                setter("vf", value)
+            else:
+                self.player["vf"] = value
+            return True
+        except Exception as e:
+            # python-mpv 以外の実装向け: コマンドでも試す（空ならフィルタ解除）
+            try:
+                if value:
+                    self.player.command("vf", "set", value)
+                else:
+                    self.player.command("vf", "clr")
+                return True
+            except Exception:
+                print(f"[mpv:fps] vf={value!r} を設定できませんでした: {e}", flush=True)
+                return False
+
+    def _source_fps(self, diag: dict = None):
+        """動画そのものの fps を返す（読めなければ None）
+
+        estimated-vf-fps は vf 適用後の推定値なので、判定はコンテナが
+        宣言する元の fps（container-fps）を優先する。
+        """
+        for name in ("container-fps", "estimated-vf-fps"):
+            try:
+                fps = float(self._mpv_prop(name))
+            except (TypeError, ValueError):
+                continue
+            if fps > 0:
+                return fps
+        try:
+            fps = float((diag or {}).get("fps"))
+        except (TypeError, ValueError):
+            return None
+        return fps if fps > 0 else None
+
+    def _apply_low_fps_boost(self, fps) -> bool:
+        """低 fps 動画なら vf=fps=N を付ける（付けたら True）
+
+        通常の 24〜60fps 動画では vf に一切触らない（ゼロコピーの GPU
+        デコードをそのまま活かす）。同じ動画に二重適用もしない。
+        """
+        try:
+            fps_val = float(fps)
+        except (TypeError, ValueError):
+            return False
+        if not (0.0 < fps_val < self.LOW_FPS_THRESHOLD):
+            return False
+        if getattr(self, "_low_fps_boosted", False):
+            return False
+        vf = f"fps={self.LOW_FPS_BOOST}"
+        if not self._set_player_vf(vf):
+            return False
+        self._low_fps_boosted = True
+        print(f"[mpv:fps] 低fps動画 ({fps_val:.2f}fps) のため弾幕向けに vf={vf} を適用",
+              flush=True)
+        return True
+
+    def _run_low_fps_check(self, token=None) -> bool:
+        """再生開始後に fps を確かめ、低 fps 動画なら vf を適用する
+
+        何度呼んでも安全（適用済み・通常 fps・古い動画向けの呼び出しは False）。
+        """
+        if token is not None and token != self._low_fps_token:
+            return False
+        if getattr(self, "_low_fps_boosted", False):
+            return False
+        try:
+            diag = self.collect_playback_diag()
+        except Exception:
+            diag = {}
+        return self._apply_low_fps_boost(self._source_fps(diag))
+
+    def _reset_low_fps_boost(self):
+        """新しい動画を読み込むときに、前の動画で付けた fps フィルタを外す
+
+        付けた覚えが無いときは vf に触らない（通常の動画では何もしない）。
+        遅延チェックのトークンも進めて、前の動画向けのタイマーを無効にする。
+        """
+        self._low_fps_token += 1
+        if not getattr(self, "_low_fps_boosted", False):
+            return
+        self._low_fps_boosted = False
+        if self._set_player_vf(""):
+            print("[mpv:fps] 次の動画のため vf（低fps動画用の fps）を解除", flush=True)
 
     # --- GPU（hwdec）の選択 -------------------------------------------
     def _load_hwdec_mode(self) -> str:
@@ -1612,6 +1719,14 @@ class NicoPlayerWindow(QMainWindow):
         QTimer.singleShot(2000, lambda: self._run_playback_diag(token, False))
         QTimer.singleShot(5000, lambda: self._run_playback_diag(token, True))
         QTimer.singleShot(9000, lambda: self._run_playback_diag(token, True, True))
+        # 低 fps 動画（1fps の静止画系など）の弾幕対策。fps は file-loaded
+        # 直後だとまだ空のことがあるので、数回に分けて確かめる（適用は1回だけ）
+        self._low_fps_token += 1
+        low_fps_token = self._low_fps_token
+        for delay in (500, 2000, 5000):
+            QTimer.singleShot(
+                delay, lambda t=low_fps_token: self._run_low_fps_check(t)
+            )
 
     def _run_playback_diag(self, token: int, final: bool, last: bool = False):
         if token != self._diag_token or token == self._diag_printed_token:
@@ -2095,6 +2210,8 @@ class NicoPlayerWindow(QMainWindow):
             pass
         self.player["sub-files"] = [self._play_ass_path]
         self.player.sub_visibility = self.danmaku_btn.isChecked()
+        # 新しく開く動画なので、前の動画の低 fps 用 vf を外してから再生する
+        self._reset_low_fps_boost()
         self._playing_local = True
         self.player.play(local_path)
         self.player.pause = False
