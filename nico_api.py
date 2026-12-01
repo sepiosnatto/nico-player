@@ -30,6 +30,20 @@ def save_config(cfg: dict):
     except Exception:
         pass
 
+
+# ---------------------------------------------------------------------------
+# バージョン情報とアプリ内アップデート（GitHub Releases）
+# ---------------------------------------------------------------------------
+
+# アプリのバージョン。リリースビルドでは release.yml がタグ（v1.2.3）から
+# この行を書き換えてからビルドする。
+APP_VERSION = "1.0.0"
+
+GITHUB_REPO = "sepiosnatto/nico-player"
+RELEASES_LATEST_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
+UPDATE_ASSET_SUFFIX = ".zip"
+
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 
 NICO_COLORS = {
@@ -52,6 +66,130 @@ def normalize_url(text: str) -> str:
 def extract_video_id(text: str) -> str:
     m = re.search(r"((?:sm|nm|so)\d+)", text)
     return m.group(1) if m else ""
+
+
+class UpdateCheckError(Exception):
+    """更新チェックに失敗した理由（画面にそのまま出せる日本語メッセージ付き）"""
+
+    def __init__(self, message: str, status_code=None):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+def _parse_version(text) -> tuple:
+    """'v1.0.1' / '1.0.1' / 'v1.0.1-beta.2' のような文字列を比較用タプルにする
+
+    先頭の v は無視し、数字の並びだけを見る（'v1.0.1' -> (1, 0, 1)）。
+    '1.0.0-beta.2' のようなプレリリース表記は '-' 以降を捨てて比較する。
+    """
+    if text is None:
+        return ()
+    s = str(text).strip()
+    if s[:1] in ("v", "V"):
+        s = s[1:]
+    s = re.split(r"[-+]", s, maxsplit=1)[0]
+    parts = []
+    for p in s.split("."):
+        m = re.match(r"\d+", p.strip())
+        if not m:
+            break
+        parts.append(int(m.group(0)))
+    return tuple(parts)
+
+
+def is_newer_version(latest, current) -> bool:
+    """latest が current より新しいか（'v1.0.1' > '1.0.0' を正しく判定）"""
+    lv = _parse_version(latest)
+    cv = _parse_version(current)
+    if not lv or not cv:
+        return False
+    n = max(len(lv), len(cv))
+    lv = lv + (0,) * (n - len(lv))
+    cv = cv + (0,) * (n - len(cv))
+    return lv > cv
+
+
+def _github_token() -> str:
+    """リリース確認に使う任意のアクセストークン（非公開リポジトリ用）
+
+    環境変数 NICO_PLAYER_GITHUB_TOKEN があれば使う。無ければ未認証で
+    問い合わせる（公開リポジトリならそのままでよい）。
+    """
+    return (os.environ.get("NICO_PLAYER_GITHUB_TOKEN") or "").strip()
+
+
+def fetch_latest_release(timeout: int = 10) -> dict:
+    """GitHub Releases の最新版を取得する
+
+    戻り値の例:
+        {"tag_name": "v1.0.1", "version": "1.0.1", "name": ..., "body": ...,
+         "html_url": ..., "published_at": ..., "zip_name": ...,
+         "zip_url": ..., "zip_size": 12345678}
+
+    リリースが無い（404）・通信できない・応答がおかしいときは
+    UpdateCheckError を投げる。メッセージはそのまま画面に出せる。
+    """
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "nico-player"}
+    token = _github_token()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        res = requests.get(RELEASES_LATEST_URL, headers=headers, timeout=timeout)
+    except requests.RequestException:
+        raise UpdateCheckError(
+            "GitHub に接続できませんでした。インターネット接続を確認して、もう一度試してね。"
+        )
+
+    if res.status_code == 404:
+        raise UpdateCheckError(
+            "まだ公開中のリリースがありません（準備中または非公開）。", 404
+        )
+    if res.status_code in (401, 403):
+        raise UpdateCheckError(
+            "GitHub のリリース情報にアクセスできませんでした（認証が必要か、回数制限に達した可能性）。",
+            res.status_code,
+        )
+    if res.status_code != 200:
+        raise UpdateCheckError(
+            f"GitHub からリリース情報を取得できませんでした（HTTP {res.status_code}）。",
+            res.status_code,
+        )
+
+    try:
+        data = res.json()
+    except ValueError:
+        raise UpdateCheckError("GitHub の応答を読み取れませんでした。")
+    if not isinstance(data, dict) or not data.get("tag_name"):
+        raise UpdateCheckError("GitHub の応答にリリース情報が入っていませんでした。")
+
+    tag = str(data.get("tag_name") or "").strip()
+    zip_name, zip_url, zip_size = "", "", 0
+    for asset in data.get("assets") or []:
+        name = str(asset.get("name") or "")
+        url = asset.get("browser_download_url") or ""
+        if not name.lower().endswith(UPDATE_ASSET_SUFFIX) or not url:
+            continue
+        # Windows 版の zip を優先し、無ければ最初の zip を使う
+        if not zip_url or "windows" in name.lower():
+            zip_name, zip_url = name, url
+            try:
+                zip_size = int(asset.get("size") or 0)
+            except (TypeError, ValueError):
+                zip_size = 0
+
+    return {
+        "tag_name": tag,
+        "version": tag[1:] if tag[:1] in ("v", "V") else tag,
+        "name": data.get("name") or tag,
+        "body": data.get("body") or "",
+        "html_url": data.get("html_url") or RELEASES_PAGE_URL,
+        "published_at": data.get("published_at") or "",
+        "zip_name": zip_name,
+        "zip_url": zip_url,
+        "zip_size": zip_size,
+    }
 
 
 def save_netscape_cookies(cookies: list, path: str = COOKIES_TXT_PATH):
