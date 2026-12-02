@@ -2,6 +2,12 @@ name: Build Windows package
 
 # v* タグを push すると GitHub Releases に zip を添付します。
 # 手動実行（workflow_dispatch）ではビルドして Artifact に保存するだけです。
+#
+# 添付する zip は2つ:
+#   nico_player-windows-x64.zip … 全部入り（初回インストール用。土台が変わったときの更新にも使う）
+#   nico_player-update.zip      … アプリ本体とガイドだけの軽量更新用（アプリ内アップデートが使う）
+# リリース本文の <!-- runtime-compat: N --> が、その版の「土台世代」です。
+# runtime_compat.txt を上げたときだけ N を増やしてください（増やすとアプリはフル版を選びます）。
 on:
   push:
     tags:
@@ -18,6 +24,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Read runtime compat
+        id: runtime_compat
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path "runtime_compat.txt")) { throw "runtime_compat.txt がありません" }
+          $value = (Get-Content "runtime_compat.txt" -Raw).Trim()
+          if ($value -notmatch '^[A-Za-z0-9._-]{1,64}$') { throw "runtime_compat.txt の値が不正です: $value" }
+          Write-Host "runtime-compat: $value"
+          "value=$value" >> $env:GITHUB_OUTPUT
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -126,38 +143,79 @@ jobs:
           $sizeMb = [math]::Round((Get-Item $dllRoot).Length / 1048576, 1)
           Write-Host "libmpv-2.dll: $sizeMb MB"
 
+          # アプリ本体と一緒に配布する文書類
           Copy-Item "使い方ガイド.md" $dist -Force
           Copy-Item "README.md" $dist -Force
           Copy-Item "LICENSE" $dist -Force
           Copy-Item "THIRD_PARTY_NOTICES.md" $dist -Force
           Copy-Item "images" $dist -Recurse -Force
+          Copy-Item "runtime_compat.txt" $dist -Force
           if (Test-Path ".\licenses") { Copy-Item ".\licenses" $dist -Recurse -Force }
 
+          # 1) 全部入り（初回インストール・土台が変わったとき用）
           Compress-Archive -Path $dist -DestinationPath "nico_player-windows-x64.zip" -Force
           $sizeMb = [math]::Round((Get-Item "nico_player-windows-x64.zip").Length / 1048576, 1)
-          Write-Host "zip: $sizeMb MB"
+          Write-Host "full zip: $sizeMb MB"
+
+          # 2) 軽量更新用（アプリ内アップデートが使う。_internal や libmpv-2.dll は入れない）
+          $updateStage = ".build_update\nico_player"
+          if (Test-Path ".build_update") { Remove-Item ".build_update" -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $updateStage | Out-Null
+          $updateFiles = @(
+            "nico_player.exe",
+            "使い方ガイド.md",
+            "README.md",
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.md",
+            "runtime_compat.txt"
+          )
+          foreach ($f in $updateFiles) {
+            if (-not (Test-Path (Join-Path $dist $f))) { throw "dist に $f がありません" }
+            Copy-Item (Join-Path $dist $f) $updateStage -Force
+          }
+          if (-not (Test-Path (Join-Path $dist "images"))) { throw "dist に images がありません" }
+          Copy-Item (Join-Path $dist "images") $updateStage -Recurse -Force
+
+          Compress-Archive -Path $updateStage -DestinationPath "nico_player-update.zip" -Force
+          $sizeMb = [math]::Round((Get-Item "nico_player-update.zip").Length / 1048576, 1)
+          Write-Host "update zip: $sizeMb MB"
 
           # zip を解凍して中身を確認（実際に使う手順と同じ）
           Expand-Archive -Path "nico_player-windows-x64.zip" -DestinationPath ".\.verify" -Force
-          foreach ($need in @("nico_player.exe", "libmpv-2.dll", "使い方ガイド.md", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
+          foreach ($need in @("nico_player.exe", "libmpv-2.dll", "使い方ガイド.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "runtime_compat.txt")) {
             if (-not (Test-Path (Join-Path ".\.verify\nico_player" $need))) { throw "zip に $need が入っていません" }
           }
           if (-not (Test-Path ".\.verify\nico_player\_internal")) { throw "zip に _internal が入っていません" }
           Write-Host "verified top-level entries: $((Get-ChildItem ".\.verify\nico_player" | Measure-Object).Count)"
           Remove-Item ".\.verify" -Recurse -Force
 
+          Expand-Archive -Path "nico_player-update.zip" -DestinationPath ".\.verify-update" -Force
+          $updateRoot = ".\.verify-update\nico_player"
+          if (-not (Test-Path $updateRoot)) { throw "軽量更新 zip のトップが nico_player になっていません" }
+          foreach ($need in $updateFiles + @("images\main_window.png")) {
+            if (-not (Test-Path (Join-Path $updateRoot $need))) { throw "軽量更新 zip に $need が入っていません" }
+          }
+          if (Test-Path (Join-Path $updateRoot "_internal")) { throw "軽量更新 zip に _internal が入っています" }
+          if (Test-Path (Join-Path $updateRoot "libmpv-2.dll")) { throw "軽量更新 zip に libmpv-2.dll が入っています" }
+          Write-Host "verified update entries: $((Get-ChildItem $updateRoot | Measure-Object).Count)"
+          Remove-Item ".\.verify-update" -Recurse -Force
+
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: nico_player-windows-x64
-          path: nico_player-windows-x64.zip
+          path: |
+            nico_player-windows-x64.zip
+            nico_player-update.zip
           retention-days: 14
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
-          files: nico_player-windows-x64.zip
+          files: |
+            nico_player-windows-x64.zip
+            nico_player-update.zip
           body: |
             ## nico-player ${{ github.ref_name }}
 
@@ -166,10 +224,13 @@ jobs:
 
             ### ダウンロードと起動
 
-            1. 下の `nico_player-windows-x64.zip` をダウンロード
+            1. 下の `nico_player-windows-x64.zip` をダウンロード（はじめての人・全部入り）
             2. 解凍してできた `nico_player` フォルダを好きな場所に置く（**exe だけを移動しない**）
             3. `nico_player.exe` をダブルクリック
             4. 初回に「Windows によって PC が保護されました」と出たら「詳細情報」→「実行」
+
+            すでに使っている人は、アプリの「アップデートがあります」から更新できます
+            （通常は軽量な `nico_player-update.zip` だけをダウンロードします）。
 
             詳しい操作は、同梱の `使い方ガイド.md` を読んでください。
 
@@ -179,4 +240,6 @@ jobs:
             - ニコニコ動画側の仕様変更で動かなくなることがあります。
             - 動画の保存は私的利用の範囲で、各自の責任で行ってください。
             - 本体は MIT License。同梱ライブラリはそれぞれのライセンスに従います（`THIRD_PARTY_NOTICES.md` / `licenses/`）。
+
+            <!-- runtime-compat: ${{ steps.runtime_compat.outputs.value }} -->
 
