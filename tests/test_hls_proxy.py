@@ -1068,6 +1068,25 @@ class ConcatStreamTest(unittest.TestCase):
             # 非 seekable として扱わせるため Accept-Ranges は付けない
             self.assertIsNone(response.headers.get("Accept-Ranges"))
 
+    def test_start_parameter_slices_from_segment(self):
+        # ?start=<秒> は、その位置を含むセグメントから連結し直す
+        # （init の尺パッチは全体の尺のまま。位置合わせは tfdt と
+        # プレイヤー側の開始位置指定が担う）
+        patched = nico_hls_proxy._patch_init_durations(self.init, 18.0)
+        cases = [
+            ("?start=0", self.expected),
+            ("?start=6", patched + b"".join(self.plains[1:])),
+            ("?start=7.5", patched + b"".join(self.plains[1:])),
+            ("?start=12", patched + self.plains[2]),
+            ("?start=999", patched + self.plains[2]),
+            ("?start=abc", self.expected),
+        ]
+        for query, want in cases:
+            with self.subTest(query=query):
+                status, _, body = self._get(self.local.video_stream_url + query)
+                self.assertEqual(status, 200)
+                self.assertEqual(body, want)
+
     def test_open_ended_range_from_zero_streams_as_200(self):
         # プレイヤーの初回オープン（Range: bytes=0-）に 206 で応えると
         # seekable と判断されて全フラグメントの走査が始まってしまう。

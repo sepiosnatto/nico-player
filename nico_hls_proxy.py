@@ -306,7 +306,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if track == "audio" and not stream.audio_url:
                 self._send_text(404, "no such track")
                 return
-            proxy.serve_concat(stream, track, self, head=head)
+            # ?start=<秒>: その位置を含むセグメントから連結し直す
+            # （非 seekable なストリームでの遠距離シークをアプリ側で
+            # 実現するための指定。位置合わせはセグメント内の tfdt と
+            # プレイヤーの開始位置指定が担う）
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(self.path).query)
+            start_sec = 0.0
+            try:
+                start_sec = max(0.0, float((query.get("start") or ["0"])[0]))
+            except (TypeError, ValueError):
+                start_sec = 0.0
+            proxy.serve_concat(stream, track, self, head=head,
+                               start_sec=start_sec)
             return
         if len(parts) == 4 and parts[0] == "s" and parts[2] == "r":
             stream = proxy.get_stream(parts[1])
@@ -1843,32 +1855,56 @@ class HlsProxy:
             url = next_url
         return False
 
-    def _concat_reader(self, stream: _Stream, track: str) -> Optional[_ConcatReader]:
+    @staticmethod
+    def _start_index(catalog: dict, start_sec: float) -> int:
+        """開始秒を含むセグメントの位置（0始まり）を目録から求める"""
+        segments = catalog.get("segments") or []
+        durations = catalog.get("durations") or []
+        if not segments or len(durations) != len(segments) or start_sec <= 0:
+            return 0
+        elapsed = 0.0
+        for i, span in enumerate(durations):
+            span = float(span or 0.0)
+            if start_sec < elapsed + span - 1e-6:
+                return i
+            elapsed += span
+        return len(segments) - 1
+
+    def _concat_reader(self, stream: _Stream, track: str,
+                       start_sec: float = 0.0) -> Optional[_ConcatReader]:
         with stream.lock:
-            reader = stream.concat_readers.get(track)
             catalog = stream.catalogs.get(track)
-        if reader is not None:
-            return reader
         if catalog is None:
             return None
-        reader = _ConcatReader(self, stream, track, catalog)
+        first_index = self._start_index(catalog, start_sec)
+        key = (track, first_index)
+        with stream.lock:
+            reader = stream.concat_readers.get(key)
+        if reader is not None:
+            return reader
+        sub_catalog = dict(catalog)
+        if first_index:
+            sub_catalog["segments"] = list(catalog["segments"])[first_index:]
+        reader = _ConcatReader(self, stream, track, sub_catalog)
         created = False
         with stream.lock:
-            existing = stream.concat_readers.get(track)
+            existing = stream.concat_readers.get(key)
             if existing is None:
-                stream.concat_readers[track] = reader
+                stream.concat_readers[key] = reader
                 created = True
             else:
                 reader = existing
         if created:
+            start_note = f" start={start_sec:.1f}s" if first_index else ""
             self._log(
                 f"[hls-proxy:stream] track={track} 連結配信 "
-                f"segments={reader.segment_count} total={reader.total_seconds:.1f}s"
+                f"segments={len(catalog.get('segments') or [])} "
+                f"total={reader.total_seconds:.1f}s{start_note}"
             )
         return reader
 
     def serve_concat(self, stream: _Stream, track: str, handler: _ProxyHandler,
-                     head: bool = False):
+                     head: bool = False, start_sec: float = 0.0):
         """init + 全セグメント（復号済み）を1本の MP4 として返す
 
         HLS のデマルチプレクサを経由させないための配信形式。基本は
@@ -1882,7 +1918,7 @@ class HlsProxy:
         if not self._ensure_catalog(stream, track):
             handler._send_text(502, "hls-proxy: catalog unavailable")
             return
-        reader = self._concat_reader(stream, track)
+        reader = self._concat_reader(stream, track, start_sec)
         if reader is None:
             handler._send_text(502, "hls-proxy: catalog unavailable")
             return
@@ -2117,6 +2153,7 @@ class HlsProxy:
         # 連結配信用の目録（メディアプレイリストのときだけ集める）
         cat_init = None
         cat_segments = []
+        cat_durations = []
         for line in lines:
             stripped = line.strip()
             if not stripped:
@@ -2149,6 +2186,7 @@ class HlsProxy:
                 duration = pending_duration or 0.0
                 cumulative += duration
                 cat_segments.append((next_index, target))
+                cat_durations.append(duration)
                 out.append(self._ref_url(
                     stream, target, kind="segment",
                     index=next_index, end=cumulative, track=track))
@@ -2161,6 +2199,7 @@ class HlsProxy:
                 stream.catalogs[track] = {
                     "init_url": cat_init,
                     "segments": cat_segments,
+                    "durations": cat_durations,
                     "total": summary["total"] if summary else 0.0,
                     "sequence": summary["media_sequence"] if summary else 0,
                 }

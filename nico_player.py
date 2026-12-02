@@ -923,6 +923,8 @@ class NicoPlayerWindow(QMainWindow):
         self.signals.comment_post_failed.connect(self.on_comment_post_failed)
 
         self.duration_sec = 0.0
+        # API 由来の全体長（連結配信中は mpv の duration より優先する）
+        self._full_duration_sec = 0.0
         self.current_pos = None
         self.is_seeking = False
         self.is_fullscreen_mode = False
@@ -1390,7 +1392,16 @@ class NicoPlayerWindow(QMainWindow):
         @self.player.property_observer("duration")
         def _obs_duration(_name, val):
             if val is not None and val > 0:
-                self.duration_sec = float(val)
+                if getattr(self, "_concat_urls", None) \
+                        and getattr(self, "_full_duration_sec", 0.0) > 0:
+                    # 連結配信中、mpv の duration は「読み終わった
+                    # フラグメントまでの長さ」として短く出る（mvhd の
+                    # 尺は fragmented では無視される）。API 由来の
+                    # 全体長より小さい値では上書きしない
+                    self.duration_sec = max(self._full_duration_sec,
+                                            float(val))
+                else:
+                    self.duration_sec = float(val)
 
         @self.player.property_observer("eof-reached")
         def _obs_eof(_name, val):
@@ -2993,6 +3004,14 @@ class NicoPlayerWindow(QMainWindow):
                 proxied = None
             if proxied is not None:
                 source = proxied
+        # 連結配信で再生する場合は URL を覚えておく（キャッシュ範囲外への
+        # シークを「その位置から連結し直す再生」で実現するため）
+        source_video = getattr(source, "video_url", "") or ""
+        if "/stream/" in source_video:
+            self._concat_urls = (
+                source_video, getattr(source, "audio_url", None) or None)
+        else:
+            self._concat_urls = None
         nico_stream.apply_to_player(self.player, source, log=_log)
         try:
             self.player["start"] = f"{start:.2f}" if start > 0 else "none"
@@ -3103,6 +3122,7 @@ class NicoPlayerWindow(QMainWindow):
         self._is_resuming = False
         self._desync_since = None
         self.duration_sec = float(detail.get("duration") or 0.0)
+        self._full_duration_sec = self.duration_sec
         if self.duration_sec > 0:
             dm, ds = divmod(int(self.duration_sec), 60)
             self.time_label.setText(f"00:00 / {dm:02d}:{ds:02d}")
@@ -3969,19 +3989,102 @@ class NicoPlayerWindow(QMainWindow):
                                  error=True)
 
     def seek_to(self, sec: float):
+        if self._concat_seek(sec):
+            return
         self.player.seek(sec, reference="absolute")
+
     def seek_relative(self, delta: float):
+        if getattr(self, "_concat_urls", None):
+            try:
+                cur = self.player.time_pos
+            except Exception:
+                cur = None
+            if cur is not None:
+                self.seek_to(max(0.0, float(cur) + float(delta)))
+                return
         self.player.seek(delta, reference="relative")
+
+    def _concat_seek(self, sec: float) -> bool:
+        """連結配信中の遠距離シークを「その位置から連結し直す再生」で実現する
+
+        連結ストリームは非 seekable なので、mpv のキャッシュ範囲外への
+        シークはそのままでは効かない。対象位置を含むセグメントから
+        連結し直した URL（中継の ``?start=`` 指定）で再生し直し、
+        mpv の開始位置指定で秒位置まで合わせる。キャッシュ範囲内なら
+        通常のシークに任せたいので False を返す（呼び出し側が続ける）。
+        """
+        urls = getattr(self, "_concat_urls", None)
+        if not urls:
+            return False
+        video_url, audio_url = urls
+        try:
+            current = self.player.filename or ""
+        except Exception:
+            current = ""
+        if not current.startswith(video_url.split("?")[0]):
+            return False
+        try:
+            state = self.player["demuxer-cache-state"] or {}
+            ranges = state.get("seekable-ranges") or []
+        except Exception:
+            ranges = []
+        for entry in ranges:
+            try:
+                if float(entry["start"]) - 1.0 <= sec <= float(entry["end"]):
+                    return False
+            except Exception:
+                continue
+
+        def with_start(url):
+            if not url:
+                return None
+            return url + ("&" if "?" in url else "?") + f"start={sec:.2f}"
+
+        source = nico_stream.StreamInfo(
+            video_url=with_start(video_url),
+            audio_url=with_start(audio_url),
+            http_headers={}, cookies=None,
+            title=getattr(self, "_overlay_title", "") or "",
+        )
+        nico_stream.apply_to_player(self.player, source, log=_log)
+        try:
+            self.player["start"] = f"{sec:.2f}"
+        except Exception:
+            pass
+        self.player.play(source.video_url)
+        self.player.pause = False
+        self._select_embedded_sub()
+        threading.Thread(target=self._concat_seek_cleanup,
+                         args=(sec,), daemon=True).start()
+        return True
+
+    def _concat_seek_cleanup(self, sec: float):
+        """連結シークの後始末: start 指定を戻し、ずれた場合だけ保険で寄せる"""
+        try:
+            self.player.wait_until_playing(timeout=20)
+        except Exception:
+            pass
+        try:
+            self.player["start"] = "none"
+        except Exception:
+            pass
+        try:
+            cur = self.player.time_pos
+            if cur is not None and abs(float(cur) - sec) > 5.0:
+                self.player.seek(sec, reference="absolute")
+        except Exception:
+            pass
 
     def on_seek_start(self):
         self.is_seeking = True
 
     def on_seek_end(self):
         self.is_seeking = False
-        dur = self.player.duration or self.duration_sec
+        # シークバーの表示（sync_tick）と同じく全体長を優先する
+        dur = self.duration_sec or self.player.duration
         if dur and dur > 0:
             target = (self.seek_slider.value() / 1000.0) * dur
-            self.player.seek(target, reference="absolute")
+            self.seek_to(target)
 
     def closeEvent(self, event):
         self.timer.stop()
