@@ -692,6 +692,100 @@ def _fmt_size(value) -> str:
     return str(int(num)) if num.is_integer() else str(value)
 
 
+# ---------------------------------------------------------------------------
+# 再生の詳細ログ（デバッグ）
+#   --verbose で起動 / 環境変数 NICO_MPV_VERBOSE=1 / ⚙ 設定のチェック
+# ---------------------------------------------------------------------------
+# 「通常再生で特定の秒数だけ映像が止まる」原因を1回の再生で特定するための
+# 仕組み。有効にすると
+#   * mpv のログを v（詳細）まで受け取り、映像・音声・通信に関わる行だけ出す
+#   * 1秒に1回 [diag:tick] で位置・キャッシュ残量・avsync・eof を出す
+#   * 同じ内容を nico_verbose.log にも書く（EXE をダブルクリックで起動すると
+#     コンソールが無く、ターミナルの表示は見えないため）
+# 普段は mpv のログ要求が warn のままなので、通常の再生には影響しない。
+VERBOSE_ENV_VAR = "NICO_MPV_VERBOSE"
+VERBOSE_LOG_FILENAME = "nico_verbose.log"
+VERBOSE_LOG_MAX_BYTES = 5 * 1024 * 1024
+VERBOSE_TICK_INTERVAL = 1.0
+
+# 詳細ログで必ず出す mpv のログ元（component の先頭部分で照合する）。
+#   demux_lavf → demux / stream_lavf → stream / vo/gpu → vo のように、
+#   "/" と "_" より前で見る。
+VERBOSE_LOG_COMPONENTS = (
+    "ffmpeg", "demux", "hls", "stream", "vd", "vo", "cplayer",
+    "ao", "ad", "af", "vf", "cache", "ipc", "ytdl", "lavf", "dec",
+)
+# 毎フレームのように出て役に立たないログ元（osd の再描画など）
+VERBOSE_LOG_SILENT = ("osd",)
+# ログ元が上に無くても、この言葉が入っていれば出す（止まった瞬間の手がかり）
+VERBOSE_LOG_KEYWORDS = (
+    "error", "failed", "fail", "drop", "underrun", "starv", "eof",
+    "reconnect", "timeout", "sync", "cache", "seek", "discontinuity",
+    "gap", "skip",
+)
+
+
+def verbose_requested(argv=None, env=None) -> bool:
+    """--verbose（または NICO_MPV_VERBOSE=1）で詳細ログが要求されているか"""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    env = os.environ if env is None else env
+    try:
+        value = str(env.get(VERBOSE_ENV_VAR, "")).strip().lower()
+    except Exception:
+        value = ""
+    if value in ("1", "true", "yes", "on"):
+        return True
+    return any(str(a).strip() in ("--verbose", "--debug-log") for a in argv)
+
+
+def _log_component_head(component) -> str:
+    """mpv のログ元を先頭の区分にそろえる（demux_lavf → demux）"""
+    comp = str(component or "").strip().lower()
+    for sep in ("/", "_"):
+        comp = comp.split(sep)[0]
+    return comp
+
+
+def verbose_log_allowed(level, component, text) -> bool:
+    """詳細ログとして出す1行かどうか（量より、止まった瞬間に効く行を優先する）"""
+    level = str(level or "").strip().lower()
+    text = str(text or "").strip()
+    if not text or level not in ("fatal", "error", "warn", "info", "v"):
+        return False
+    head = _log_component_head(component)
+    if head in VERBOSE_LOG_SILENT:
+        return False
+    # 警告以上は基本的に全部出す（止まった原因はここに出る）
+    if level in ("fatal", "error", "warn"):
+        return True
+    low = text.lower()
+    if head in VERBOSE_LOG_COMPONENTS:
+        # "Run command:" は操作のたびに大量に出るだけで手がかりにならない
+        return "run command" not in low
+    return any(word in low for word in VERBOSE_LOG_KEYWORDS)
+
+
+def _fmt_tick_value(value, digits: int = 2) -> str:
+    """[diag:tick] 用に数値を短く整える（読めない値は --）"""
+    if value is None:
+        return "--"
+    try:
+        return f"{float(value):.{digits}f}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _fmt_flag(value) -> str:
+    """yes/no のフラグを True/False/-- にする"""
+    if value is None:
+        return "--"
+    return "True" if bool(value) else "False"
+
+
+# import 時点のコマンドライン（__main__ で Qt に渡す前に取り除いても残る）
+CLI_VERBOSE_REQUESTED = verbose_requested()
+
+
 def apply_window_title(window, detached: bool):
     """メインウィンドウのタイトルを「合体=簡易ニコ動 / 分離=簡易ニコ動左パネル」にする
 
@@ -717,6 +811,8 @@ class NicoPlayerWindow(QMainWindow):
     # 低 fps の動画だけ vf=fps=N で映像フレームを複製し、描き直しの回数を増やす。
     LOW_FPS_THRESHOLD = 20.0   # これ未満を「低 fps 動画」とみなす
     LOW_FPS_BOOST = 60         # 弾幕用の出力 fps（1fps の 60倍滑らか）
+    # 詳細ログの [diag:tick] を出す間隔（秒）
+    VERBOSE_TICK_INTERVAL = VERBOSE_TICK_INTERVAL
 
     def __init__(self):
         super().__init__()
@@ -792,6 +888,11 @@ class NicoPlayerWindow(QMainWindow):
         self._low_fps_boosted = False
         self._low_fps_token = 0
         self.config = nico_api.load_config()
+        # 再生の詳細ログ（--verbose / NICO_MPV_VERBOSE=1 / ⚙ のチェック）
+        self.mpv_verbose = self._initial_mpv_verbose()
+        self._verbose_tick_at = 0.0
+        self._verbose_repeat = {}
+        self._verbose_file_path = ""
         # 実際に要求するデコーダ（設定画面で変更できる。既定は auto）
         self.hwdec_mode = self._load_hwdec_mode()
         # 映像出力方式（設定画面で変更できる。既定は mpv お任せの auto）
@@ -1177,6 +1278,14 @@ class NicoPlayerWindow(QMainWindow):
         # 音量の初期値はパネルのスライダーを正とする（既定80）
         self.player.volume = self.panel.vol_slider.value()
         self._apply_mpv_ytdl_options()
+        # 詳細ログが要求されていれば、mpv のログ要求を v まで上げる
+        # （--verbose で起動しただけ／設定に保存してあった場合の両方）
+        if self.mpv_verbose:
+            self._trim_verbose_log()
+            self._apply_mpv_loglevel()
+            self._verbose_write(
+                f"[verbose] 再生の詳細ログを有効にしました"
+                f"（mpv loglevel=v / 保存先: {self._verbose_log_path()}）")
 
         @self.player.on_key_press("MBTN_LEFT")
         def _on_left_click():
@@ -1971,13 +2080,203 @@ class NicoPlayerWindow(QMainWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_mpv_log(self, level, component, message):
-        # ログは fatal/error/warn のみ。info 以下はノイズになるので捨てる
-        if level not in ("fatal", "error", "warn"):
-            return
         text = (message or "").strip()
         if not text:
             return
-        print(f"[mpv:{level}] {component}: {text}", flush=True)
+        if not getattr(self, "mpv_verbose", False):
+            # 通常時は fatal/error/warn のみ。info 以下はノイズになるので捨てる
+            if level not in ("fatal", "error", "warn"):
+                return
+            print(f"[mpv:{level}] {component}: {text}", flush=True)
+            return
+        # 詳細ログ時は v まで出すが、止まった原因の切り分けに要る行だけに絞る
+        if not verbose_log_allowed(level, component, text):
+            return
+        if self._verbose_repeated(level, component, text):
+            return
+        self._verbose_write(f"[mpv:{level}] {component}: {text}")
+
+    # --- 再生の詳細ログ（デバッグ） ---------------------------------
+    def _initial_mpv_verbose(self) -> bool:
+        """起動時に詳細ログを出すか（--verbose / 環境変数 / 保存済み設定）"""
+        try:
+            if CLI_VERBOSE_REQUESTED or verbose_requested(env=os.environ):
+                return True
+        except Exception:
+            pass
+        try:
+            return bool(self.config.get("mpv_verbose_log", False))
+        except Exception:
+            return False
+
+    def _mpv_loglevel_name(self) -> str:
+        return "v" if getattr(self, "mpv_verbose", False) else "warn"
+
+    def _apply_mpv_loglevel(self) -> bool:
+        """mpv のログ要求レベルを切り替える（v ↔ warn）
+
+        python-mpv は log_handler を付けたクライアントの
+        request_log_messages で受け取るレベルを決める。1.0 系では公開名が
+        set_loglevel()（中で同じ mpv_request_log_messages を呼ぶ）なので、
+        新しい名前から順に試し、最後は loglevel プロパティでも入れる。
+        どれか1つ通れば切り替えは即座に効く。
+        """
+        player = getattr(self, "player", None)
+        if player is None:
+            return False
+        level = self._mpv_loglevel_name()
+        for name in ("set_loglevel", "request_log_messages"):
+            fn = getattr(player, name, None)
+            if not callable(fn):
+                continue
+            try:
+                fn(level)
+                return True
+            except Exception:
+                continue
+        try:
+            player["loglevel"] = level
+            return True
+        except Exception as e:
+            self._verbose_write(f"[verbose] mpv のログレベルを {level} にできませんでした: {e}")
+            return False
+
+    def set_mpv_verbose(self, enabled, persist: bool = True):
+        """詳細ログの ON/OFF（⚙ のチェックから呼ばれる。その場で反映する）"""
+        enabled = bool(enabled)
+        self.mpv_verbose = enabled
+        if persist:
+            try:
+                self.config["mpv_verbose_log"] = enabled
+                nico_api.save_config(self.config)
+            except Exception as e:
+                print(f"[verbose] 設定を保存できませんでした: {e}", flush=True)
+        if enabled:
+            self._trim_verbose_log()
+        ok = self._apply_mpv_loglevel()
+        # 次の tick で（間引かずに）すぐ1行出す
+        self._verbose_tick_at = 0.0
+        self._verbose_repeat.clear()
+        state = "有効" if enabled else "無効"
+        where = self._verbose_log_path() if enabled else ""
+        line = f"[verbose] 再生の詳細ログを{state}にしました（mpv loglevel={self._mpv_loglevel_name()}"
+        line += f" / 保存先: {where}）" if where else "）"
+        if not ok:
+            line += " ※mpv への反映に失敗しました（再起動すると反映されます）"
+        self._verbose_write(line)
+        return ok
+
+    def _verbose_log_path(self) -> str:
+        """詳細ログの保存先（アプリと同じフォルダ。書けなければ一時フォルダ）"""
+        if getattr(self, "_verbose_file_path", ""):
+            return self._verbose_file_path
+        path = os.path.join(BASE_DIR, VERBOSE_LOG_FILENAME)
+        try:
+            with open(path, "a", encoding="utf-8"):
+                pass
+            self._verbose_file_path = path
+            return path
+        except Exception:
+            path = os.path.join(tempfile.gettempdir(), VERBOSE_LOG_FILENAME)
+            self._verbose_file_path = path
+            return path
+
+    def _trim_verbose_log(self):
+        """前回のログが大きすぎたら .1 に退避する（際限なく太らせない）"""
+        try:
+            path = self._verbose_log_path()
+            if path and os.path.exists(path) and os.path.getsize(path) > VERBOSE_LOG_MAX_BYTES:
+                backup = path + ".1"
+                try:
+                    if os.path.exists(backup):
+                        os.remove(backup)
+                    os.replace(path, backup)
+                except Exception:
+                    # 退避できなくても追記は続ける（記録を失うよりよい）
+                    pass
+        except Exception:
+            pass
+
+    def _verbose_write(self, line: str):
+        """詳細ログの1行を、ターミナルとファイルの両方に出す
+
+        EXE をダブルクリックで起動すると標準出力が無いので、必ずファイルにも
+        残す（設定画面のチェックから有効にしたときも同じ）。
+        """
+        text = str(line or "").rstrip()
+        if not text:
+            return
+        stamp = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
+        out = f"{stamp} {text}"
+        try:
+            print(out, flush=True)
+        except Exception:
+            pass
+        try:
+            path = self._verbose_log_path()
+            if path:
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(out + "\n")
+        except Exception:
+            pass
+
+    def _verbose_repeated(self, level, component, text) -> bool:
+        """同じ1行が続くときは2秒に1回へ間引く（大量のログで埋もれないように）"""
+        now = time.monotonic()
+        key = (level, component, text)
+        store = getattr(self, "_verbose_repeat", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._verbose_repeat = store
+        last, dropped = store.get(key, (0.0, 0))
+        if now - last < 2.0:
+            store[key] = (now, dropped + 1)
+            return True
+        if dropped:
+            self._verbose_write(
+                f"[mpv:{level}] {component}: （同じ内容のログを {dropped} 回省略）")
+        store[key] = (now, 0)
+        if len(store) > 500:
+            store.clear()
+        return False
+
+    def _verbose_tick(self, pos, video_dur=None, audio_dur=None, avsync=None):
+        """詳細ログ有効時、1秒に1回の状態1行（[diag:tick]）を出す
+
+        映像だけ止まった瞬間に「位置は進んでいるか・キャッシュは残っているか・
+        avsync が飛んでいるか・ドロップが増えているか」を前の行と比べられる。
+        """
+        if not getattr(self, "mpv_verbose", False):
+            return
+        now = time.monotonic()
+        try:
+            interval = float(getattr(self, "VERBOSE_TICK_INTERVAL", VERBOSE_TICK_INTERVAL))
+        except (TypeError, ValueError):
+            interval = VERBOSE_TICK_INTERVAL
+        if now - getattr(self, "_verbose_tick_at", 0.0) < interval:
+            return
+        self._verbose_tick_at = now
+        eof = self._mpv_raw("eof-reached")
+        paused = self._mpv_raw("pause")
+        idle = self._mpv_raw("core-idle")
+        buffering = self._mpv_raw("cache-buffering-state")
+        dropped = self._mpv_raw("vo-drop-frame-count")
+        dec_dropped = self._mpv_raw("decoder-frame-drop-count")
+        mistimed = self._mpv_raw("mistimed-frame-count")
+        vf_fps = self._mpv_raw("estimated-vf-fps")
+        cache_dur = self._mpv_raw("demuxer-cache-duration")
+        line = (
+            f"[diag:tick] pos={_fmt_tick_value(pos)} "
+            f"v_cache={_fmt_tick_value(video_dur)} a_cache={_fmt_tick_value(audio_dur)} "
+            f"avsync={_fmt_tick_value(avsync)} eof={_fmt_flag(eof)} "
+            f"paused={_fmt_flag(paused)} idle={_fmt_flag(idle)} "
+            f"buf={_fmt_tick_value(buffering, 1)} cache_dur={_fmt_tick_value(cache_dur)} "
+            f"drop={dropped if dropped is not None else '--'} "
+            f"dec_drop={dec_dropped if dec_dropped is not None else '--'} "
+            f"mistimed={mistimed if mistimed is not None else '--'} "
+            f"vf_fps={_fmt_tick_value(vf_fps)}"
+        )
+        self._verbose_write(line)
 
     # --- 低 fps 動画の弾幕対策（vf=fps=N） -----------------------------
     def _set_player_vf(self, value) -> bool:
@@ -2193,6 +2492,28 @@ class NicoPlayerWindow(QMainWindow):
             else:
                 return default
         return default if val is None else val
+
+    def _mpv_raw(self, name, default=None):
+        """[diag:tick] 用に mpv の実効値を読む（読めなくても記録を汚さない）
+
+        _mpv_prop は読めなかった名前を _mpv_prop_errors に残して [mpv:diag] の
+        詳細行に出す。毎秒読む tick 用のプロパティ（eof-reached など）まで
+        そこに混ぜると、切り分けの1行が読みにくくなるので分けてある。
+        """
+        getter = getattr(self.player, "_get_property", None)
+        if callable(getter):
+            try:
+                val = getter(name)
+                return default if val is None else val
+            except Exception:
+                return default
+        if "/" not in name:
+            try:
+                val = getattr(self.player, name.replace("-", "_"))
+                return default if val is None else val
+            except Exception:
+                return default
+        return default
 
     def collect_playback_diag(self) -> dict:
         """今再生中の動画で実際に使われているデコーダ・描画の情報を集める"""
@@ -3136,6 +3457,9 @@ class NicoPlayerWindow(QMainWindow):
             self._video_dry_since = None
             self._audio_dry_since = None
 
+        # 詳細ログ（--verbose / ⚙ のチェック）: 1秒に1回の状態1行
+        self._verbose_tick(pos, video_dur, audio_dur, avsync)
+
         self.panel.highlight_comment_at(pos)
         pm, ps = divmod(int(pos), 60)
         if dur and dur > 0:
@@ -3441,6 +3765,9 @@ class NicoPlayerWindow(QMainWindow):
 
 
 if __name__ == "__main__":
+    # --verbose は詳細ログの判定（import 時の CLI_VERBOSE_REQUESTED）で見たあと、
+    # Qt には渡さないように取り除く
+    sys.argv = [a for a in sys.argv if a not in ("--verbose", "--debug-log")]
     app = QApplication(sys.argv)
     win = NicoPlayerWindow()
     win.show()

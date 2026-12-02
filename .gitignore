@@ -13,3 +13,5 @@ dist/
 installed_version.txt
 tmp/
 nico_history.json
+nico_verbose.log
+nico_verbose.log.1

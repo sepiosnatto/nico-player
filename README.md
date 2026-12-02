@@ -115,13 +115,35 @@ pyinstaller --noconfirm --clean --noconsole --onedir --name nico_player `
 
 `dist/nico_player/` に `使い方ガイド.md`・`images/`・`LICENSE` をコピーしてから zip にしてください。
 
+## 再生が止まるときの詳細ログ（切り分け用）
+
+通常再生で特定の秒数だけ映像が止まる、音声だけ先に進む、といった症状の原因を調べるための詳細ログがあります。次のどれかで有効になります。
+
+- `⚙` 設定 →「ログ（切り分け用）」→ **再生の詳細ログを出す（デバッグ）** にチェック（その場で反映されます）
+- `python nico_player.py --verbose` で起動
+- 環境変数 `NICO_MPV_VERBOSE=1` を付けて起動
+
+有効にすると、mpv のログ（映像・音声・通信に関わる行）と、1秒ごとの再生状態が `[diag:tick]` として `nico_verbose.log`（アプリと同じフォルダ）に書き出されます。EXE をダブルクリックで起動しても記録が残ります。
+
+```
+[diag:tick] pos=15.23 v_cache=8.00 a_cache=7.90 avsync=0.12 eof=False paused=False idle=False buf=100.0 cache_dur=30.00 drop=0 dec_drop=0 mistimed=0 vf_fps=59.94
+```
+
+- `pos` … 再生位置（秒）／`v_cache` `a_cache` … 映像・音声のキャッシュ残量（秒）
+- `avsync` … 音声と映像のずれ（秒）。大きいほど映像が遅れている
+- `eof` `paused` `idle` … 終端・一時停止・読み込み待ち
+- `buf` … バッファリングの進み具合（%）、`cache_dur` … 先読み済みの長さ（秒）
+- `drop` `dec_drop` `mistimed` … 落としたフレーム数、`vf_fps` … 実際に描画できている fps
+
+ふだんはオフのままで構いません（ログが増えます）。`nico_verbose.log` が 5MB を超えると、次に有効にしたときに `nico_verbose.log.1` へ退避します。
+
 ## ローカルに作られるファイル（Git 管理外）
 
 `.gitignore` で以下を除外しています。個人の Cookie や設定、ビルド成果物はコミットしないでください。
 
 ```
 __pycache__/  *.pyc  nico_cookies.txt  nico_config.json  web_profile/  downloads/
-_danmaku_temp.ass  *.dll  *.exe  build/  dist/  *.spec
+_danmaku_temp.ass  *.dll  *.exe  build/  dist/  *.spec  nico_verbose.log*
 ```
 
 - `nico_cookies.txt` … ログイン Cookie（他人に見せない・共有しない）
@@ -129,6 +151,7 @@ _danmaku_temp.ass  *.dll  *.exe  build/  dist/  *.spec
 - `web_profile/` … ログイン用 WebEngine のプロファイル
 - `downloads/` … `⬇` で保存した MP4
 - `_danmaku_temp.ass` … 再生時に生成される一時的な ASS 字幕
+- `nico_verbose.log` … 詳細ログ（`⚙` の「再生の詳細ログを出す」をチェックしたときだけ）
 - `%TEMP%\nico_player_cache` … `一括読込再生` 用の一時ファイル（別の動画に切り替える／アプリを閉じると削除）
 
 ## 注意と免責事項
