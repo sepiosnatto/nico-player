@@ -29,6 +29,12 @@
   が何番まで要求したか）が再生後に追える。プレイリスト診断には
   ``#EXT-X-DISCONTINUITY`` / ``#EXT-X-KEY`` / ``#EXT-X-MAP`` が何番目の
   セグメントから効くか（``events=discontinuity@155`` など）も併記する。
+* セグメント実物の保存（任意）: 環境変数 ``NICO_HLS_DUMP_SEGS`` に
+  番号（例 ``154,155``）を指定すると、そのセグメントと init（MAP）を
+  ``NICO_HLS_DUMP_DIR``（既定 ``hls_seg_dump``）へ保存し、box 構造と
+  ``tfdt`` を ``[hls-proxy:dump]`` に記録する。デマルチプレクサが
+  特定のセグメントから先を読まない場合に、そのセグメントの中身を
+  前のセグメントと比べるための材料。
 * mpv のシークで切られた通信（``ConnectionResetError`` / ``BrokenPipeError``）は
   静かに捨てる。
 
@@ -38,9 +44,11 @@ Qt / mpv に依存しないので、テストからそのまま起動できる�
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import secrets
 import socket
+import struct
 import threading
 import time
 import urllib.error
@@ -287,6 +295,84 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
 
 # ---------------------------------------------------------------------------
+# MP4 box の要約（セグメント保存時の診断用）
+# ---------------------------------------------------------------------------
+
+def _iter_boxes(data: bytes, start: int, end: int):
+    """``data[start:end]`` の範囲にある top-level box を順に返す
+
+    ``(type, offset, size, header_size)`` のタプルを yield する。
+    壊れた／途中で切れたデータでは、読める範囲で静かに止める。
+    """
+    pos = start
+    while pos + 8 <= end:
+        (size,) = struct.unpack_from(">I", data, pos)
+        box_type = data[pos + 4:pos + 8].decode("latin-1", errors="replace")
+        header = 8
+        if size == 1:
+            if pos + 16 > end:
+                break
+            (size,) = struct.unpack_from(">Q", data, pos + 8)
+            header = 16
+        elif size == 0:
+            size = end - pos
+        if size < header or pos + size > end:
+            break
+        yield box_type, pos, size, header
+        pos += size
+
+
+def summarize_mp4_boxes(data: bytes) -> str:
+    """fMP4 セグメント／init の box 構造を1行に要約する
+
+    例: ``styp(24),moof(1056)[track=1,tfdt=82800000],mdat(4756032)``
+    ``moov`` がある場合は ``mvhd`` の timescale も併記する。
+    パースできない場合は ``?`` を返す。
+    """
+    try:
+        parts = []
+        for box_type, off, size, header in _iter_boxes(data, 0, len(data)):
+            label = box_type
+            extras = []
+            if box_type == "moof":
+                for t2, o2, s2, h2 in _iter_boxes(data, off + header, off + size):
+                    if t2 != "traf":
+                        continue
+                    for t3, o3, s3, h3 in _iter_boxes(data, o2 + h2, o2 + s2):
+                        payload = data[o3 + h3:o3 + s3]
+                        if t3 == "tfhd" and len(payload) >= 8:
+                            (track_id,) = struct.unpack_from(">I", payload, 4)
+                            extras.append(f"track={track_id}")
+                        elif t3 == "tfdt" and len(payload) >= 8:
+                            if payload[0] == 1 and len(payload) >= 12:
+                                (value,) = struct.unpack_from(">Q", payload, 4)
+                            else:
+                                (value,) = struct.unpack_from(">I", payload, 4)
+                            extras.append(f"tfdt={value}")
+            elif box_type == "moov":
+                for t2, o2, s2, h2 in _iter_boxes(data, off + header, off + size):
+                    if t2 != "mvhd":
+                        continue
+                    payload = data[o2 + h2:o2 + s2]
+                    try:
+                        if payload[0] == 1 and len(payload) >= 28:
+                            (timescale,) = struct.unpack_from(">I", payload, 20)
+                        elif len(payload) >= 20:
+                            (timescale,) = struct.unpack_from(">I", payload, 12)
+                        else:
+                            continue
+                    except (IndexError, struct.error):
+                        continue
+                    extras.append(f"timescale={timescale}")
+            if extras:
+                label += "[" + ",".join(extras) + "]"
+            parts.append(f"{label}({size})")
+        return ",".join(parts) or "?"
+    except Exception:
+        return "?"
+
+
+# ---------------------------------------------------------------------------
 # 中継本体
 # ---------------------------------------------------------------------------
 
@@ -299,12 +385,26 @@ class HlsProxy:
     def __init__(self, host: str = "127.0.0.1", port: int = 0, log=None,
                  retries: int = DEFAULT_RETRIES, timeout: float = DEFAULT_TIMEOUT,
                  backoff: float = DEFAULT_BACKOFF,
-                 max_streams: int = MAX_STREAMS):
+                 max_streams: int = MAX_STREAMS,
+                 dump_segments=None, dump_dir: Optional[str] = None):
         self._log_fn = log
         self.retries = max(1, int(retries))
         self.timeout = max(1.0, float(timeout))
         self.backoff = max(0.0, float(backoff))
         self.max_streams = max(1, int(max_streams))
+        # セグメント実物の保存（診断用）: 番号の集合と保存先。
+        # 未指定なら環境変数 NICO_HLS_DUMP_SEGS / NICO_HLS_DUMP_DIR を使う。
+        if dump_segments is None:
+            raw = os.environ.get("NICO_HLS_DUMP_SEGS", "")
+            dump_segments = {
+                int(token) for token in re.split(r"[,\s]+", raw.strip())
+                if token.isdigit()
+            }
+        self.dump_segments = {int(n) for n in (dump_segments or set())}
+        if dump_dir is None:
+            dump_dir = os.environ.get("NICO_HLS_DUMP_DIR") or "hls_seg_dump"
+        self.dump_dir = dump_dir if self.dump_segments else None
+        self._dumped = set()
         self._streams = OrderedDict()
         self._lock = threading.Lock()
 
@@ -320,6 +420,10 @@ class HlsProxy:
         )
         self._thread.start()
         self._log(f"[hls-proxy] 起動 http://{self.host}:{self.port}/")
+        if self.dump_segments:
+            numbers = ",".join(str(n) for n in sorted(self.dump_segments))
+            self._log(f"[hls-proxy] セグメント保存 有効 segs={numbers} "
+                      f"dir={self.dump_dir}")
 
     # --- ログ -----------------------------------------------------------
     def _log(self, line: str):
@@ -495,6 +599,63 @@ class HlsProxy:
             line += f" size={size}"
         self._log(line)
 
+    # --- セグメント実物の保存（診断用） ---------------------------------
+    def _dump_buffer_for(self, stream: _Stream, ref_id: Optional[str],
+                         range_header: Optional[str]):
+        """保存対象の参照なら収集中バッファを、対象外なら ``None`` を返す
+
+        対象は ``dump_segments`` にある番号のセグメントと、init（MAP）。
+        Range 要求（部分配信）のときは不完全な実物になるので保存しない。
+        同じ実物はストリームごとに1回だけ保存する。
+        """
+        if not self.dump_segments or range_header:
+            return None
+        info = self._ref_info(stream, ref_id)
+        if not info:
+            return None
+        kind = info.get("kind")
+        if kind == "map":
+            pass  # init は番号指定なしで常に対象（moov の比較に要る）
+        elif kind == "segment" and info.get("index") in self.dump_segments:
+            pass
+        else:
+            return None
+        key = (stream.token, info.get("track") or "-", kind, info.get("index"))
+        with self._lock:
+            if key in self._dumped:
+                return None
+        return bytearray()
+
+    def _save_dump(self, stream: _Stream, ref_id: Optional[str], data: bytes):
+        """収集したセグメント実物をファイルへ保存し、box 要約を記録する"""
+        info = self._ref_info(stream, ref_id)
+        if not info:
+            return
+        track = info.get("track") or "-"
+        kind = info.get("kind") or "ref"
+        name = str(info.get("name") or "segment.mp4")
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+        if kind == "map":
+            filename = f"{track}_init_{safe_name}"
+            label = "init"
+        else:
+            index = info.get("index")
+            filename = f"{track}_{index:03d}_{safe_name}"
+            label = f"seg#{index}"
+        try:
+            os.makedirs(self.dump_dir, exist_ok=True)
+            path = os.path.join(self.dump_dir, filename)
+            with open(path, "wb") as fh:
+                fh.write(data)
+        except Exception as e:
+            self._log(f"[hls-proxy:err] セグメント保存に失敗 {type(e).__name__}: {e}")
+            return
+        with self._lock:
+            self._dumped.add(
+                (stream.token, track, kind, info.get("index")))
+        self._log(f"[hls-proxy:dump] track={track} {label} size={len(data)} "
+                  f"boxes={summarize_mp4_boxes(data)} saved={path}")
+
     # --- 上流の取得 -----------------------------------------------------
     def _open(self, url: str, headers: dict, range_header: Optional[str] = None):
         """上流 URL を開く（リトライ付き）。失敗時は HlsProxyError"""
@@ -612,6 +773,7 @@ class HlsProxy:
                 return
 
             self._note_segment_served(stream, ref_id, content_length)
+            dump_buf = self._dump_buffer_for(stream, ref_id, range_header)
             handler.send_response(status)
             handler.send_header("Content-Type", content_type)
             self._copy_range_headers(response, handler)
@@ -623,11 +785,17 @@ class HlsProxy:
                 handler.close_connection = True
             handler.end_headers()
             handler.write_body(first)
+            if dump_buf is not None:
+                dump_buf += first
             while True:
                 chunk = response.read(CHUNK_SIZE)
                 if not chunk:
                     break
                 handler.write_body(chunk)
+                if dump_buf is not None:
+                    dump_buf += chunk
+            if dump_buf is not None:
+                self._save_dump(stream, ref_id, bytes(dump_buf))
         except HlsProxyError as e:
             self._log(f"[hls-proxy:err] {e}{ref_ctx} {redact_url(url)}")
             handler._send_text(502, "hls-proxy: upstream error")

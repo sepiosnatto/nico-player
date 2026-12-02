@@ -16,7 +16,9 @@
 
 import os
 import re
+import struct
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -700,6 +702,85 @@ class VideoEofWatchdogTest(unittest.TestCase):
     def test_gives_up_at_limit(self):
         module = sys.modules["nico_player"]
         self.assertEqual(self._act(retry_count=module.VIDEO_EOF_MAX_RETRY), "giveup")
+
+
+def _box(box_type: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", 8 + len(payload)) + box_type + payload
+
+
+def _fake_segment(tfdt_value: int) -> bytes:
+    """tfdt を持つ最小の fMP4 セグメント（box 要約のテスト用）"""
+    tfhd = _box(b"tfhd", b"\x00\x00\x00\x00" + struct.pack(">I", 1))
+    tfdt = _box(b"tfdt", b"\x01\x00\x00\x00" + struct.pack(">Q", tfdt_value))
+    moof = _box(b"moof", _box(b"traf", tfhd + tfdt))
+    return _box(b"styp", b"isom") + moof + _box(b"mdat", b"\x00" * 16)
+
+
+class SegmentDumpTest(unittest.TestCase):
+    """セグメント実物の保存（NICO_HLS_DUMP_SEGS 相当）と box 要約"""
+
+    def setUp(self):
+        self.upstream = FakeUpstream()
+        self.logs = []
+        self.dump_dir = tempfile.mkdtemp(prefix="hls-dump-")
+        self.proxy = nico_hls_proxy.HlsProxy(
+            log=self.logs.append, backoff=0.01,
+            dump_segments={2}, dump_dir=self.dump_dir)
+        self.addCleanup(self.proxy.close)
+        self.addCleanup(self.upstream.close)
+        self.upstream.route("/video.m3u8", """#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:1
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:6.0,
+001.cmfv
+#EXTINF:6.0,
+002.cmfv
+#EXT-X-ENDLIST
+""", content_type="application/vnd.apple.mpegurl")
+        self.upstream.route("/init.mp4", b"INITSEG")
+        self.upstream.route("/001.cmfv", _fake_segment(1000))
+        self.upstream.route("/002.cmfv", _fake_segment(2000))
+
+    def _get(self, url):
+        return urllib.request.urlopen(url, timeout=10)
+
+    def test_box_summary_includes_tfdt(self):
+        summary = nico_hls_proxy.summarize_mp4_boxes(_fake_segment(82800000))
+        self.assertIn("styp(", summary)
+        self.assertIn("moof[", summary)
+        self.assertIn("track=1", summary)
+        self.assertIn("tfdt=82800000", summary)
+        self.assertIn("mdat(", summary)
+        self.assertEqual(nico_hls_proxy.summarize_mp4_boxes(b""), "?")
+
+    def test_dump_saves_target_segment_and_init_only(self):
+        local = self.proxy.register_stream(self.upstream.base + "/video.m3u8")
+        with self._get(local.video_url) as response:
+            body = response.read().decode("utf-8")
+        refs = re.findall(r"/s/" + local.token + r"/r/([0-9a-f-]+)", body)
+        base = f"http://127.0.0.1:{self.proxy.port}/s/{local.token}/r/"
+        for ref in refs:  # init, 001.cmfv, 002.cmfv の順
+            with self._get(base + ref) as response:
+                response.read()
+        # 保存とログは応答スレッド側で完了するので、少しだけ待つ
+        dump_lines = []
+        for _ in range(50):
+            dump_lines = [l for l in self.logs if "[hls-proxy:dump]" in l]
+            if len(dump_lines) >= 2:
+                break
+            threading.Event().wait(0.05)
+        saved = sorted(os.listdir(self.dump_dir))
+        self.assertTrue(any(name.startswith("video_init_") for name in saved))
+        self.assertTrue(any(name.startswith("video_002_") for name in saved))
+        self.assertFalse(any(name.startswith("video_001_") for name in saved))
+        self.assertEqual(len(dump_lines), 2)
+        seg_line = [l for l in dump_lines if "seg#2" in l][0]
+        self.assertIn("tfdt=2000", seg_line)
+        # 再取得しても二重に保存しない
+        with self._get(base + refs[2]) as response:
+            response.read()
+        dump_lines = [l for l in self.logs if "[hls-proxy:dump]" in l]
+        self.assertEqual(len(dump_lines), 2)
 
 
 if __name__ == "__main__":
