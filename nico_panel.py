@@ -1,6 +1,7 @@
 import re
 import html
 import bisect
+import time
 import webbrowser
 import threading
 import requests
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 from nico_update_check import UpdateNotice
 import nico_api
+import nico_icons
 
 
 # ウィンドウタイトル（メイン窓 / 分離時の左右パネル）
@@ -31,6 +33,37 @@ def window_title_for(detached: bool) -> str:
     return APP_TITLE_LEFT if detached else APP_TITLE
 
 
+class OwnerIconLabel(QLabel):
+    """検索結果・履歴の行に出す投稿者ミニアイコン（16px）
+
+    クリックは「投稿者検索」だけに使い、親の行（動画再生）へマウスイベントを
+    伝えない。QLabel のリンクと同じく、ここを押しても動画は始まらない。
+    """
+
+    clicked = Signal()
+
+    def __init__(self, size: int = 16, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(size, size)
+        self.setAlignment(Qt.AlignCenter)
+        self.setCursor(Qt.PointingHandCursor)
+        self._has_icon = False
+
+    def mousePressEvent(self, event):
+        # accept して親（VideoRowWidget）の mousePressEvent に渡さない
+        if event.button() == Qt.LeftButton:
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            event.accept()
+            self.clicked.emit()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class VideoRowWidget(QWidget):
     """検索結果1行（サムネイル＋タイトル＋投稿者リンク＋数値）
 
@@ -38,11 +71,13 @@ class VideoRowWidget(QWidget):
     サムネイルは `_queue_thumb` の遅延読み込みから `set_thumb` で届く。
 
     - タイトル・サムネイル・余白のクリック → 再生（play_requested）
-    - 投稿者名のリンク → その投稿者の動画一覧（owner_requested）
+    - 投稿者名のリンク / 丸い投稿者アイコン → その投稿者の動画一覧（owner_requested）
     - 横の 🌐 → ニコニコの投稿者ページをブラウザで開く（profile_requested）
 
     リンク以外のクリックは QLabel が受け取らず親へ伝わるので、
     再生の入口はこのウィジェットの mousePressEvent に置いている。
+    投稿者名・アイコンを押したときは「投稿者検索だけで動画は再生しない」を
+    守るため、リンク系の子ウィジェットに触れた直後は再生を抑止する。
     行の選択色は QListWidget が描くので、背景は透明にしておく。
     """
 
@@ -59,7 +94,10 @@ class VideoRowWidget(QWidget):
         self.owner_id = str(video.get("owner_id") or "")
         self.owner_name = video.get("owner") or ""
         self.owner_type = video.get("owner_type") or "user"
+        self.owner_icon_url = str(video.get("owner_icon_url") or "")
         self._theme = theme
+        # リンク系を押した直後は再生しない（イベントの伝播に頼らない保険）
+        self._suppress_play_until = 0.0
 
         self.setCursor(Qt.PointingHandCursor)
         # テーマの QSS は QWidget 全体に背景色を付けている。ここで透明に
@@ -97,11 +135,18 @@ class VideoRowWidget(QWidget):
         owner_row = QHBoxLayout()
         owner_row.setContentsMargins(0, 0, 0, 0)
         owner_row.setSpacing(4)
+        # 丸いミニアイコン（URL が無いときはグレーの人型プレースホルダ）
+        self.owner_icon = OwnerIconLabel(16)
+        self.owner_icon.clicked.connect(self._on_owner_icon_clicked)
+        self.owner_icon.installEventFilter(self)
+        owner_row.addWidget(self.owner_icon)
+
         self.owner_lbl = QLabel()
         self.owner_lbl.setTextFormat(Qt.RichText)
         self.owner_lbl.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
         self.owner_lbl.setStyleSheet("font-size:11px;")
         self.owner_lbl.linkActivated.connect(self._on_link)
+        self.owner_lbl.installEventFilter(self)
         owner_row.addWidget(self.owner_lbl)
 
         self.profile_lbl = QLabel()
@@ -111,6 +156,7 @@ class VideoRowWidget(QWidget):
         self.profile_lbl.setToolTip("ニコニコの投稿者ページをブラウザで開く")
         self.profile_lbl.setCursor(Qt.PointingHandCursor)
         self.profile_lbl.linkActivated.connect(self._on_link)
+        self.profile_lbl.installEventFilter(self)
         owner_row.addWidget(self.profile_lbl)
         owner_row.addStretch(1)
         # 投稿日は投稿者名と同じ行の右端へ（数値行を短くして切れにくくする）
@@ -143,6 +189,11 @@ class VideoRowWidget(QWidget):
     def eventFilter(self, obj, event):
         if obj is self.meta_lbl and event.type() == QEvent.Resize:
             self._fit_meta()
+        # 投稿者名・アイコン・🌐 を触ったら、その直後のクリックでは再生しない
+        if obj in (self.owner_lbl, self.profile_lbl, self.owner_icon) and event.type() in (
+                QEvent.MouseButtonPress, QEvent.MouseButtonRelease,
+                QEvent.MouseButtonDblClick):
+            self._suppress_play_until = time.monotonic() + 0.5
         return super().eventFilter(obj, event)
 
     def _fit_meta(self):
@@ -174,14 +225,22 @@ class VideoRowWidget(QWidget):
         if theme == "dark":
             self.title_lbl.setStyleSheet("font-size:12px; font-weight:600; color:#e6e6e6;")
             self.meta_lbl.setStyleSheet("color:#9aa0a6; font-size:10px;")
+            self.date_lbl.setStyleSheet("color:#9aa0a6; font-size:10px;")
         else:
             self.title_lbl.setStyleSheet("font-size:12px; font-weight:600; color:#1a1a1a;")
             self.meta_lbl.setStyleSheet("color:#777777; font-size:10px;")
+            self.date_lbl.setStyleSheet("color:#777777; font-size:10px;")
         self._fit_meta()
+        # アイコン未取得（URL なし / 読み込み前）はテーマに合う丸い代替を出す
+        self._apply_owner_placeholder()
         if not self.owner_name or self.owner_type == "hidden":
-            self.owner_lbl.setText('<span style="color:#888888;">投稿者非公開</span>')
+            text = "投稿者非公開" if self.owner_type == "hidden" else "投稿者不明"
+            self.owner_lbl.setText(f'<span style="color:#888888;">{text}</span>')
             self.profile_lbl.setText("")
+            self.owner_icon.setVisible(self.owner_type != "hidden")
+            self.owner_icon.setToolTip("投稿者情報がありません")
             return
+        self.owner_icon.setVisible(True)
         name = html.escape(self.owner_name)
         href = f"owner:{self.owner_type}:{self.owner_id}"
         self.owner_lbl.setText(
@@ -199,6 +258,33 @@ class VideoRowWidget(QWidget):
             )
         else:
             self.profile_lbl.setText("")
+        self.owner_icon.setToolTip(
+            f"{self.owner_name} の投稿動画をこのアプリで開く"
+            if self.owner_type != "channel"
+            else f"{self.owner_name} のチャンネルページをブラウザで開く"
+        )
+
+    def _apply_owner_placeholder(self):
+        """アイコン未取得の間もレイアウトが崩れないよう固定サイズの丸を出す"""
+        if getattr(self, "_has_owner_icon", False):
+            return
+        color = "#6b7280" if self._theme == "dark" else "#9aa0a6"
+        self.owner_icon.setPixmap(
+            nico_icons.make_avatar_placeholder(color, 16).pixmap(16, 16))
+
+    def set_owner_icon(self, pix: QPixmap):
+        """非同期で届いた投稿者アイコンを丸く切り抜いて貼る"""
+        rounded = nico_icons.rounded_avatar(pix, 16)
+        if rounded.isNull():
+            return
+        self.owner_icon.setPixmap(rounded)
+        self._has_owner_icon = True
+
+    def _on_owner_icon_clicked(self):
+        """アイコンのクリックも投稿者名と同じ（動画再生はしない）"""
+        if not self.owner_id or self.owner_type == "hidden":
+            return
+        self.owner_requested.emit(self.owner_id, self.owner_name, self.owner_type)
 
     def set_thumb(self, pix: QPixmap):
         """遅延読み込みで届いたサムネイルを貼る（切り抜き表示）"""
@@ -219,16 +305,20 @@ class VideoRowWidget(QWidget):
             self.profile_requested.emit(f"https://www.nicovideo.jp/{base}/{owner_id}")
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and self.video_id:
+        if (event.button() == Qt.LeftButton and self.video_id
+                and time.monotonic() >= self._suppress_play_until):
             self.play_requested.emit(self.video_id)
         super().mousePressEvent(event)
 
 
 class PanelSignals(QObject):
     home_loaded = Signal(list)
-    history_loaded = Signal(list)
+    # (履歴の項目, 取得元)
+    # 取得元は "account"（ニコ動のアカウント履歴）か "local"（このアプリで観た履歴）
+    history_loaded = Signal(list, str)
     search_loaded = Signal(int, list, str, bool)
     thumb_ready = Signal(object, str, bytes)
+    owner_icon_ready = Signal(object, str, bytes)
     error = Signal(str)
 
 
@@ -538,6 +628,7 @@ class SidePanelWidget(QWidget):
         self.signals.history_loaded.connect(self._on_history_loaded)
         self.signals.search_loaded.connect(self._on_search_loaded)
         self.signals.thumb_ready.connect(self._on_thumb_ready)
+        self.signals.owner_icon_ready.connect(self._on_owner_icon_ready)
         self.signals.error.connect(self._on_error)
 
         self.is_detached = False
@@ -555,6 +646,8 @@ class SidePanelWidget(QWidget):
         self.comment_times = []
         self.last_highlighted_row = -1
         self.thumb_cache = {}
+        # 投稿者アイコンの小さなキャッシュ（URL → QPixmap）
+        self.owner_icon_cache = {}
         self.thumb_pool = ThreadPoolExecutor(max_workers=4)
         # コメント一覧の文字サイズ（⚙ 設定から変更できる。テーマ切替では変わらない）
         self.comment_font_size = 13
@@ -671,6 +764,11 @@ class SidePanelWidget(QWidget):
             row = self.search_list.itemWidget(self.search_list.item(i))
             if isinstance(row, VideoRowWidget):
                 row.apply_theme(theme)
+        # 履歴の行も同じ（保持していないので、あれば適用）
+        for i in range(self.history_list.count()):
+            row = self.history_list.itemWidget(self.history_list.item(i))
+            if isinstance(row, VideoRowWidget):
+                row.apply_theme(theme)
 
     def set_detached_state(self, detached: bool):
         self.is_detached = detached
@@ -739,6 +837,57 @@ class SidePanelWidget(QWidget):
             self.thumb_cache.clear()
         self.thumb_cache[url] = pix
         self._apply_thumb(target, pix)
+
+    # --- 投稿者アイコン（検索結果・履歴の行） ---
+    def _queue_owner_icon(self, target, url: str):
+        """投稿者アイコンをバックグラウンドで取りに行く（無ければ何もしない）
+
+        取得前／URL が無い場合は行側が固定サイズの丸い代替を出しているので、
+        ここが遅れてもレイアウトは崩れない。
+        """
+        if not url:
+            return
+        if url in self.owner_icon_cache:
+            self._apply_owner_icon(target, self.owner_icon_cache[url])
+            return
+
+        def fetch():
+            try:
+                r = requests.get(url, timeout=8)
+                if r.status_code == 200 and r.content:
+                    self.signals.owner_icon_ready.emit(target, url, r.content)
+            except Exception:
+                pass
+
+        self.thumb_pool.submit(fetch)
+
+    def _apply_owner_icon(self, target, pix: QPixmap):
+        setter = getattr(target, "set_owner_icon", None)
+        if setter is None:
+            return
+        try:
+            setter(pix)
+        except RuntimeError:
+            pass
+
+    def _on_owner_icon_ready(self, target, url: str, data: bytes):
+        pix = QPixmap()
+        if not pix.loadFromData(data):
+            return
+        if len(self.owner_icon_cache) > 400:
+            self.owner_icon_cache.clear()
+        self.owner_icon_cache[url] = pix
+        self._apply_owner_icon(target, pix)
+
+    def _make_video_row(self, video: dict) -> "VideoRowWidget":
+        """動画1件分の行（再生・投稿者リンク・サムネ・アイコン）を作って繋ぐ"""
+        row = VideoRowWidget(video, self._current_theme)
+        row.play_requested.connect(self.play_requested.emit)
+        row.owner_requested.connect(self.open_owner_videos)
+        row.profile_requested.connect(webbrowser.open)
+        self._queue_thumb(row, video.get("thumb", ""), video.get("id", ""))
+        self._queue_owner_icon(row, video.get("owner_icon_url", ""))
+        return row
 
     # --- 1. ホームタブ ---
     def _build_home_tab(self):
@@ -1227,7 +1376,8 @@ class SidePanelWidget(QWidget):
         self.history_list.setIconSize(QSize(112, 63))
         self.history_list.setWordWrap(True)
         self.history_list.setSpacing(3)
-        self.history_list.itemClicked.connect(self._on_video_item_activated)
+        # 1行ずつ VideoRowWidget を載せる（投稿者名・アイコンを押しても
+        # 動画再生が始まらないよう、リストの itemClicked には繋がない）
         lay.addWidget(self.history_list, 1)
         self.tabs.addTab(w, "🕒 履歴")
 
@@ -1239,23 +1389,37 @@ class SidePanelWidget(QWidget):
         def worker():
             try:
                 items = nico_api.fetch_watch_history(page=1, page_size=50)
-                self.signals.history_loaded.emit(items)
+                self.signals.history_loaded.emit(items, "account")
             except Exception as e:
-                self.signals.error.emit(f"視聴履歴の取得エラー（ログイン状態を確認してください）: {e}")
+                # ログインしていない / API が落ちているときは、このアプリで
+                # 観たローカル履歴（投稿者アイコン付き）を出して空にしない
+                items = nico_api.load_history_entries(limit=50)
+                print(f"[history] アカウント履歴を取得できないためローカル履歴を使用: {e}")
+                self.signals.history_loaded.emit(items, "local")
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_history_loaded(self, items: list):
+    def _on_history_loaded(self, items: list, source: str = "account"):
         self.history_list.clear()
-        self.history_status.setText(f"直近 {len(items)}件の視聴履歴（クリックで再生）")
+        if source == "local":
+            if items:
+                self.history_status.setText(
+                    f"このアプリで観た直近 {len(items)}件（クリックで再生）")
+            else:
+                self.history_status.setText(
+                    "視聴履歴はまだありません（ログインするとアカウントの履歴も見られます）")
+        else:
+            self.history_status.setText(f"直近 {len(items)}件の視聴履歴（クリックで再生）")
         for v in items:
-            meta = f"{v['owner']}  {v['date']}" if v["owner"] else v["date"]
-            if v["view"]:
-                meta += f"  ▶{v['view']:,} 💬{v['comment']:,}"
-            item = QListWidgetItem(f"{v['title']}\n{meta}")
-            item.setData(Qt.UserRole, v["id"])
+            if not isinstance(v, dict) or not v.get("id"):
+                continue
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, v.get("id", ""))
+            item.setSizeHint(QSize(0, VideoRowWidget.ROW_HEIGHT))
             self.history_list.addItem(item)
-            self._queue_thumb(item, v.get("thumb", ""), v.get("id", ""))
+            # 昔の履歴データ（投稿者情報なし）でも「投稿者不明」で表示する
+            row = self._make_video_row(v)
+            self.history_list.setItemWidget(item, row)
 
     # --- 4. 検索結果タブ ---
     def _build_search_tab(self):
@@ -1283,7 +1447,8 @@ class SidePanelWidget(QWidget):
         self.search_list.setIconSize(QSize(112, 63))
         self.search_list.setWordWrap(True)
         self.search_list.setSpacing(3)
-        self.search_list.itemClicked.connect(self._on_video_item_activated)
+        # 行は VideoRowWidget がクリックを受ける（itemClicked は使わない）。
+        # 投稿者名・アイコンのクリックで親の再生シグナルが発火しないようにする。
         lay.addWidget(self.search_list, 1)
 
         pager = QHBoxLayout()
@@ -1382,19 +1547,34 @@ class SidePanelWidget(QWidget):
             item.setSizeHint(QSize(0, VideoRowWidget.ROW_HEIGHT))
             self.search_list.addItem(item)
 
-            # 行はカスタムウィジェット: タイトルを押せば再生、投稿者名を押せば
-            # その投稿者の動画一覧へ。サムネイルはこれまでどおり遅延読み込み。
-            row = VideoRowWidget(v, self._current_theme)
-            row.play_requested.connect(self.play_requested.emit)
-            row.owner_requested.connect(self.open_owner_videos)
-            row.profile_requested.connect(webbrowser.open)
+            # 行はカスタムウィジェット: タイトルを押せば再生、投稿者名/アイコンを
+            # 押せばその投稿者の動画一覧へ。サムネイルはこれまでどおり遅延読み込み。
+            row = self._make_video_row(v)
             self.search_list.setItemWidget(item, row)
-            self._queue_thumb(row, v.get("thumb", ""), v.get("id", ""))
 
     def _on_video_item_activated(self, item: QListWidgetItem):
+        """（予備）リスト項目から直接再生する。今は itemClicked に繋いでいない"""
         vid = item.data(Qt.UserRole)
         if vid:
             self.play_requested.emit(vid)
+
+    def add_comment(self, comment: dict):
+        """投稿したコメントをコメント一覧の正しい位置へ差し込む"""
+        try:
+            vpos = int(comment.get("vposMs") or 0)
+        except (TypeError, ValueError):
+            vpos = 0
+        sec = vpos / 1000.0
+        idx = bisect.bisect_right(self.comment_times, sec)
+        self.comment_times.insert(idx, sec)
+        mm, ss = divmod(vpos // 1000, 60)
+        item = QListWidgetItem(f"[{mm:02d}:{ss:02d}] {comment.get('body', '')}")
+        item.setData(Qt.UserRole, sec)
+        item.setFont(self._comment_item_font())
+        self.comment_list.insertItem(idx, item)
+        self.comment_count_lbl.setText(
+            f"コメント: {len(self.comment_times):,}件（クリックで移動）")
+        self.last_highlighted_row = -1
 
     def _on_error(self, msg: str):
         self.home_status.setText(msg)

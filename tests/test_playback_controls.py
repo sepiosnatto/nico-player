@@ -28,14 +28,17 @@ def _block(src, start_marker, end_marker):
 
 
 class SeekButtonLabelTest(unittest.TestCase):
-    """シークボタンが ←10s / 10s→ の短い表記になっている"""
+    """シークボタンが専用ベクターアイコン（10秒戻る / 進む）になっている"""
 
-    def test_short_labels(self):
+    def test_uses_dedicated_icons(self):
         src = _src()
-        self.assertIn('QPushButton("←10s")', src)
-        self.assertIn('QPushButton("10s→")', src)
-        self.assertNotIn('QPushButton("10秒戻る")', src)
-        self.assertNotIn('QPushButton("10秒進む")', src)
+        # 絵文字や文字ラベルではなく、テーマ追従のアイコンを使う
+        self.assertIn('nico_icons.make_icon("back10"', src)
+        self.assertIn('nico_icons.make_icon("forward10"', src)
+        self.assertNotIn('QPushButton("←10s")', src)
+        self.assertNotIn('QPushButton("10s→")', src)
+        self.assertIn("self.back10_btn.setIconSize(QSize(22, 22))", src)
+        self.assertIn("self.fwd10_btn.setIconSize(QSize(22, 22))", src)
 
     def test_tooltips_keep_japanese(self):
         src = _src()
@@ -51,7 +54,7 @@ class SeekButtonLabelTest(unittest.TestCase):
 
 
 class RepeatButtonTest(unittest.TestCase):
-    """🔁 リピート再生トグル"""
+    """リピート再生トグル（絵文字 🔁 を使わない専用アイコン）"""
 
     def setUp(self):
         self.src = _src()
@@ -63,15 +66,25 @@ class RepeatButtonTest(unittest.TestCase):
 
     def test_button_is_icon_only_and_toggle(self):
         block = _block(self.ctrl, "self.repeat_btn = QPushButton", "self.seek_slider = QSlider")
-        self.assertIn('QPushButton("🔁")', block)
+        self.assertIn("QPushButton()", block)
         self.assertIn("setCheckable(True)", block)
         self.assertIn("setChecked(False)", block)
         self.assertIn('setToolTip("リピート再生（オン / オフ）")', block)
         self.assertIn("self.repeat_btn.toggled.connect(self.toggle_repeat)", block)
+        self.assertIn("self.repeat_btn.setIconSize(QSize(20, 20))", block)
         # 固定幅 34〜36px（アイコンだけなので幅を取らない）
         width = re.search(r"self\.repeat_btn\.setFixedWidth\((\d+)\)", block)
         self.assertIsNotNone(width)
         self.assertIn(int(width.group(1)), (34, 35, 36))
+        # 青いカラー絵文字は使わない
+        self.assertNotIn("🔁", self.src)
+
+    def test_repeat_icon_is_made_by_nico_icons(self):
+        self.assertIn('nico_icons.make_icon(\n            "repeat", accent if self.repeat_btn.isChecked() else base, 20)',
+                      self.src)
+        toggle = _block(self.src, "def toggle_repeat", "def seek_to")
+        self.assertIn('nico_icons.icon_color(self._icon_theme, accent=bool(checked))', toggle)
+        self.assertIn('nico_icons.make_icon("repeat", color, 20)', toggle)
 
     def test_height_is_28(self):
         # 他の下部バーのボタンと同じ 28px に揃えている

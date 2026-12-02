@@ -14,12 +14,12 @@ if hasattr(os, "add_dll_directory"):
 
 import mpv
 import yt_dlp
-from PySide6.QtCore import Qt, QTimer, Signal, QObject, QUrl, QEvent, QRect, QPoint
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QUrl, QEvent, QRect, QPoint, QSize
 from PySide6.QtGui import QKeySequence, QShortcut, QDesktopServices, QCursor, QFontMetrics
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLineEdit, QPushButton, QSlider, QLabel, QSplitter, QMessageBox,
-    QDialog, QProgressDialog, QTextBrowser
+    QDialog, QProgressDialog, QTextBrowser, QFrame, QCheckBox, QComboBox,
 )
 from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -28,6 +28,8 @@ import nico_api
 import nico_stream
 import nico_updater
 import nico_vo
+import nico_icons
+import nico_titlebar
 from nico_panel import (SidePanelWidget, DetachedPanelWindow,
                         APP_TITLE, APP_TITLE_LEFT, APP_TITLE_RIGHT,
                         window_title_for)
@@ -281,6 +283,150 @@ class MainSignals(QObject):
     #   stream_failed : (トークン, エラー内容)
     stream_ready = Signal(int, object)
     stream_failed = Signal(int, str)
+    # コメント投稿（nvcomment API をバックグラウンドで叩く）
+    #   comment_posted : 投稿結果（no / id / body / commands / vposMs）
+    #   comment_post_failed : 画面にそのまま出せるエラーメッセージ
+    comment_posted = Signal(dict)
+    comment_post_failed = Signal(str)
+
+
+DIM_ICON_COLOR = "#8a8f98"
+
+
+class CommentCommandPanel(QFrame):
+    """コメントのコマンドを選ぶポップアップ（184 / 位置 / サイズ / 色）
+
+    普段は閉じていて、投稿バーの「コマンド」を押したときだけ開く。
+    選択内容は `commands()` でニコ動のコマンド配列になり、
+    投稿バー横の短い要約（例: 184・上・大・赤）に反映される。
+    """
+
+    changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent, Qt.Popup)
+        self.setObjectName("commentCmdPanel")
+        self.setFrameShape(QFrame.StyledPanel)
+        self.setMinimumWidth(300)
+        self._theme = "light"
+        self.color_name = "white"
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+
+        title = QLabel("コメントのコマンド")
+        title.setStyleSheet("font-weight: bold; font-size: 12px;")
+        lay.addWidget(title)
+
+        self.anon_chk = QCheckBox("184（匿名で投稿）")
+        self.anon_chk.setToolTip("ログイン中でも名前を出さずにコメントします（184）")
+        lay.addWidget(self.anon_chk)
+
+        pos_row = QHBoxLayout()
+        pos_row.setSpacing(6)
+        pos_row.addWidget(QLabel("位置"))
+        self.pos_combo = QComboBox()
+        for value, label in nico_api.COMMENT_POSITIONS:
+            self.pos_combo.addItem(label, value)
+        pos_row.addWidget(self.pos_combo, 1)
+        lay.addLayout(pos_row)
+
+        size_row = QHBoxLayout()
+        size_row.setSpacing(6)
+        size_row.addWidget(QLabel("サイズ"))
+        self.size_combo = QComboBox()
+        for value, label in nico_api.COMMENT_SIZES:
+            self.size_combo.addItem(label, value)
+        size_row.addWidget(self.size_combo, 1)
+        lay.addLayout(size_row)
+
+        color_lbl = QLabel("色")
+        lay.addWidget(color_lbl)
+        self.color_buttons = {}
+        color_grid = QHBoxLayout()
+        color_grid.setSpacing(4)
+        color_names = {
+            "white": "白", "red": "赤", "pink": "ピンク", "orange": "オレンジ",
+            "yellow": "黄", "green": "緑", "cyan": "水色", "blue": "青",
+            "purple": "紫", "black": "黒",
+        }
+        for name in nico_api.COMMENT_COLOR_NAMES:
+            btn = QPushButton()
+            btn.setCheckable(True)
+            btn.setFixedSize(22, 22)
+            btn.setToolTip(color_names.get(name, name))
+            btn.setProperty("colorName", name)
+            btn.clicked.connect(lambda _=False, n=name: self._select_color(n))
+            self.color_buttons[name] = btn
+            color_grid.addWidget(btn)
+        lay.addLayout(color_grid)
+
+        self.extra_input = QLineEdit()
+        self.extra_input.setPlaceholderText("自由入力（例: ue big red）")
+        lay.addWidget(self.extra_input)
+
+        self.preview_lbl = QLabel("")
+        self.preview_lbl.setStyleSheet("font-size: 11px;")
+        self.preview_lbl.setWordWrap(True)
+        lay.addWidget(self.preview_lbl)
+
+        self.anon_chk.toggled.connect(self._on_changed)
+        self.pos_combo.currentIndexChanged.connect(self._on_changed)
+        self.size_combo.currentIndexChanged.connect(self._on_changed)
+        self.extra_input.textChanged.connect(self._on_changed)
+
+        self.apply_theme("light")
+        self._select_color("white", emit=False)
+
+    def commands(self) -> list:
+        return nico_api.build_comment_commands(
+            anonymous=self.anon_chk.isChecked(),
+            position=self.pos_combo.currentData() or "naka",
+            size=self.size_combo.currentData() or "medium",
+            color=self.color_name,
+            extra=self.extra_input.text(),
+        )
+
+    def summary(self) -> str:
+        return nico_api.describe_comment_commands(self.commands())
+
+    def _select_color(self, name: str, emit: bool = True):
+        self.color_name = name
+        for key, btn in self.color_buttons.items():
+            btn.setChecked(key == name)
+        self._update_color_styles()
+        self._on_changed(emit=emit)
+
+    def _update_color_styles(self):
+        border = "#5b84c4" if self._theme == "dark" else "#4a90e2"
+        plain = "#4e5058" if self._theme == "dark" else "#c8ccd2"
+        for name, btn in self.color_buttons.items():
+            bg = nico_api.NICO_COLORS.get(name, "#FFFFFF")
+            edge = border if btn.isChecked() else plain
+            width = 3 if btn.isChecked() else 1
+            btn.setStyleSheet(
+                "QPushButton { background-color: %s; border: %dpx solid %s;"
+                " border-radius: 11px; padding: 0; }" % (bg, width, edge))
+
+    def apply_theme(self, theme: str):
+        self._theme = "dark" if theme == "dark" else "light"
+        if self._theme == "dark":
+            self.setStyleSheet(
+                "#commentCmdPanel { background-color:#26272b; border:1px solid #4e5058;"
+                " border-radius:6px; }")
+            self.preview_lbl.setStyleSheet("font-size:11px; color:#b5bac1;")
+        else:
+            self.setStyleSheet(
+                "#commentCmdPanel { background-color:#ffffff; border:1px solid #c8ccd2;"
+                " border-radius:6px; }")
+            self.preview_lbl.setStyleSheet("font-size:11px; color:#666666;")
+        self._update_color_styles()
+
+    def _on_changed(self, *_args, emit: bool = True):
+        self.preview_lbl.setText("投稿コマンド: " + (self.summary() or "なし"))
+        if emit:
+            self.changed.emit()
 
 
 class LoginDialog(QDialog):
@@ -495,6 +641,9 @@ class NicoPlayerWindow(QMainWindow):
         self.signals.update_progress.connect(self.on_update_progress)
         self.signals.update_ready.connect(self.on_update_ready)
         self.signals.update_failed.connect(self.on_update_failed)
+        # コメント投稿の結果（ワーカースレッド → メインスレッド）
+        self.signals.comment_posted.connect(self.on_comment_posted)
+        self.signals.comment_post_failed.connect(self.on_comment_post_failed)
 
         self.duration_sec = 0.0
         self.current_pos = None
@@ -549,6 +698,8 @@ class NicoPlayerWindow(QMainWindow):
         except (TypeError, ValueError):
             self.comment_font_size = 13
         self.comment_font_size = max(10, min(24, self.comment_font_size))
+        # アイコンの線色は今のテーマに合わせる（apply_theme で更新される）
+        self._icon_theme = "dark" if self.config.get("theme") == "dark" else "light"
         self.ass_path = os.path.join(BASE_DIR, "_danmaku_temp.ass")
         # 実際に mpv へ渡している ASS（一時キャッシュ再生中はキャッシュ側を指す）
         self._play_ass_path = self.ass_path
@@ -612,19 +763,38 @@ class NicoPlayerWindow(QMainWindow):
         video_lay.setSpacing(6)
 
         # 上段: URL・再生などのバー
+        # プレイヤー左上のタイトルオーバーレイが動画に重ならないよう、
+        # 上段は1行だけの高さ（30px）に抑える
         self.top_bar_widget = QWidget()
         top_bar = QHBoxLayout(self.top_bar_widget)
         top_bar.setContentsMargins(0, 0, 0, 0)
         top_bar.setSpacing(6)
+
+        # URL 入力欄と「URL から再生」ボタンは 1 つの角丸枠に収める。
+        # 下の再生 / 一時停止と同じ三角アイコンだと押し間違えるので、
+        # URL 側は枠付きの専用アイコンにして「アドレスバー」として見せる。
+        self.url_bar = QFrame()
+        self.url_bar.setObjectName("urlBar")
+        self.url_bar.setFixedHeight(30)
+        url_lay = QHBoxLayout(self.url_bar)
+        url_lay.setContentsMargins(2, 2, 2, 2)
+        url_lay.setSpacing(2)
+
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("ニコニコ動画のURL または sm番号（例: sm41250626）")
         # 左ペインが狭いときはボタンを潰さず、URL 欄が先に縮むようにする
         self.url_input.setMinimumWidth(120)
         self.url_input.returnPressed.connect(lambda: self.load_video(self.url_input.text()))
 
-        self.play_btn = QPushButton("再生")
-        self.play_btn.setToolTip("読込・再生")
+        self.play_btn = QPushButton()
+        self.play_btn.setToolTip("URL から読み込んで再生")
+        self.play_btn.setFixedSize(26, 26)
+        self.play_btn.setIconSize(QSize(18, 18))
+        self.play_btn.setCursor(Qt.PointingHandCursor)
         self.play_btn.clicked.connect(lambda: self.load_video(self.url_input.text()))
+
+        url_lay.addWidget(self.url_input, 1)
+        url_lay.addWidget(self.play_btn, 0)
 
         self.cache_play_btn = QPushButton("一括読込再生")
         self.cache_play_btn.setToolTip(
@@ -656,19 +826,18 @@ class NicoPlayerWindow(QMainWindow):
         self.settings_btn.setCursor(Qt.PointingHandCursor)
         self.settings_btn.clicked.connect(self.open_settings)
 
-        for b in (self.play_btn, self.cache_play_btn, self.save_btn,
+        for b in (self.cache_play_btn, self.save_btn,
                   self.danmaku_btn, self.settings_btn):
             b.setFixedHeight(28)
             b.setCursor(Qt.PointingHandCursor)
 
-        top_bar.addWidget(self.url_input, 1)
-        top_bar.addWidget(self.play_btn)
+        top_bar.addWidget(self.url_bar, 1)
         top_bar.addWidget(self.cache_play_btn)
         top_bar.addWidget(self.save_btn)
         top_bar.addWidget(self.danmaku_btn)
         top_bar.addWidget(self.settings_btn)
-        # URL 欄は余った幅をもらう。狭いときはここが縮み、ボタンは読める幅を保つ
-        top_bar.setStretchFactor(self.url_input, 1)
+        # URL 枠は余った幅をもらう。狭いときはここが縮み、ボタンは読める幅を保つ
+        top_bar.setStretchFactor(self.url_bar, 1)
 
         # 中段: 動画
         self.video_container = QWidget()
@@ -684,24 +853,31 @@ class NicoPlayerWindow(QMainWindow):
         ctrl_bar = QHBoxLayout(self.ctrl_bar_widget)
         ctrl_bar.setContentsMargins(0, 0, 0, 0)
         ctrl_bar.setSpacing(6)
-        self.pause_btn = QPushButton("⏸")
+        self.pause_btn = QPushButton()
         self.pause_btn.setToolTip("再生 / 一時停止")
         self.pause_btn.setFixedWidth(40)
+        self.pause_btn.setIconSize(QSize(18, 18))
         self.pause_btn.clicked.connect(self.toggle_pause)
 
-        self.back10_btn = QPushButton("←10s")
+        self.back10_btn = QPushButton()
         self.back10_btn.setToolTip("10秒戻る")
+        self.back10_btn.setFixedWidth(38)
+        self.back10_btn.setIconSize(QSize(22, 22))
         self.back10_btn.clicked.connect(lambda: self.seek_relative(-10))
-        self.fwd10_btn = QPushButton("10s→")
+        self.fwd10_btn = QPushButton()
         self.fwd10_btn.setToolTip("10秒進む")
+        self.fwd10_btn.setFixedWidth(38)
+        self.fwd10_btn.setIconSize(QSize(22, 22))
         self.fwd10_btn.clicked.connect(lambda: self.seek_relative(10))
 
-        # 🔁 リピート再生: 同じ動画を繰り返し観たいときに使うトグル
-        # （mpv の loop-file を inf / no で切り替える。アイコンだけのボタン）
-        self.repeat_btn = QPushButton("🔁")
+        # リピート再生: 同じ動画を繰り返し観たいときに使うトグル
+        # （mpv の loop-file を inf / no で切り替える。アイコンだけのボタン。
+        #  ON のときはアイコンの色をアクセント色に変え、押された背景色と合わせて示す）
+        self.repeat_btn = QPushButton()
         self.repeat_btn.setCheckable(True)
         self.repeat_btn.setChecked(False)
         self.repeat_btn.setFixedWidth(35)
+        self.repeat_btn.setIconSize(QSize(20, 20))
         self.repeat_btn.setToolTip("リピート再生（オン / オフ）")
         self.repeat_btn.toggled.connect(self.toggle_repeat)
 
@@ -745,10 +921,60 @@ class NicoPlayerWindow(QMainWindow):
         ctrl_bar.addWidget(self.win_max_btn)
         ctrl_bar.addWidget(self.full_btn)
 
-        # 左ペインを組み立てる（上バー / 動画 / 下操作バー）
+        # 左ペインを組み立てる（上バー / 動画 / 下操作バー / コメント投稿バー）
+        # コメント投稿バー: 左パネル（動画側）の最下部。操作バーの下に
+        # [コマンド] ＋ 入力欄（Enter で送信）＋ [送信] のスリムな1行を置く。
+        self.comment_bar_widget = QWidget()
+        self.comment_bar_widget.setObjectName("commentBar")
+        cbar = QHBoxLayout(self.comment_bar_widget)
+        cbar.setContentsMargins(0, 3, 0, 0)
+        cbar.setSpacing(6)
+
+        self.cmd_btn = QPushButton("コマンド")
+        self.cmd_btn.setFixedHeight(28)
+        self.cmd_btn.setCursor(Qt.PointingHandCursor)
+        self.cmd_btn.setToolTip("コメントのコマンド（184 / 位置 / サイズ / 色）を選ぶ")
+        self.cmd_btn.clicked.connect(self.toggle_command_panel)
+
+        self.cmd_summary_lbl = QLabel("")
+        self.cmd_summary_lbl.setObjectName("cmdSummary")
+        self.cmd_summary_lbl.setMaximumWidth(170)
+        self.cmd_summary_lbl.setStyleSheet("font-size: 11px;")
+        self.cmd_summary_lbl.setToolTip("選択中のコマンド")
+
+        self.comment_input = QLineEdit()
+        self.comment_input.setPlaceholderText("コメントを入力...（Enter で送信）")
+        self.comment_input.setFixedHeight(28)
+        self.comment_input.returnPressed.connect(self.send_comment)
+
+        self.comment_status_lbl = QLabel("")
+        self.comment_status_lbl.setStyleSheet("font-size: 11px;")
+        self.comment_status_lbl.setMaximumWidth(220)
+        self.comment_status_lbl.setVisible(False)
+
+        self.comment_send_btn = QPushButton("送信")
+        self.comment_send_btn.setFixedSize(64, 28)
+        self.comment_send_btn.setCursor(Qt.PointingHandCursor)
+        self.comment_send_btn.clicked.connect(self.send_comment)
+
+        cbar.addWidget(self.cmd_btn)
+        cbar.addWidget(self.cmd_summary_lbl)
+        cbar.addWidget(self.comment_input, 1)
+        cbar.addWidget(self.comment_status_lbl)
+        cbar.addWidget(self.comment_send_btn)
+
+        # コマンドのポップアップ（普段は閉じている）
+        self.cmd_panel = CommentCommandPanel(self)
+        self.cmd_panel.changed.connect(self._update_cmd_summary)
+        self._comment_sending = False
+        self._comment_status_token = 0
+        self.current_detail = None
+        self._update_cmd_summary()
+
         video_lay.addWidget(self.top_bar_widget)
         video_lay.addWidget(self.video_container, 1)
         video_lay.addWidget(self.ctrl_bar_widget)
+        video_lay.addWidget(self.comment_bar_widget)
 
         # 右ペイン（分離対象のパネル）
         self.panel = SidePanelWidget()
@@ -957,6 +1183,8 @@ class NicoPlayerWindow(QMainWindow):
             self.settings_dlg = SettingsDialog(self)
         self.settings_dlg.sync_from_host()
         self.settings_dlg.show()
+        nico_titlebar.apply_dark_title_bar(
+            self.settings_dlg, self._icon_theme == "dark")
         self.settings_dlg.raise_()
         self.settings_dlg.activateWindow()
 
@@ -1094,6 +1322,7 @@ class NicoPlayerWindow(QMainWindow):
             row.addWidget(close_btn)
 
         lay.addLayout(row)
+        nico_titlebar.apply_dark_title_bar(dlg, self._icon_theme == "dark")
         dlg.exec()
 
     def _pick_update_asset(self, release: dict) -> dict:
@@ -1309,6 +1538,8 @@ class NicoPlayerWindow(QMainWindow):
         if "account.nicovideo.jp" not in self._login_dlg.web.url().toString():
             self._login_dlg.web.setUrl(QUrl("https://account.nicovideo.jp/login"))
         self._login_dlg.show()
+        nico_titlebar.apply_dark_title_bar(
+            self._login_dlg, self._icon_theme == "dark")
         self._login_dlg.raise_()
         self._login_dlg.activateWindow()
 
@@ -1323,6 +1554,9 @@ class NicoPlayerWindow(QMainWindow):
             self._sync_detached_geometry()
             self.detached_win.setWindowTitle(APP_TITLE_RIGHT)
             self.detached_win.show()
+            # 分離直後のタイトルバーも今のテーマに合わせる
+            nico_titlebar.apply_dark_title_bar(
+                self.detached_win, self._icon_theme == "dark")
             self.resize(max(640, self.width() - 360), self.height())
         else:
             self.detached_win.hide()
@@ -1369,10 +1603,41 @@ class NicoPlayerWindow(QMainWindow):
             self.settings_dlg.show()
             self.settings_dlg.raise_()
             self.settings_dlg.activateWindow()
+        # ウィンドウフラグの付け直しでタイトルバーが戻ることがあるので再度適用
+        self._apply_title_bar_theme()
 
     def toggle_theme(self):
         cur = self.config.get("theme", "light")
         self.set_theme("dark" if cur == "light" else "light")
+
+    def _apply_button_icons(self):
+        """再生・シーク・リピート・URL 再生のアイコンをテーマ色で描き直す"""
+        base = nico_icons.icon_color(self._icon_theme)
+        accent = nico_icons.icon_color(self._icon_theme, accent=True)
+        dim = DIM_ICON_COLOR
+        try:
+            self.play_btn.setIcon(nico_icons.make_icon(
+                "url_play", base if self.play_btn.isEnabled() else dim, 18))
+        except Exception:
+            pass
+        self.back10_btn.setIcon(nico_icons.make_icon("back10", base, 22))
+        self.fwd10_btn.setIcon(nico_icons.make_icon("forward10", base, 22))
+        self.repeat_btn.setIcon(nico_icons.make_icon(
+            "repeat", accent if self.repeat_btn.isChecked() else base, 20))
+        self._sync_pause_button()
+
+    def _apply_title_bar_theme(self):
+        """Windows のタイトルバーもテーマに合わせる（他 OS では何もしない）"""
+        dark = self._icon_theme == "dark"
+        nico_titlebar.apply_to_windows(
+            (self, self.detached_win, self.settings_dlg, self._login_dlg), dark)
+
+    def _set_play_button_state(self, loading: bool, message: str = ""):
+        """URL 隣の再生ボタンの読み込み中表示（アイコンは消さずに暗くする）"""
+        self.play_btn.setEnabled(not loading)
+        self.play_btn.setToolTip(message or "URL から読み込んで再生")
+        color = DIM_ICON_COLOR if loading else nico_icons.icon_color(self._icon_theme)
+        self.play_btn.setIcon(nico_icons.make_icon("url_play", color, 18))
 
     def apply_theme(self, theme: str):
         app = QApplication.instance()
@@ -1411,6 +1676,23 @@ class NicoPlayerWindow(QMainWindow):
                     background-color: #202124;
                 }
                 #sidePanel[detached="true"] { border-left: none; }
+                /* URL アドレスバー: 入力欄と URL 再生ボタンを 1 つの枠にまとめる
+                   （下の再生/一時停止との押し間違いを防ぐ） */
+                #urlBar {
+                    background-color: #2b2d31; border: 1px solid #4e5058;
+                    border-radius: 6px;
+                }
+                #urlBar QLineEdit {
+                    background: transparent; border: none; padding: 0 4px;
+                }
+                #urlBar QPushButton {
+                    border: none; background: transparent; padding: 0;
+                }
+                #urlBar QPushButton:hover { background-color: #404249; border-radius: 5px; }
+                #urlBar QPushButton:disabled { background: transparent; }
+                /* コメント投稿バーは操作バーと区切る1本線だけ引く */
+                #commentBar { border-top: 1px solid #3f4147; padding-top: 2px; }
+                #commentBar QLabel { color: #b5bac1; }
                 QTabWidget::pane { border: 1px solid #3f4147; }
                 QTabBar::tab { background-color: #2b2d31; color: #b5bac1; padding: 5px 8px; border: 1px solid #3f4147; }
                 QTabBar::tab:selected { background-color: #383a40; color: #ffffff; border-bottom: 2px solid #5b84c4; }
@@ -1442,10 +1724,31 @@ class NicoPlayerWindow(QMainWindow):
                     background-color: #fbfcfd;
                 }
                 #sidePanel[detached="true"] { border-left: none; }
+                /* URL アドレスバー: 入力欄と URL 再生ボタンを 1 つの枠にまとめる */
+                #urlBar {
+                    background-color: #ffffff; border: 1px solid #c8ccd2;
+                    border-radius: 6px;
+                }
+                #urlBar QLineEdit {
+                    background: transparent; border: none; padding: 0 4px;
+                }
+                #urlBar QPushButton {
+                    border: none; background: transparent; padding: 0;
+                }
+                #urlBar QPushButton:hover { background-color: #eceff3; border-radius: 5px; }
+                #urlBar QPushButton:disabled { background: transparent; }
+                /* コメント投稿バーは操作バーと区切る1本線だけ引く */
+                #commentBar { border-top: 1px solid #e1e4e9; padding-top: 2px; }
+                #commentBar QLabel { color: #6b7280; }
             """)
         # QSS を貼り直すとウィジェットのフォントが初期化されることがあるので、
         # 設定中のコメント文字サイズを掛け直す（テーマ切替でサイズが戻らないように）
         self.panel.set_comment_font_size(self.comment_font_size)
+        # アイコンの線色もテーマに追従させる（絵文字を使わないのでここで描き直す）
+        self._icon_theme = theme
+        self._apply_button_icons()
+        self.cmd_panel.apply_theme(theme)
+        self._apply_title_bar_theme()
         if self.settings_dlg is not None:
             self.settings_dlg.update_theme(theme)
 
@@ -1470,6 +1773,7 @@ class NicoPlayerWindow(QMainWindow):
             self._was_maximized_before_fs = self.isMaximized()
             self.top_bar_widget.hide()
             self.ctrl_bar_widget.hide()
+            self.comment_bar_widget.hide()
             # 動画全画面の邪魔にならないよう、更新の通知も隠す
             if self.panel.update_notice_row.isVisible():
                 self.panel.update_notice_row.setVisible(False)
@@ -1496,6 +1800,7 @@ class NicoPlayerWindow(QMainWindow):
         self.centralWidget().layout().setContentsMargins(6, 6, 6, 6)
         self.top_bar_widget.show()
         self.ctrl_bar_widget.show()
+        self.comment_bar_widget.show()
         if getattr(self, "_notice_hidden_by_fullscreen", False):
             self._notice_hidden_by_fullscreen = False
             self.panel.update_notice_row.setVisible(bool(self.panel.update_notice_btn.text()))
@@ -1533,8 +1838,8 @@ class NicoPlayerWindow(QMainWindow):
         self._audio_dry_since = None
         self._audio_retry_count = 0
         self.play_btn.setEnabled(False)
-        self.play_btn.setText("読込中...")
-        self.play_btn.setToolTip("動画を読み込み中...")
+        # 読み込み中はアイコンを暗くする（文字にするとアドレスバーからはみ出す）
+        self._set_play_button_state(True, "動画を読み込み中...")
         self._apply_mpv_ytdl_options()
         # 復帰時に設定した start（開始位置）が残っていると通常再生が途中から
         # 始まってしまうので、新規読み込み時は必ずデフォルトに戻す
@@ -1980,14 +2285,10 @@ class NicoPlayerWindow(QMainWindow):
         """読み込み状態を再生ボタンの表示で伝える（空文字で通常へ戻す）"""
         try:
             if message:
-                self.play_btn.setEnabled(False)
-                self.play_btn.setText("読込中...")
-                self.play_btn.setToolTip(message)
+                self._set_play_button_state(True, message)
                 _log(f"[stream] {message}")
             else:
-                self.play_btn.setEnabled(True)
-                self.play_btn.setText("再生")
-                self.play_btn.setToolTip("読込・再生")
+                self._set_play_button_state(False)
         except Exception:
             pass
 
@@ -2141,12 +2442,19 @@ class NicoPlayerWindow(QMainWindow):
             _log(f"[stream] 別の動画に切り替わったため古い読込結果を破棄: {url}")
             return
         self.play_btn.setEnabled(True)
-        self.play_btn.setText("再生")
+        self._set_play_button_state(False)
         self._set_playback_title(detail.get("title", ""))
         # ストリーミング再生へ戻ったので、前の一時キャッシュは手放す
         self._playing_local = False
         self._play_ass_path = ass_path
         self.current_comments = comments or []
+        self.current_detail = detail
+        # ローカル視聴履歴にも投稿者（名前・ID・アイコン）付きで残す。
+        # ログインしていなくても履歴タブに出せるようにするため。
+        try:
+            nico_api.record_watch_history(detail)
+        except Exception as e:
+            _log(f"[history] ローカル履歴の記録に失敗: {e}")
         self._release_temp_cache(2.0)
 
         self.panel.set_video_detail(detail)
@@ -2181,7 +2489,7 @@ class NicoPlayerWindow(QMainWindow):
 
     def on_error(self, msg: str):
         self.play_btn.setEnabled(True)
-        self.play_btn.setText("再生")
+        self._set_play_button_state(False)
         if self._downloading:
             self._set_downloading(False)
         if not self._cache_busy:
@@ -2745,14 +3053,14 @@ class NicoPlayerWindow(QMainWindow):
         self._sync_pause_button()
 
     def _sync_pause_button(self):
-        """再生中は ⏸、一時停止中は ▶ を下部バーに出す"""
+        """再生中は一時停止アイコン、一時停止中は再生アイコンを下部バーに出す"""
         try:
             paused = bool(self.player.pause)
         except Exception:
-            return
-        text = "▶" if paused else "⏸"
-        if self.pause_btn.text() != text:
-            self.pause_btn.setText(text)
+            paused = False
+        color = nico_icons.icon_color(self._icon_theme)
+        self.pause_btn.setIcon(
+            nico_icons.make_icon("play" if paused else "pause", color, 18))
 
     def toggle_danmaku(self, checked: bool):
         self.player.sub_visibility = checked
@@ -2764,15 +3072,152 @@ class NicoPlayerWindow(QMainWindow):
         self.player.volume = val
 
     def toggle_repeat(self, checked: bool):
-        """🔁 リピート再生のオン／オフ（mpv の loop-file を切り替える）"""
+        """リピート再生のオン／オフ（mpv の loop-file を切り替える）
+
+        アイコンはテーマ色を基準に、ON のときだけアクセント色へ変える。
+        """
         try:
             self.player["loop-file"] = "inf" if checked else "no"
         except Exception:
             pass
+        try:
+            color = nico_icons.icon_color(self._icon_theme, accent=bool(checked))
+            self.repeat_btn.setIcon(nico_icons.make_icon("repeat", color, 20))
+        except Exception:
+            pass
+
+    # --- コメント投稿（左パネル最下部の投稿バー）-------------------------
+    def toggle_command_panel(self):
+        """「コマンド」ボタンでポップアップを開閉する（ボタンの上に出す）"""
+        if self.cmd_panel.isVisible():
+            self.cmd_panel.hide()
+            return
+        self.cmd_panel.adjustSize()
+        g = self.cmd_btn.mapToGlobal(QPoint(0, 0))
+        x = g.x()
+        y = g.y() - self.cmd_panel.height() - 4
+        if y < 0:
+            y = g.y() + self.cmd_btn.height() + 4
+        self.cmd_panel.move(x, y)
+        self.cmd_panel.show()
+        self.cmd_panel.raise_()
+
+    def _update_cmd_summary(self):
+        """コマンドボタン横の短い要約（例: 184・上・大・赤）を更新する"""
+        try:
+            summary = self.cmd_panel.summary()
+            commands = self.cmd_panel.commands()
+        except Exception:
+            summary, commands = "", []
+        self.cmd_summary_lbl.setText(summary)
+        self.cmd_summary_lbl.setToolTip(
+            "選択中のコマンド: " + (" ".join(commands) if commands else "なし（通常コメント）"))
+
+    def _set_comment_status(self, text: str, error: bool = False,
+                            auto_clear: bool = False):
+        """投稿バー内の小さな状態表示（ダイアログを出さずに邪魔しない）"""
+        self.comment_status_lbl.setText(text)
+        if self._icon_theme == "dark":
+            color = "#ff6b6b" if error else "#5ad18a"
+        else:
+            color = "#c0392b" if error else "#1e7e46"
+        self.comment_status_lbl.setStyleSheet(f"font-size:11px; color:{color};")
+        self.comment_status_lbl.setToolTip(text)
+        self.comment_status_lbl.setVisible(bool(text))
+        self._comment_status_token += 1
+        if auto_clear:
+            token = self._comment_status_token
+            QTimer.singleShot(6000, lambda: self._clear_comment_status(token))
+
+    def _clear_comment_status(self, token: int):
+        if token != self._comment_status_token:
+            return
+        self.comment_status_lbl.clear()
+        self.comment_status_lbl.setVisible(False)
+
+    def send_comment(self):
+        """入力欄のコメントを現在の再生位置に投稿する（Enter / 送信ボタン）"""
+        if self._comment_sending:
+            return
+        body = self.comment_input.text().strip()
+        if not body:
+            self._set_comment_status("コメントを入力してください", error=True, auto_clear=True)
+            return
+        if not self.current_detail:
+            self._set_comment_status("動画を読み込んでから送信できます", error=True, auto_clear=True)
+            return
+
+        commands = self.cmd_panel.commands()
+        try:
+            vpos_ms = int(round(max(0.0, float(self.current_pos or 0.0)) * 1000))
+        except (TypeError, ValueError):
+            vpos_ms = 0
+
+        self._comment_sending = True
+        self.comment_send_btn.setEnabled(False)
+        self.comment_send_btn.setText("送信中")
+        self._set_comment_status("送信中...")
+        detail = self.current_detail
+
+        def worker():
+            try:
+                result = nico_api.post_comment(detail, body, commands, vpos_ms)
+                self.signals.comment_posted.emit(result)
+            except Exception as e:
+                message = getattr(e, "message", None) or str(e)
+                self.signals.comment_post_failed.emit(message)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_comment_posted(self, result: dict):
+        """投稿成功: コメント一覧・弾幕・入力欄にすぐ反映する"""
+        self._comment_sending = False
+        self.comment_send_btn.setEnabled(True)
+        self.comment_send_btn.setText("送信")
+
+        result = result or {}
+        # 投稿中に別の動画へ切り替わっていたら、この結果は今の一覧に足さない
+        posted_video = str(result.get("video_id") or "")
+        current_video = str((self.current_detail or {}).get("id") or "")
+        belongs_here = not posted_video or not current_video or posted_video == current_video
+        style = nico_api.comment_style_from_commands(result.get("commands"))
+        try:
+            vpos = int(result.get("vposMs") or 0)
+        except (TypeError, ValueError):
+            vpos = 0
+        comment = {
+            "vposMs": vpos,
+            "body": result.get("body", ""),
+            "pos": style["pos"],
+            "color": style["color"],
+            "size": style["size"],
+        }
+        if comment["body"] and belongs_here:
+            self.current_comments.append(comment)
+            self.current_comments.sort(key=lambda c: c.get("vposMs", 0))
+            # 再生中の弾幕（ASS）に即時反映
+            self._regenerate_danmaku()
+            # コメント一覧にも差し込む（全件作り直さない）
+            try:
+                self.panel.add_comment(comment)
+            except Exception as e:
+                _log(f"[comment] コメント一覧への反映に失敗: {e}")
+
+        self.comment_input.clear()
+        no = result.get("no")
+        self._set_comment_status(
+            f"送信しました（#{no}）" if no else "送信しました",
+            error=False, auto_clear=True)
+
+    def on_comment_post_failed(self, message: str):
+        self._comment_sending = False
+        self.comment_send_btn.setEnabled(True)
+        self.comment_send_btn.setText("送信")
+        self._set_comment_status((message or "送信に失敗しました").replace("\n", " "),
+                                 error=True)
 
     def seek_to(self, sec: float):
         self.player.seek(sec, reference="absolute")
-
     def seek_relative(self, delta: float):
         self.player.seek(delta, reference="relative")
 

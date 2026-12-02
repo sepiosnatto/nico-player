@@ -61,7 +61,8 @@ NVAPI_JSON = {
                 "registeredAt": "2011-09-17T19:00:28+09:00",
                 "count": {"view": 18826817, "comment": 1585600},
                 "thumbnail": {"middleUrl": "https://example.test/thumb.M"},
-                "owner": {"ownerType": "user", "type": "user", "id": "449061", "name": "黒うさ"},
+                "owner": {"ownerType": "user", "type": "user", "id": "449061", "name": "黒うさ",
+                          "iconUrl": "https://example.test/icon.jpg"},
             },
             {
                 "id": "so12345",
@@ -98,6 +99,7 @@ class SearchApiTest(unittest.TestCase):
         self.assertEqual(first["owner"], "黒うさ")
         self.assertEqual(first["owner_id"], "449061")
         self.assertEqual(first["owner_type"], "user")
+        self.assertEqual(first["owner_icon_url"], "https://example.test/icon.jpg")
         self.assertEqual(first["date"], "2011-09-17")
         self.assertEqual(first["view"], 18826817)
         self.assertTrue(first["thumb"].startswith("https://"))
@@ -231,6 +233,39 @@ class RowWidgetTest(unittest.TestCase):
         row.apply_theme("light")
         self.assertIn("#0066cc", row.owner_lbl.text())
 
+    def test_owner_icon_label_is_fixed_16px(self):
+        row = self._row(owner_icon_url="https://example.test/icon.jpg")
+        self.assertEqual((row.owner_icon.width(), row.owner_icon.height()), (16, 16))
+        # URL の読み込み前でも丸い代替アイコンでレイアウトが崩れない
+        self.assertIsNotNone(row.owner_icon.pixmap())
+        self.assertFalse(row.owner_icon.pixmap().isNull())
+
+    def test_owner_icon_click_opens_owner_not_video(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtCore import Qt, QPoint
+        row = self._row(owner_icon_url="https://example.test/icon.jpg")
+        owners, played = [], []
+        row.owner_requested.connect(lambda i, n, t: owners.append((i, n, t)))
+        row.play_requested.connect(played.append)
+        QTest.mouseClick(row.owner_icon, Qt.LeftButton, pos=QPoint(8, 8))
+        self.assertEqual(owners, [("449061", "黒うさ", "user")])
+        self.assertEqual(played, [])
+
+    def test_owner_name_click_does_not_play(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtCore import Qt, QPoint
+        row = self._row()
+        played = []
+        row.play_requested.connect(played.append)
+        QTest.mouseClick(row.owner_lbl, Qt.LeftButton, pos=QPoint(5, 5))
+        self.assertEqual(played, [])
+
+    def test_missing_owner_falls_back_without_link(self):
+        row = self._row(owner="", owner_id="", owner_type="user")
+        self.assertIn("投稿者不明", row.owner_lbl.text())
+        self.assertNotIn("<a ", row.owner_lbl.text())
+        row._on_owner_icon_clicked()  # 例外にならない
+
     def test_title_click_plays_video(self):
         from PySide6.QtTest import QTest
         from PySide6.QtCore import Qt, QPoint
@@ -311,6 +346,80 @@ class SearchListTest(unittest.TestCase):
         src = _src()
         self.assertIn("self.search_list.setItemWidget(item, row)", src)
         self.assertIn("row.owner_requested.connect(self.open_owner_videos)", src)
+
+    def test_lists_do_not_use_item_clicked_for_playback(self):
+        """投稿者名・アイコンのクリックが行の再生に化けないよう itemClicked は使わない"""
+        src = _src()
+        self.assertNotIn("self.search_list.itemClicked", src)
+        self.assertNotIn("self.history_list.itemClicked", src)
+
+
+class HistoryRowTest(unittest.TestCase):
+    """履歴タブの行にも投稿者リンク・アイコンが出る（古いデータでも壊れない）"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _qt_app()
+        try:
+            from nico_panel import SidePanelWidget  # noqa: F401
+        except ImportError as e:
+            raise unittest.SkipTest(f"PySide6 unavailable: {e}")
+
+    def _panel(self):
+        from nico_panel import SidePanelWidget
+        panel = SidePanelWidget()
+        panel.show()
+        self.app.processEvents()
+        self.addCleanup(panel.deleteLater)
+        return panel
+
+    def test_history_rows_have_owner_link_and_icon(self):
+        from nico_panel import VideoRowWidget
+        panel = self._panel()
+        items = [{
+            "id": "sm1", "title": "履歴の動画", "owner": "黒うさ",
+            "owner_id": "449061", "owner_type": "user",
+            "owner_icon_url": "https://example.test/i.jpg",
+            "date": "2026-11-30 12:34", "view": 5, "comment": 1, "thumb": "",
+        }]
+        panel._on_history_loaded(items, "local")
+        self.app.processEvents()
+        self.assertEqual(panel.history_list.count(), 1)
+        row = panel.history_list.itemWidget(panel.history_list.item(0))
+        self.assertIsInstance(row, VideoRowWidget)
+        self.assertIn('href="owner:user:449061"', row.owner_lbl.text())
+        self.assertEqual((row.owner_icon.width(), row.owner_icon.height()), (16, 16))
+        self.assertIn("このアプリで観た", panel.history_status.text())
+
+    def test_old_history_without_owner_does_not_crash(self):
+        from nico_panel import VideoRowWidget
+        panel = self._panel()
+        panel._on_history_loaded([{"id": "sm2", "title": "古い履歴", "date": ""}], "account")
+        self.app.processEvents()
+        row = panel.history_list.itemWidget(panel.history_list.item(0))
+        self.assertIsInstance(row, VideoRowWidget)
+        self.assertIn("投稿者不明", row.owner_lbl.text())
+        self.assertNotIn("<a ", row.owner_lbl.text())
+
+    def test_history_falls_back_to_local_json(self):
+        panel = self._panel()
+        captured = {}
+        panel.signals.history_loaded.connect(
+            lambda items, source: captured.update(items=items, source=source))
+        local = [{"id": "sm3", "title": "ローカル", "owner": "a",
+                  "owner_id": "1", "owner_type": "user",
+                  "owner_icon_url": ""}]
+        with mock.patch("nico_api.fetch_watch_history", side_effect=RuntimeError("401")), \
+             mock.patch("nico_api.load_history_entries", return_value=local):
+            panel.load_history()
+            deadline = 0
+            import time as _time
+            while "source" not in captured and deadline < 200:
+                self.app.processEvents()
+                _time.sleep(0.01)
+                deadline += 1
+        self.assertEqual(captured.get("source"), "local")
+        self.assertEqual([v["id"] for v in captured.get("items", [])], ["sm3"])
 
 
 if __name__ == "__main__":

@@ -674,8 +674,16 @@ def fetch_video_detail_and_comments(watch_url: str):
     owner_raw = w4.get("owner") or {}
     tags_raw = (w4.get("tags") or w4.get("tag") or {}).get("items") or []
 
-    owner_id = str(owner_raw.get("id") or "")
-    owner_name = owner_raw.get("nickname") or ""
+    # 投稿者アイコンは $watchV4.owner が匿名閲覧だと null のことがある。
+    # その場合は metadata.jsonLd.owner.iconUrl（検索エンジン向けの構造化データ）
+    # から拾う。どちらも無ければ空文字（UI 側は丸い代替アイコンを出す）。
+    meta_owner = (((w4.get("metadata") or {}).get("jsonLd") or {}).get("owner") or {})
+    owner_icon_url = (owner_raw.get("iconUrl") or meta_owner.get("iconUrl") or "")
+    owner_type = "channel" if v.get("isChannelVideo") else str(
+        owner_raw.get("ownerType") or meta_owner.get("type") or "user")
+
+    owner_id = str(owner_raw.get("id") or "") or str(meta_owner.get("id") or "")
+    owner_name = owner_raw.get("nickname") or meta_owner.get("name") or ""
     if not owner_id and v.get("id"):
         try:
             t_res = requests.get(f"https://ext.nicovideo.jp/api/getthumbinfo/{v['id']}", timeout=5)
@@ -698,9 +706,13 @@ def fetch_video_detail_and_comments(watch_url: str):
         "mylistCount": (v.get("count") or {}).get("mylist", 0),
         "registeredAt": (v.get("registeredAt") or "")[:10],
         "tags": [t.get("name", "") for t in tags_raw if t.get("name")],
+        "thumb": (v.get("thumbnail") or {}).get("middle", "")
+                 or (v.get("thumbnail") or {}).get("normal", ""),
         "owner": {
             "id": owner_id,
             "name": owner_name or "投稿者不明",
+            "type": owner_type,
+            "icon_url": owner_icon_url,
         },
     }
 
@@ -713,6 +725,21 @@ def fetch_video_detail_and_comments(watch_url: str):
     )
 
     nv = w4["comment"]["nvComment"]
+    # コメント投稿先（メインスレッド）の情報を詳細に持たせておく。
+    # 視聴ページによっては threads が無いので、その場合は空にして
+    # 送信時に「動画を読み込み直してください」と案内する（落ちない）。
+    comment_meta = w4.get("comment") or {}
+    main_thread = next(
+        (t for t in (comment_meta.get("threads") or [])
+         if t.get("isPostTarget")),
+        None,
+    )
+    detail["comment"] = {
+        "server": nv.get("server") or "",
+        "thread_id": str((main_thread or {}).get("id") or ""),
+        "thread_key": nv.get("threadKey") or "",
+    }
+
     c_res = sess.post(
         f"{nv['server']}/v1/threads",
         json={"params": nv["params"], "threadKey": nv["threadKey"], "additionals": {}},
@@ -794,6 +821,7 @@ def fetch_home_videos(kind: str = "recommend") -> list:
                 "owner": actor.get("name", ""),
                 "owner_id": str(actor.get("id") or ""),
                 "owner_type": "user",
+                "owner_icon_url": actor.get("iconUrl") or "",
                 "view": 0,
                 "comment": 0,
                 "date": (act.get("createdAt") or "")[:10],
@@ -844,6 +872,7 @@ def fetch_watch_history(page: int = 1, page_size: int = 50) -> list:
             "owner": owner.get("name") or "",
             "owner_id": str(owner.get("id") or ""),
             "owner_type": owner.get("ownerType") or owner.get("type") or "user",
+            "owner_icon_url": owner.get("iconUrl") or "",
             "view": cnt.get("view", 0),
             "comment": cnt.get("comment", 0),
             "date": viewed or (v.get("registeredAt") or "")[:10],
@@ -913,6 +942,7 @@ def _search_videos_nvapi(query: str, is_tag: bool, sort_key: str, page: int):
             "owner": owner.get("name") or "",
             "owner_id": str(owner.get("id") or ""),
             "owner_type": owner.get("ownerType") or owner.get("type") or "user",
+            "owner_icon_url": owner.get("iconUrl") or "",
             "view": cnt.get("view", 0),
             "comment": cnt.get("comment", 0),
             "date": (v.get("registeredAt") or "")[:10],
@@ -958,6 +988,7 @@ def _search_videos_snapshot(query: str, is_tag: bool, sort_key: str, page: int):
             "owner": "",
             "owner_id": channel_id or user_id,
             "owner_type": "channel" if channel_id and not user_id else "user",
+            "owner_icon_url": "",
             "view": v.get("viewCounter", 0),
             "comment": v.get("commentCounter", 0),
             "date": (v.get("startTime") or "")[:10],
@@ -1000,6 +1031,7 @@ def fetch_user_videos(user_id: str, page: int = 1):
             "owner": owner.get("name") or "",
             "owner_id": str(owner.get("id") or ""),
             "owner_type": owner.get("ownerType") or owner.get("type") or "user",
+            "owner_icon_url": owner.get("iconUrl") or "",
             "view": cnt.get("view", 0),
             "comment": cnt.get("comment", 0),
             "date": (e.get("registeredAt") or "")[:10],
@@ -1036,6 +1068,7 @@ def fetch_mylist_videos(mylist_id: str, page: int = 1):
             "owner": owner.get("name") or "",
             "owner_id": str(owner.get("id") or ""),
             "owner_type": owner.get("ownerType") or owner.get("type") or "user",
+            "owner_icon_url": owner.get("iconUrl") or "",
             "view": cnt.get("view", 0),
             "comment": cnt.get("comment", 0),
             "date": (v.get("registeredAt") or "")[:10],
@@ -1056,3 +1089,305 @@ def fetch_mylist_videos(mylist_id: str, page: int = 1):
         has_next = page * 100 < total
 
     return ml.get("name", f"mylist/{mylist_id}"), total, bool(has_next), items
+
+
+# ---------------------------------------------------------------------------
+# コメント投稿（nvcomment API）
+# ---------------------------------------------------------------------------
+# 流れ（2022 年以降の現行 API。2026年時点も public.nvcomment.nicovideo.jp）:
+#   1. 視聴ページの nvComment.server / threads[isPostTarget=true].id を使う
+#   2. GET  https://nvapi.nicovideo.jp/v1/comment/keys/post?threadId=...
+#      → data.postKey（未ログインは 401 UNAUTHORIZED）
+#   3. POST {server}/v1/threads/{threadId}/comments
+#      body: videoId / commands / body / vposMs / postKey
+#      → meta.status 201 で成功（data.no がコメント番号）
+COMMENT_KEYS_URL = "https://nvapi.nicovideo.jp/v1/comment/keys/post"
+COMMENT_MAX_LENGTH = 75
+
+COMMENT_HEADERS = {
+    "X-Frontend-Id": "6",
+    "X-Frontend-Version": "0",
+    "Content-Type": "application/json",
+}
+
+# コマンドパレットに出す基本10色（NICO_COLORS の並びから）
+COMMENT_COLOR_NAMES = (
+    "white", "red", "pink", "orange", "yellow",
+    "green", "cyan", "blue", "purple", "black",
+)
+COMMENT_POSITIONS = (("naka", "通常"), ("ue", "上"), ("shita", "下"))
+COMMENT_SIZES = (("medium", "標準"), ("big", "大"), ("small", "小"))
+
+LOGIN_REQUIRED_MSG = (
+    "コメント送信にはログインが必要です。\n"
+    "右上の ⚙ 設定 →「ログイン」からニコニコ動画にログインしてください。"
+)
+
+
+class CommentPostError(Exception):
+    """コメント投稿に失敗した理由（画面にそのまま出せる日本語メッセージ付き）"""
+
+    def __init__(self, message: str, status_code=None):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+def build_comment_commands(anonymous: bool = False, position: str = "naka",
+                           size: str = "medium", color: str = "white",
+                           extra: str = "") -> list:
+    """UI の選択内容からニコ動のコマンド配列を作る
+
+    - 184  : 匿名（ログイン中でも匿名コメントとして投稿）
+    - ue / shita : 画面の上 / 下に固定（naka は指定なし）
+    - big / small : 文字サイズ（medium は指定なし）
+    - 色名 : 白は既定なので指定なし。NICO_COLORS に無い名前は無視する
+    - extra : 自由入力欄。空白区切りで追加（重複は除く）
+    """
+    commands = []
+    if anonymous:
+        commands.append("184")
+    if position in ("ue", "shita"):
+        commands.append(position)
+    if size in ("big", "small"):
+        commands.append(size)
+    if color and color != "white" and color in NICO_COLORS:
+        commands.append(color)
+    for token in re.split(r"[\s\u3000]+", (extra or "").strip()):
+        if token and token not in commands:
+            commands.append(token)
+    return commands
+
+
+def _commands_to_style(commands) -> dict:
+    """コマンド配列から弾幕用の pos / size / color を取り出す
+
+    取得したコメントと同じ形（pos / color / size）に合わせる。
+    大文字の色名や #RRGGBB にも一応対応する。
+    """
+    pos, size, color = "naka", "medium", "#FFFFFF"
+    for cmd in commands or []:
+        if not isinstance(cmd, str):
+            continue
+        if cmd in ("ue", "shita"):
+            pos = cmd
+        elif cmd in ("big", "small"):
+            size = cmd
+        elif cmd in NICO_COLORS:
+            color = NICO_COLORS[cmd]
+        elif re.fullmatch(r"#[0-9a-fA-F]{6}", cmd):
+            color = cmd
+    return {"pos": pos, "size": size, "color": color}
+
+
+def comment_style_from_commands(commands) -> dict:
+    """投稿したコメントを画面・弾幕へ出すときの見た目"""
+    return _commands_to_style(commands)
+
+
+def describe_comment_commands(commands) -> str:
+    """コマンドボタン横に出す短い要約（例: 184・上・大・赤）"""
+    commands = commands or []
+    parts = []
+    if "184" in commands:
+        parts.append("184")
+    pos_name = dict(COMMENT_POSITIONS).get(
+        next((c for c in commands if c in ("ue", "shita")), "naka"))
+    size_name = dict(COMMENT_SIZES).get(
+        next((c for c in commands if c in ("big", "small")), "medium"))
+    color_cmd = next((c for c in commands if c in NICO_COLORS and c != "white"), None)
+    color_names = {
+        "white": "白", "red": "赤", "pink": "ピンク", "orange": "オレンジ",
+        "yellow": "黄", "green": "緑", "cyan": "水色", "blue": "青",
+        "purple": "紫", "black": "黒",
+    }
+    parts.append(pos_name)
+    parts.append(size_name)
+    parts.append(color_names.get(color_cmd, "白"))
+    extras = [c for c in commands
+              if c not in ("184", "ue", "shita", "big", "small") and c not in NICO_COLORS]
+    if extras:
+        parts.append(" ".join(extras))
+    return "・".join(parts)
+
+
+def comment_post_target(detail: dict):
+    """詳細情報から (コメントサーバー, 投稿先スレッドID) を取り出す"""
+    info = (detail or {}).get("comment") or {}
+    server = str(info.get("server") or "").rstrip("/")
+    thread_id = str(info.get("thread_id") or "")
+    if not server or not thread_id:
+        raise CommentPostError(
+            "コメントの投稿先が分かりませんでした。動画を読み込み直してから送信してください。")
+    return server, thread_id
+
+
+def fetch_comment_post_key(thread_id: str, session=None) -> str:
+    """投稿用の postKey を取得する（未ログインは CommentPostError）"""
+    sess = session or make_requests_session()
+    try:
+        res = sess.get(
+            COMMENT_KEYS_URL,
+            params={"threadId": str(thread_id)},
+            headers={"X-Frontend-Id": "6", "X-Frontend-Version": "0"},
+            timeout=10,
+        )
+    except Exception as e:
+        raise CommentPostError(f"コメントの送信準備に失敗しました（通信エラー）: {e}")
+
+    status = int(getattr(res, "status_code", 0) or 0)
+    try:
+        data = res.json()
+    except Exception:
+        data = {}
+    meta_code = int(((data.get("meta") or {}).get("status")) or status or 0)
+
+    if status in (401, 403) or meta_code in (401, 403):
+        raise CommentPostError(LOGIN_REQUIRED_MSG, status or meta_code)
+    if status >= 400 or meta_code >= 400:
+        raise CommentPostError(
+            f"コメントの送信準備に失敗しました（サーバー応答 {status or meta_code}）",
+            status or meta_code)
+    post_key = ((data.get("data") or {}).get("postKey")) or ""
+    if not post_key:
+        raise CommentPostError("コメントの送信準備に失敗しました（postKey を取得できません）。")
+    return post_key
+
+
+def post_comment(detail: dict, body: str, commands=None, vpos_ms: int = 0,
+                 session=None) -> dict:
+    """ニコ動へコメントを1件投稿する
+
+    戻り値: {"no": コメント番号, "id": コメントID, "body": 本文,
+             "commands": コマンド配列, "vposMs": 投稿位置(ms)}
+    失敗時は CommentPostError（画面にそのまま出せる message を持つ）。
+    """
+    body = (body or "").strip()
+    if not body:
+        raise CommentPostError("コメントが空です。")
+    if len(body) > COMMENT_MAX_LENGTH:
+        raise CommentPostError(
+            f"コメントは{COMMENT_MAX_LENGTH}文字以内で入力してください（今は{len(body)}文字）。")
+
+    commands = list(commands or [])
+    server, thread_id = comment_post_target(detail)
+    video_id = str((detail or {}).get("id") or "")
+    post_key = fetch_comment_post_key(thread_id, session)
+    sess = session or make_requests_session()
+
+    try:
+        vpos_ms = max(0, int(vpos_ms))
+    except (TypeError, ValueError):
+        vpos_ms = 0
+
+    payload = {
+        "videoId": video_id,
+        "commands": commands,
+        "body": body,
+        "vposMs": vpos_ms,
+        "postKey": post_key,
+    }
+    try:
+        res = sess.post(
+            f"{server}/v1/threads/{thread_id}/comments",
+            json=payload,
+            headers=COMMENT_HEADERS,
+            timeout=15,
+        )
+    except Exception as e:
+        raise CommentPostError(f"コメントを送信できませんでした（通信エラー）: {e}")
+
+    status = int(getattr(res, "status_code", 0) or 0)
+    try:
+        data = res.json()
+    except Exception:
+        data = {}
+    code = int(((data.get("meta") or {}).get("status")) or status or 0)
+
+    if code == 201 or status == 201:
+        info = data.get("data") or {}
+        return {
+            "no": info.get("no"),
+            "id": str(info.get("id") or ""),
+            "body": body,
+            "commands": commands,
+            "vposMs": vpos_ms,
+            "video_id": video_id,
+        }
+    if code in (401, 403) or status in (401, 403):
+        raise CommentPostError(LOGIN_REQUIRED_MSG, status or code)
+    if code == 429 or status == 429:
+        raise CommentPostError(
+            "コメントを送信できませんでした。短時間に送信しすぎています。少し待ってからお試しください。",
+            429)
+    if code == 400 or status == 400:
+        raise CommentPostError(
+            "コメントを投稿できませんでした。NG ワードやコマンドの指定を確認してください。", 400)
+    raise CommentPostError(
+        f"コメントを送信できませんでした（サーバー応答 {status or code}）",
+        status or code)
+
+
+# ---------------------------------------------------------------------------
+# ローカル視聴履歴（このアプリで観た動画）
+# ---------------------------------------------------------------------------
+# アカウントの視聴履歴はログインが無いと取れない。このアプリで再生した動画は
+# owner（名前・ID・アイコン）付きでローカルにも残し、履歴タブのフォールバック
+# として使う（アカウント履歴の各行にも同じ項目が入る）。
+HISTORY_PATH = os.path.join(BASE_DIR, "nico_history.json")
+
+
+def history_entry_from_detail(detail: dict) -> dict:
+    """動画の詳細情報から履歴1件分（投稿者情報つき）を作る"""
+    detail = detail or {}
+    owner = detail.get("owner") or {}
+    return {
+        "id": detail.get("id", ""),
+        "title": detail.get("title", ""),
+        "owner": owner.get("name") or "",
+        "owner_id": str(owner.get("id") or ""),
+        "owner_type": owner.get("type") or "user",
+        "owner_icon_url": owner.get("icon_url") or "",
+        "date": detail.get("registeredAt", ""),
+        "view": detail.get("viewCount", 0) or 0,
+        "comment": detail.get("commentCount", 0) or 0,
+        "thumb": detail.get("thumb", ""),
+    }
+
+
+def load_history_entries(path: str = "", limit: int = 0) -> list:
+    """ローカル履歴を新しい順で読む（壊れていても空リストで返す）"""
+    path = path or HISTORY_PATH
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        data = data.get("items") or []
+    if not isinstance(data, list):
+        return []
+    items = [e for e in data if isinstance(e, dict) and e.get("id")]
+    if limit:
+        items = items[:int(limit)]
+    return items
+
+
+def record_watch_history(detail: dict, path: str = "") -> list:
+    """再生した動画をローカル履歴の先頭に記録する（同じ動画は最新へ移す）"""
+    entry = history_entry_from_detail(detail)
+    if not entry["id"]:
+        return load_history_entries(path)
+    path = path or HISTORY_PATH
+    entries = [e for e in load_history_entries(path) if e.get("id") != entry["id"]]
+    entries.insert(0, entry)
+    entries = entries[:200]
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(entries, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except Exception as e:
+        print(f"[history] ローカル履歴の保存に失敗: {e}")
+    return entries

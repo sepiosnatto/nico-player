@@ -324,9 +324,12 @@ class ButtonLabelTest(unittest.TestCase):
 
     def test_icon_only_buttons_are_kept(self):
         texts = self._button_texts("nico_player.py") + self._button_texts("nico_panel.py")
-        # アイコンだけのボタンは変更しない（消えていないこと）
-        for icon in ("⚙", "⬇", "💬", "⏸", "🔄", "🔁"):
+        # 絵文字のアイコンボタンは残す（再生・シーク・リピートは nico_icons へ移行済み）
+        for icon in ("⚙", "⬇", "💬", "🔄"):
             self.assertIn(icon, texts)
+        # 再生 / 一時停止 / リピートはベクターアイコンなので絵文字ボタンは無い
+        for icon in ("⏸", "🔁"):
+            self.assertNotIn(icon, texts)
 
 
 class MainSignalConnectionTest(unittest.TestCase):
@@ -337,7 +340,7 @@ class MainSignalConnectionTest(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             src = f.read()
         start = src.index("class MainSignals(QObject):")
-        end = src.index("class LoginDialog(QDialog):")
+        end = src.index("\nclass ", start + 1)
         block = src[start:end]
         names = re.findall(r"^\s{4}(\w+) = Signal\(", block, re.M)
         self.assertIn("update_progress", names)
