@@ -912,9 +912,15 @@ class EncryptedDumpTest(unittest.TestCase):
             threading.Event().wait(0.05)
         self.assertEqual(len(lines), 1)
         self.assertIn("decrypted=yes", lines[0])
+        self.assertIn("decfull=yes", lines[0])
         self.assertIn("tfdt=2000", lines[0])
         saved = sorted(os.listdir(self.dump_dir))
         self.assertTrue(any(name.endswith(".dec-head") for name in saved))
+        dec_files = [name for name in saved if name.endswith(".dec")]
+        self.assertEqual(len(dec_files), 1)
+        with open(os.path.join(self.dump_dir, dec_files[0]), "rb") as fh:
+            # パディングを取り除いた平文セグメントそのものが保存される
+            self.assertEqual(fh.read(), _fake_segment(2000))
 
 
 class FileDumpToggleTest(unittest.TestCase):

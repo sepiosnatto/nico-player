@@ -865,6 +865,37 @@ class HlsProxy:
                 return plain
             limit *= 4
 
+    def _decrypt_dump_full(self, stream: _Stream, info: dict,
+                           data: bytes) -> Optional[bytes]:
+        """暗号化セグメントの全体を復号して返す（検証用の ``.dec`` 保存用）
+
+        先頭だけの復号（ :meth:`_decrypt_dump_prefix` ）と同じ鍵・IV を
+        使い、末尾の PKCS#7 パディングは取り除く。
+        """
+        track = info.get("track") or "-"
+        with stream.lock:
+            key_info = stream.key_info.get(track)
+        if not key_info or str(key_info.get("method", "")).upper() != "AES-128":
+            return None
+        key = self._fetch_key_bytes(stream, track)
+        if key is None:
+            return None
+        iv = key_info.get("iv")
+        if iv is None:
+            index = info.get("index")
+            if index is None:
+                return None
+            iv = int(index).to_bytes(16, "big")
+        count = len(data) - (len(data) % 16)
+        if count <= 0:
+            return None
+        plain = aes128_cbc_decrypt(key, iv, data[:count])
+        if plain:
+            pad = plain[-1]
+            if 1 <= pad <= 16 and plain[-pad:] == bytes([pad]) * pad:
+                plain = plain[:-pad]
+        return plain
+
     @staticmethod
     def _read_dump_segments_file() -> set:
         """設定ファイル ``hls_dump_segs.txt`` から保存対象の番号を読む
@@ -979,6 +1010,18 @@ class HlsProxy:
                         fh.write(plain)
                 except Exception:
                     pass
+                # 全体を復号したファイルも残す（実プレイヤーでの再現検証用）
+                try:
+                    full = self._decrypt_dump_full(stream, info, data)
+                except Exception:
+                    full = None
+                if full is not None:
+                    try:
+                        with open(path + ".dec", "wb") as fh:
+                            fh.write(full)
+                        suffix += " decfull=yes"
+                    except Exception:
+                        pass
         line = (f"[hls-proxy:dump] track={track} {label} size={len(data)} "
                 f"boxes={boxes} saved={path}{suffix}")
         if partial:
