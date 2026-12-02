@@ -708,5 +708,58 @@ class LightweightOverwriteTest(unittest.TestCase):
         self.assertIn("if ($ReplaceInternal -and (Test-Path -LiteralPath $BackupDir))", code)
 
 
+class ApplyUpdateTest(unittest.TestCase):
+    """apply_update が選んだ zip と土台世代をヘルパーに渡しているか"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nico_test_")
+
+    def tearDown(self):
+        import glob
+        import shutil
+
+        for p in glob.glob(os.path.join(tempfile.gettempdir(), "nico_player_update_*.ps1")):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_apply_update_wires_compat_into_script(self):
+        src = os.path.join(self.tmp, "pkg", "nico_player")
+        os.makedirs(src)
+        with open(os.path.join(src, "nico_player.exe"), "wb") as f:
+            f.write(b"MZ")
+        target = os.path.join(self.tmp, "target")
+        os.makedirs(target)
+        info = {
+            "work_dir": os.path.join(self.tmp, "w"),
+            "zip_path": os.path.join(self.tmp, "w", nico_updater.UPDATE_PACKAGE_NAME),
+            "package_root": src,
+            "target_dir": target,
+            "pid": 99,
+            "asset": {"kind": "update"},
+            "runtime_compat": "1",
+        }
+        captured = {}
+
+        def fake_launch(path):
+            captured["script"] = path
+            return object()
+
+        with mock.patch("nico_updater.prepare_update", return_value=info), \
+                mock.patch("nico_updater.launch_update_helper", side_effect=fake_launch):
+            out = nico_updater.apply_update(
+                {"version": "1.0.4"}, asset={"kind": "update", "url": "https://example.com/u.zip"}
+            )
+
+        with open(captured["script"], "r", encoding="utf-8-sig") as f:
+            code = f.read()
+        self.assertIn("$NewVersion    = '1.0.4'", code)
+        self.assertIn("$NewRuntimeCompat = '1'", code)
+        self.assertIn("$ReplaceInternal  = $false", code)  # _internal 入りでないので軽量
+        self.assertEqual(out["script_path"], captured["script"])
+
+
 if __name__ == "__main__":
     unittest.main()
