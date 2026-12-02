@@ -395,6 +395,123 @@ class RetryAndLogTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# 診断ログ（プレイリスト要約・セグメント位置）
+# ---------------------------------------------------------------------------
+
+_VIDEO_12S = """#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXTINF:6.0,
+vseg1.ts
+#EXTINF:6.0,
+vseg2.ts
+#EXT-X-ENDLIST
+"""
+
+_AUDIO_18S = """#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXTINF:6.0,
+aseg1.ts
+#EXTINF:6.0,
+aseg2.ts
+#EXTINF:6.0,
+aseg3.ts
+#EXT-X-ENDLIST
+"""
+
+
+class PlaylistDiagTest(unittest.TestCase):
+    def setUp(self):
+        self.upstream = FakeUpstream()
+        self.logs = []
+        self.proxy = nico_hls_proxy.HlsProxy(log=self.logs.append, backoff=0.01)
+        self.addCleanup(self.proxy.close)
+        self.addCleanup(self.upstream.close)
+        self.upstream.route("/video.m3u8", _VIDEO_12S,
+                            content_type="application/vnd.apple.mpegurl")
+        self.upstream.route("/audio.m3u8", _AUDIO_18S,
+                            content_type="application/vnd.apple.mpegurl")
+        self.upstream.route("/vseg1.ts", b"V1")
+        self.upstream.route("/vseg2.ts", b"V2")
+
+    def _get(self, url):
+        return urllib.request.urlopen(url, timeout=10)
+
+    def _register(self):
+        return self.proxy.register_stream(
+            self.upstream.base + "/video.m3u8",
+            self.upstream.base + "/audio.m3u8",
+        )
+
+    def _playlist_lines(self, track):
+        return [line for line in self.logs
+                if "[hls-proxy:playlist]" in line and f"track={track}" in line]
+
+    def test_playlist_summary_is_logged_per_track(self):
+        local = self._register()
+        with self._get(local.video_url) as response:
+            response.read()
+        lines = self._playlist_lines("video")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("segments=2", lines[0])
+        self.assertIn("total=12.0s", lines[0])
+        self.assertIn("endlist=yes", lines[0])
+        self.assertIn("last=vseg2.ts", lines[0])
+        # 署名トークンや上流クエリは診断ログにも残らない
+        self.assertNotIn("SECRET", lines[0])
+
+    def test_same_playlist_is_not_logged_twice(self):
+        local = self._register()
+        for _ in range(2):
+            with self._get(local.video_url) as response:
+                response.read()
+        self.assertEqual(len(self._playlist_lines("video")), 1)
+
+    def test_duration_mismatch_between_video_and_audio_warns(self):
+        local = self._register()
+        with self._get(local.video_url) as response:
+            response.read()
+        with self._get(local.audio_url) as response:
+            response.read()
+        joined = "\n".join(self.logs)
+        self.assertIn("[hls-proxy:warn]", joined)
+        self.assertIn("video=12.0s", joined)
+        self.assertIn("audio=18.0s", joined)
+
+    def test_segment_failure_log_includes_segment_position(self):
+        self.upstream.route("/vseg2.ts", b"", fail=99, fail_status=500)
+        local = self._register()
+        with self._get(local.video_url) as response:
+            body = response.read().decode("utf-8")
+        refs = re.findall(r"/s/" + local.token + r"/r/([0-9a-f-]+)", body)
+        self.assertEqual(len(refs), 2)
+        base = f"http://127.0.0.1:{self.proxy.port}"
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self._get(base + "/s/" + local.token + "/r/" + refs[1])
+        self.assertEqual(caught.exception.code, 502)
+        err_lines = [line for line in self.logs if "[hls-proxy:err]" in line]
+        self.assertTrue(err_lines)
+        self.assertIn("seg#1", err_lines[-1])
+        self.assertIn("end=12.0s", err_lines[-1])
+        self.assertIn("name=vseg2.ts", err_lines[-1])
+
+    def test_playlist_refetch_after_progress_logs_last_requested_segment(self):
+        local = self._register()
+        base = f"http://127.0.0.1:{self.proxy.port}"
+        with self._get(local.video_url) as response:
+            body = response.read().decode("utf-8")
+        refs = re.findall(r"/s/" + local.token + r"/r/([0-9a-f-]+)", body)
+        with self._get(base + "/s/" + local.token + "/r/" + refs[0]) as response:
+            self.assertEqual(response.read(), b"V1")
+        # セグメント要求が進んだ後の再取得では、最後の要求位置つきで再記録される
+        with self._get(local.video_url) as response:
+            response.read()
+        lines = self._playlist_lines("video")
+        self.assertEqual(len(lines), 2)
+        self.assertIn("last_requested=seg#0", lines[1])
+        self.assertIn("end=6.0s", lines[1])
+
+
+# ---------------------------------------------------------------------------
 # nico_player への組み込み
 # ---------------------------------------------------------------------------
 

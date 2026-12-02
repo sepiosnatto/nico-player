@@ -16,6 +16,15 @@
 * ネットワークエラー・タイムアウト・5xx/429 は短いバックオフで数回リトライ。
   だめなら ``[hls-proxy:err]`` を伏字 URL で記録して 502 を返す
   （mpv 側の再接続・ウォッチドッグが拾える状態にする）。
+* 診断ログ: メディアプレイリストを返すたび（内容が変わったときだけ）に
+  ``[hls-proxy:playlist]`` へセグメント数・合計尺・``#EXT-X-ENDLIST`` の
+  有無・最終セグメントを記録する。映像と音声で合計尺が食い違えば
+  ``[hls-proxy:warn]`` も出す。「映像だけ途中で eof になる」場合に、
+  上流プレイリスト自体が短いのか、途中のセグメント取得で失敗したのか、
+  mpv/ffmpeg 側が要求を止めたのかを切り分けるための材料。
+  セグメント参照にはプレイリスト内での番号と終了秒を紐づけておき、
+  失敗ログとプレイリスト再読込時のログで「最後に要求されたセグメント」が
+  分かるようにする。
 * mpv のシークで切られた通信（``ConnectionResetError`` / ``BrokenPipeError``）は
   静かに捨てる。
 
@@ -169,6 +178,14 @@ class _Stream:
     #: 参照 ID → 上流 URL（セグメント・キー・init・子プレイリスト）
     refs: "OrderedDict[str, str]" = field(default_factory=OrderedDict)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    #: 参照 ID → 診断情報（kind / index=セグメント番号 / end=終了秒 / name）
+    ref_info: dict = field(default_factory=dict)
+    #: 最後に要求されたセグメントの診断情報（ref_info と同じ形）
+    last_segment: Optional[dict] = None
+    #: プレイリスト診断の重複抑制（キー → 前回出した要約の署名）
+    playlist_seen: dict = field(default_factory=dict)
+    #: トラック名（video / audio）→ メディアプレイリストの合計尺（秒）
+    track_totals: dict = field(default_factory=dict)
 
 
 class HlsProxyError(RuntimeError):
@@ -225,7 +242,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if not url:
                 self._send_text(404, "no such track")
                 return
-            proxy.serve(stream, url, self, head=head)
+            track = "video" if parts[2] == "video.m3u8" else "audio"
+            proxy.serve(stream, url, self, head=head, track=track)
             return
         if len(parts) == 4 and parts[0] == "s" and parts[2] == "r":
             stream = proxy.get_stream(parts[1])
@@ -236,7 +254,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if not url:
                 self._send_text(404, "unknown ref")
                 return
-            proxy.serve(stream, url, self, head=head)
+            proxy.serve(stream, url, self, head=head, ref_id=parts[3])
             return
         self._send_text(404, "not found")
 
@@ -376,10 +394,19 @@ class HlsProxy:
             return url
 
     # --- 参照 URL の発行 ------------------------------------------------
-    def _ref_url(self, stream: _Stream, url: str) -> str:
-        """上流 URL をローカルの短い参照 URL にする（同じ URL は同じ ID）"""
+    def _ref_url(self, stream: _Stream, url: str, kind: str = "segment",
+                 index: Optional[int] = None, end: Optional[float] = None) -> str:
+        """上流 URL をローカルの短い参照 URL にする（同じ URL は同じ ID）
+
+        診断用に、参照がプレイリスト内の何番目のセグメントで何秒に終わるかも
+        記録しておく（失敗ログや再読込時のログで参照するため）。
+        """
         url = str(url or "").strip()
         digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+        try:
+            name = urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]
+        except ValueError:
+            name = ""
         with stream.lock:
             ref_id = digest
             existing = stream.refs.get(ref_id)
@@ -390,9 +417,40 @@ class HlsProxy:
                     ref_id = f"{digest}-{suffix}"
                 stream.refs[ref_id] = url
                 while len(stream.refs) > MAX_REFS_PER_STREAM:
-                    stream.refs.popitem(last=False)
+                    evicted, _ = stream.refs.popitem(last=False)
+                    stream.ref_info.pop(evicted, None)
             stream.refs.move_to_end(ref_id)
+            stream.ref_info[ref_id] = {
+                "kind": kind, "index": index, "end": end, "name": name,
+            }
         return f"/s/{stream.token}/r/{ref_id}"
+
+    def _ref_context(self, stream: _Stream, ref_id: Optional[str]) -> str:
+        """失敗ログなどに付ける参照の診断情報（例: `` seg#154 end=924.0s name=x.mp4``）"""
+        if not ref_id:
+            return ""
+        with stream.lock:
+            info = stream.ref_info.get(ref_id)
+        if not info:
+            return ""
+        kind = str(info.get("kind") or "ref")
+        parts = ["seg" if kind == "segment" else kind]
+        if info.get("index") is not None:
+            parts[0] += f"#{info['index']}"
+        if info.get("end") is not None:
+            parts.append(f"end={info['end']:.1f}s")
+        if info.get("name"):
+            parts.append(f"name={info['name']}")
+        return " " + " ".join(parts)
+
+    def _note_segment_request(self, stream: _Stream, ref_id: Optional[str]):
+        """セグメントが要求されたことを記録する（最後の要求位置の診断用）"""
+        if not ref_id:
+            return
+        with stream.lock:
+            info = stream.ref_info.get(ref_id)
+            if info and info.get("kind") == "segment":
+                stream.last_segment = dict(info)
 
     # --- 上流の取得 -----------------------------------------------------
     def _open(self, url: str, headers: dict, range_header: Optional[str] = None):
@@ -446,8 +504,15 @@ class HlsProxy:
             pass
 
     # --- 応答 -----------------------------------------------------------
-    def serve(self, stream: _Stream, url: str, handler: _ProxyHandler, head: bool = False):
-        """上流の内容をそのまま／書き換えてクライアント（mpv）へ返す"""
+    def serve(self, stream: _Stream, url: str, handler: _ProxyHandler, head: bool = False,
+              track: Optional[str] = None, ref_id: Optional[str] = None):
+        """上流の内容をそのまま／書き換えてクライアント（mpv）へ返す
+
+        :param track: 直通プレイリストのとき ``"video"`` / ``"audio"``（診断用）
+        :param ref_id: 参照経由のときの参照 ID（診断用）
+        """
+        self._note_segment_request(stream, ref_id)
+        ref_ctx = self._ref_context(stream, ref_id)
         range_header = None
         try:
             range_header = handler.headers.get("Range")
@@ -456,7 +521,7 @@ class HlsProxy:
         try:
             response = self._open(url, stream.headers, range_header=range_header)
         except HlsProxyError as e:
-            self._log(f"[hls-proxy:err] {e} {redact_url(url)}")
+            self._log(f"[hls-proxy:err] {e}{ref_ctx} {redact_url(url)}")
             handler._send_text(502, "hls-proxy: upstream error")
             return
 
@@ -487,6 +552,7 @@ class HlsProxy:
                     handler._send_text(502, "hls-proxy: playlist too large")
                     return
                 text = body.decode("utf-8", errors="replace")
+                self._log_playlist_diag(stream, url, text, track)
                 rewritten = self._rewrite_playlist(stream, text, final_url)
                 payload = rewritten.encode("utf-8")
                 handler.send_response(status)
@@ -514,13 +580,13 @@ class HlsProxy:
                     break
                 handler.write_body(chunk)
         except HlsProxyError as e:
-            self._log(f"[hls-proxy:err] {e} {redact_url(url)}")
+            self._log(f"[hls-proxy:err] {e}{ref_ctx} {redact_url(url)}")
             handler._send_text(502, "hls-proxy: upstream error")
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             # mpv のシークで切られた。静かに捨てる。
             return
         except Exception as e:
-            self._log(f"[hls-proxy:err] {type(e).__name__}: {e} {redact_url(url)}")
+            self._log(f"[hls-proxy:err] {type(e).__name__}: {e}{ref_ctx} {redact_url(url)}")
             handler._send_text(502, "hls-proxy: error")
         finally:
             try:
@@ -538,13 +604,132 @@ class HlsProxy:
                 except Exception:
                     pass
 
+    # --- プレイリストの診断 ---------------------------------------------
+    @staticmethod
+    def _playlist_summary(text: str) -> dict:
+        """メディア／マスタープレイリストの要約（診断ログ用）
+
+        ``segments`` は URI 行の数、``total`` は ``#EXTINF`` の合計秒、
+        ``last`` は最後のセグメントのファイル名（クエリは含まない）。
+        """
+        segments = 0
+        total = 0.0
+        last = ""
+        media_sequence = 0
+        endlist = False
+        is_master = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#EXTINF:"):
+                try:
+                    total += float(stripped[len("#EXTINF:"):].split(",", 1)[0])
+                except ValueError:
+                    pass
+                continue
+            if stripped.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+                try:
+                    media_sequence = int(stripped.rsplit(":", 1)[1])
+                except ValueError:
+                    pass
+                continue
+            if stripped.startswith("#EXT-X-ENDLIST"):
+                endlist = True
+                continue
+            if stripped.startswith("#EXT-X-STREAM-INF"):
+                is_master = True
+                continue
+            if stripped.startswith("#"):
+                continue
+            segments += 1
+            try:
+                last = urllib.parse.urlsplit(stripped).path.rsplit("/", 1)[-1]
+            except ValueError:
+                last = ""
+        return {
+            "segments": segments, "total": total, "last": last,
+            "media_sequence": media_sequence, "endlist": endlist,
+            "is_master": is_master,
+        }
+
+    def _log_playlist_diag(self, stream: _Stream, url: str, text: str,
+                           track: Optional[str]):
+        """プレイリストの要約を記録する（同じ内容の再取得では繰り返さない）
+
+        映像と音声で合計尺が食い違う場合は警告も出す。プレイリストが
+        再取得されるたびに、前回までに要求された最後のセグメントも併記する
+        ので、「どこまで要求が来て止まったか」が後から追える。
+        """
+        summary = self._playlist_summary(text)
+        with stream.lock:
+            last_segment = dict(stream.last_segment) if stream.last_segment else None
+        # 最後に要求されたセグメントが進んでいれば、同じプレイリストでも
+        # 再度記録する（「どこまで要求が来たか」を再読込のたびに残すため）
+        last_index = last_segment.get("index") if last_segment else None
+        if summary["is_master"]:
+            signature = ("master", summary["segments"])
+        else:
+            signature = ("media", summary["segments"], round(summary["total"], 3),
+                         summary["endlist"], summary["last"], last_index)
+        key = track or url
+        mismatch = None
+        with stream.lock:
+            if stream.playlist_seen.get(key) == signature:
+                return
+            stream.playlist_seen[key] = signature
+            if track in ("video", "audio") and not summary["is_master"]:
+                stream.track_totals[track] = summary["total"]
+                video_total = stream.track_totals.get("video")
+                audio_total = stream.track_totals.get("audio")
+                if (video_total is not None and audio_total is not None
+                        and abs(video_total - audio_total) > 2.0):
+                    mismatch = (video_total, audio_total)
+
+        label = track or "-"
+        if summary["is_master"]:
+            self._log(
+                f"[hls-proxy:playlist] track={label} master variants={summary['segments']} "
+                f"{redact_url(url)}"
+            )
+            return
+        line = (
+            f"[hls-proxy:playlist] track={label} segments={summary['segments']} "
+            f"total={summary['total']:.1f}s "
+            f"endlist={'yes' if summary['endlist'] else 'no'} "
+            f"seq={summary['media_sequence']} last={summary['last'] or '-'}"
+        )
+        if last_segment is not None:
+            line += " last_requested="
+            if last_segment.get("index") is not None:
+                line += f"seg#{last_segment['index']}"
+            if last_segment.get("end") is not None:
+                line += f" end={last_segment['end']:.1f}s"
+            if last_segment.get("name"):
+                line += f" {last_segment['name']}"
+        self._log(line + f" {redact_url(url)}")
+        if mismatch is not None:
+            self._log(
+                f"[hls-proxy:warn] プレイリストの合計尺が映像と音声で食い違います "
+                f"video={mismatch[0]:.1f}s audio={mismatch[1]:.1f}s "
+                f"（短い方のプレイリストが途中で打ち切られている可能性）"
+            )
+
     # --- プレイリストの書き換え -----------------------------------------
     def _rewrite_playlist(self, stream: _Stream, text: str, base_url: str) -> str:
         """``.m3u8`` の中身をローカル参照 URL に書き換える
 
         * ``#EXT-X-KEY`` / ``#EXT-X-MAP`` / ``#EXT-X-MEDIA`` などの ``URI="..."``
         * 行そのものが URI のセグメント（およびマスタープレイリストの子 m3u8）
+
+        メディアプレイリストのセグメントには、診断用に
+        ``#EXT-X-MEDIA-SEQUENCE`` 起点の番号と累積の終了秒を紐づける。
         """
+        is_media = "#EXTINF" in text
+        summary = self._playlist_summary(text) if is_media else None
+        next_index = summary["media_sequence"] if summary else 0
+        cumulative = 0.0
+        pending_duration = None
         lines = text.splitlines()
         out = []
         for line in lines:
@@ -552,19 +737,44 @@ class HlsProxy:
             if not stripped:
                 out.append(line)
                 continue
-            if stripped.startswith("#"):
-                out.append(_URI_ATTR_RE.sub(self._uri_replacer(stream, base_url), line))
+            if stripped.startswith("#EXTINF:"):
+                try:
+                    pending_duration = float(stripped[len("#EXTINF:"):].split(",", 1)[0])
+                except ValueError:
+                    pending_duration = None
+                out.append(line)
                 continue
-            out.append(self._ref_url(stream, urllib.parse.urljoin(base_url, stripped)))
+            if stripped.startswith("#"):
+                kind = "attr"
+                if stripped.startswith("#EXT-X-KEY"):
+                    kind = "key"
+                elif stripped.startswith("#EXT-X-MAP"):
+                    kind = "map"
+                elif stripped.startswith("#EXT-X-MEDIA") or stripped.startswith("#EXT-X-SESSION"):
+                    kind = "media"
+                out.append(_URI_ATTR_RE.sub(
+                    self._uri_replacer(stream, base_url, kind), line))
+                continue
+            target = urllib.parse.urljoin(base_url, stripped)
+            if is_media:
+                duration = pending_duration or 0.0
+                cumulative += duration
+                out.append(self._ref_url(
+                    stream, target, kind="segment",
+                    index=next_index, end=cumulative))
+                next_index += 1
+                pending_duration = None
+            else:
+                out.append(self._ref_url(stream, target, kind="playlist"))
         body = "\n".join(out)
         if not body.endswith("\n"):
             body += "\n"
         return body
 
-    def _uri_replacer(self, stream: _Stream, base_url: str):
+    def _uri_replacer(self, stream: _Stream, base_url: str, kind: str = "attr"):
         def repl(match):
             target = urllib.parse.urljoin(base_url, match.group(2))
-            return match.group(1) + self._ref_url(stream, target) + match.group(3)
+            return match.group(1) + self._ref_url(stream, target, kind=kind) + match.group(3)
         return repl
 
     # --- 終了 -----------------------------------------------------------
