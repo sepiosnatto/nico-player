@@ -82,6 +82,28 @@ class IconRenderTest(unittest.TestCase):
         self.assertEqual(pm.devicePixelRatio(), 2)
         self.assertEqual((pm.width(), pm.height()), (36, 36))
 
+    def test_high_dpi_content_is_not_clipped(self):
+        """dpr=2/3 でも絵が等倍で正しく収まる（以前は 2 倍にはみ出していた）"""
+        for name in nico_icons.ICON_NAMES:
+            for dpr in (2, 3):
+                with self.subTest(name=name, dpr=dpr):
+                    img = nico_icons.render_pixmap(
+                        name, "#F0F0F0", 22, dpr).toImage()
+                    xs, ys = [], []
+                    for y in range(img.height()):
+                        for x in range(img.width()):
+                            if img.pixelColor(x, y).alpha() > 128:
+                                xs.append(x)
+                                ys.append(y)
+                    self.assertTrue(xs, f"{name}/dpr{dpr} が空")
+                    # 端まで描いて切れていない・中央に寄っている
+                    self.assertGreater(min(xs), 1)
+                    self.assertLess(max(xs), img.width() - 2)
+                    self.assertGreater(min(ys), 1)
+                    self.assertLess(max(ys), img.height() - 2)
+                    self.assertLess(abs((min(xs) + max(xs)) / 2 - img.width() / 2), 4)
+                    self.assertLess(abs((min(ys) + max(ys)) / 2 - img.height() / 2), 4)
+
     def test_make_icon_returns_icon_with_pixmaps(self):
         from PySide6.QtCore import QSize
         icon = nico_icons.make_icon("repeat", "#F0F0F0", 18)
@@ -110,6 +132,48 @@ class IconRenderTest(unittest.TestCase):
         img = rounded.toImage()
         self.assertEqual(img.pixelColor(0, 0).alpha(), 0)
         self.assertGreater(img.pixelColor(8, 8).alpha(), 0)
+
+
+class SeekIconTest(unittest.TestCase):
+    """10秒戻る／進むは円弧の矢印の内側に「10」が入っている"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _qt_app()
+
+    @staticmethod
+    def _ink(img, x0, y0, x1, y1):
+        return sum(1 for y in range(y0, y1) for x in range(x0, x1)
+                   if img.pixelColor(x, y).alpha() > 128)
+
+    def test_digits_sit_inside_the_ring(self):
+        for name in ("back10", "forward10"):
+            for size in (16, 18, 22, 24):
+                with self.subTest(name=name, size=size):
+                    img = nico_icons.render_pixmap(
+                        name, nico_icons.icon_color("dark"), size, 1).toImage()
+                    c = size // 2
+                    # 中央に数字のインクがある（＝円の内側に数字が入っている）
+                    center = self._ink(img, c - 3, c - 3, c + 3, c + 3)
+                    self.assertGreater(center, 8, f"{name}/{size} の中央が空")
+                    # 左右の外周には円弧が通っている
+                    ring = (self._ink(img, 1, c - 2, 5, c + 2)
+                            + self._ink(img, size - 5, c - 2, size - 1, c + 2))
+                    self.assertGreater(ring, 5, f"{name}/{size} の円弧が細すぎる")
+
+    def test_arrow_points_opposite_ways(self):
+        """戻るは反時計回り・進むは時計回りの矢じりになる"""
+        size = 22
+        back = nico_icons.render_pixmap("back10", "#F0F0F0", size, 1).toImage()
+        fwd = nico_icons.render_pixmap("forward10", "#F0F0F0", size, 1).toImage()
+        c = size // 2
+        # 矢じりは上端の左右どちらかに寄る（戻る＝右、進む＝左）
+        top_l = self._ink(back, 2, 1, c, 6)
+        top_r = self._ink(back, c, 1, size - 2, 6)
+        self.assertGreater(top_r, top_l)
+        top_l = self._ink(fwd, 2, 1, c, 6)
+        top_r = self._ink(fwd, c, 1, size - 2, 6)
+        self.assertGreater(top_l, top_r)
 
 
 class IconWiringTest(unittest.TestCase):

@@ -11,9 +11,12 @@ Windows の絵文字（▶ / 🔁 など）はカラー絵文字フォントで�
 アイコンの形は 24x24 の座標系で描き、実際のサイズへ拡大縮小する。
 """
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+import math
+
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import (
-    QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+    QColor, QFont, QFontMetricsF, QIcon, QPainter, QPainterPath, QPen, QPixmap,
+    QPolygonF,
 )
 
 # テーマごとの線の色（アプリの QSS の文字色と揃える）
@@ -52,7 +55,6 @@ def _draw_arrow_head(p: QPainter, tip: QPointF, direction: str, color,
                QPointF(tip.x() + half, tip.y() - length), tip]
     else:
         # 斜め（円弧の接線方向）. 単位ベクトルを tip から後ろへ延ばして底辺を作る
-        import math
         vec = {
             "up_left": (-0.87, -0.5), "up_right": (0.87, -0.5),
             "down_left": (-0.87, 0.5), "down_right": (0.87, 0.5),
@@ -70,8 +72,38 @@ def _draw_arrow_head(p: QPainter, tip: QPointF, direction: str, color,
     p.setBrush(old_brush)
 
 
+def _curved_arrow_head(p: QPainter, cx: float, cy: float, r: float,
+                       base_deg: float, direction: int, color,
+                       width: float = 4.4, length: float = 3.3):
+    """円弧の終端に接続する三角の矢じり（弧の接線方向へ伸ばす）
+
+    base_deg:  円弧が終わる角度（矢じりの底辺はここを中心に半径方向）
+    direction: +1 で反時計回り、-1 で時計回りの向きを向く
+    """
+    th = math.radians(base_deg)
+    base = QPointF(cx + r * math.cos(th), cy - r * math.sin(th))
+    tx, ty = -math.sin(th) * direction, -math.cos(th) * direction
+    tip = QPointF(base.x() + tx * length, base.y() + ty * length)
+    half = width / 2.0
+    # 底辺は接線に直交（＝半径方向）に取る
+    nx, ny = -ty, tx
+    pts = [QPointF(base.x() + nx * half, base.y() + ny * half),
+           QPointF(base.x() - nx * half, base.y() - ny * half), tip]
+    old_pen = p.pen()
+    old_brush = p.brush()
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(color))
+    p.drawPolygon(QPolygonF(pts))
+    p.setPen(old_pen)
+    p.setBrush(old_brush)
+
+
 def _draw_glyph(p: QPainter, name: str, color: str):
-    """24x24 座標系にアイコン本体を描く"""
+    """24x24 座標系にアイコン本体を描く
+
+    back10 / forward10 の「10」だけは、小さいサイズでも潰れないよう
+    render_pixmap 側でデバイスピクセルのまま描く（_draw_count）。
+    """
     qc = QColor(color)
     pen = QPen(qc)
     pen.setWidthF(2.0)
@@ -119,30 +151,27 @@ def _draw_glyph(p: QPainter, name: str, color: str):
         _draw_arrow_head(p, QPointF(4.6, 9.8), "up", qc, length=3.2, width=4.6)
 
     elif name in ("back10", "forward10"):
-        # 左に円弧の矢印、右に「10」。円の中に数字を入れると 18px では
-        # 潰れて読めないため、横並びにして数字を大きく取る。
-        pen = QPen(qc)
-        pen.setWidthF(1.9)
-        pen.setCapStyle(Qt.RoundCap)
-        p.setPen(pen)
-        cx, cy, r = 7.4, 12.0, 5.8
+        # 円弧の矢印を外周ぎりぎりまで大きく描き、その内側の空いた円に
+        # 「10」を最大限大きく（中央寄せ）入れる。
+        # 18〜22px の実ボタンでも円と数字の両方が読めるバランスにする。
+        cx, cy, r = 12.0, 12.0, 8.4
         rect = QRectF(cx - r, cy - r, r * 2, r * 2)
+
+        pen = QPen(qc)
+        pen.setWidthF(2.3)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+
         if name == "forward10":
-            # 時計回り: 右上から右→下→左と回り、左上で矢じりを向ける
-            p.drawArc(rect, 55 * 16, -290 * 16)
-            _draw_arrow_head(p, QPointF(cx - 3.4, cy - 4.2), "up_right", qc,
-                             length=2.6, width=3.4)
+            # 時計回り: 上（46°）から右→下→左と回り、上（92°）で矢じり
+            p.drawArc(rect, 46 * 16, -314 * 16)
+            _curved_arrow_head(p, cx, cy, r, 92.0, -1, qc, width=4.0, length=3.5)
         else:
-            # 反時計回り: 左上から左→下→右と回り、右上で矢じりを向ける
-            p.drawArc(rect, 125 * 16, 290 * 16)
-            _draw_arrow_head(p, QPointF(cx + 3.4, cy - 4.2), "up_left", qc,
-                             length=2.6, width=3.4)
-        font = QFont()
-        font.setBold(True)
-        font.setPixelSize(9)
-        p.setFont(font)
-        p.setPen(qc)
-        p.drawText(QRectF(12.0, 6.8, 11.4, 10.4), Qt.AlignCenter, "10")
+            # 反時計回り: 上（134°）から左→下→右と回り、上（88°）で矢じり
+            p.drawArc(rect, 134 * 16, 314 * 16)
+            _curved_arrow_head(p, cx, cy, r, 88.0, +1, qc, width=4.0, length=3.5)
 
     elif name == "url_play":
         # 動画下の再生/一時停止（裸の三角）と区別できるよう、枠付きの再生
@@ -163,6 +192,37 @@ def _draw_glyph(p: QPainter, name: str, color: str):
         p.drawText(QRectF(0, 0, 24, 24), Qt.AlignCenter, "?")
 
 
+def _draw_count(p: QPainter, px: int, color: str):
+    """デバイスピクセルのまま「10」を中央に描く
+
+    24x24 座標系を拡大して描くと、どうしても線が半端な位置に落ちて
+    灰色に滲む。文字だけは拡大率を戻したピクセル座標で描き、
+    フォントのヒンティングを効かせてクッキリさせる。
+    """
+    font = QFont()
+    font.setFamilies(["Segoe UI", "Helvetica Neue", "Liberation Sans",
+                      "Arial", "DejaVu Sans"])
+    font.setBold(True)
+    size = max(6, int(round(px * 0.40)))
+    max_w = px * 0.56
+    font.setPixelSize(size)
+    fm = QFontMetricsF(font)
+    ink = fm.tightBoundingRect("10")
+    while ink.width() > max_w and size > 5:
+        size -= 1
+        font.setPixelSize(size)
+        fm = QFontMetricsF(font)
+        ink = fm.tightBoundingRect("10")
+    if ink.width() <= 0 or ink.height() <= 0:
+        return
+    p.setFont(font)
+    p.setPen(QColor(color))
+    p.setBrush(Qt.NoBrush)
+    x = round((px - ink.width()) / 2.0 - ink.x())
+    baseline = round(px / 2.0 - (ink.y() + ink.height() / 2.0))
+    p.drawText(QPoint(int(x), int(baseline)), "10")
+
+
 def render_pixmap(name: str, color: str, size: int = 18, dpr: int = 1) -> QPixmap:
     """1つの解像度ぶんのアイコンを描いた QPixmap を返す"""
     size = max(8, int(size))
@@ -173,8 +233,14 @@ def render_pixmap(name: str, color: str, size: int = 18, dpr: int = 1) -> QPixma
     p = QPainter(pm)
     try:
         p.setRenderHint(QPainter.Antialiasing, True)
-        p.scale((size * dpr) / 24.0, (size * dpr) / 24.0)
+        # QPixmap に devicePixelRatio を付けると QPainter は論理座標（size x size）
+        # で描くので、dpr は掛けない（掛けると高 DPI で絵がはみ出す）。
+        p.scale(size / 24.0, size / 24.0)
         _draw_glyph(p, name, color)
+        if name in ("back10", "forward10"):
+            # 数字は拡大率を戻してヒンティング付きで描く
+            p.resetTransform()
+            _draw_count(p, size, color)
     finally:
         p.end()
     return pm
