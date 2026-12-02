@@ -2939,6 +2939,20 @@ class NicoPlayerWindow(QMainWindow):
             f"詳細: {message}"
         )
 
+    def _concat_log(self, line: str):
+        """連結シークの診断を詳細ログ（有効時）とコンソールに出す
+
+        素の print だけだと nico_verbose.log には残らない（ファイルへ書くのは
+        _verbose_write 経由の行だけ）ため、_proxy_log と同じ流し方をする。
+        """
+        try:
+            if getattr(self, "mpv_verbose", False):
+                self._verbose_write(line)
+                return
+        except Exception:
+            pass
+        _log(line)
+
     def _proxy_log(self, line: str):
         """HLS 中継のログを 詳細ログ（有効時）/ コンソールへ流す
 
@@ -3045,6 +3059,7 @@ class NicoPlayerWindow(QMainWindow):
         if "/stream/" in source_video:
             self._concat_urls = (
                 source_video, getattr(source, "audio_url", None) or None)
+            self._concat_log("[concat-seek] 連結シークを有効化した")
         else:
             self._concat_urls = None
         nico_stream.apply_to_player(self.player, source, log=_log)
@@ -4043,6 +4058,30 @@ class NicoPlayerWindow(QMainWindow):
                 return
         self.player.seek(delta, reference="relative")
 
+    def _recover_concat_urls(self):
+        """_concat_urls の記録が無い場合に、再生中の URL から復元する
+
+        中継の連結 URL は /s/<token>/stream/video.mp4（音声は audio.mp4）
+        という決まった形なので、再生中 URL がその形なら記録し直せる。
+        """
+        current = ""
+        for prop in ("path", "stream-open-filename"):
+            try:
+                value = self.player[prop]
+            except Exception:
+                value = None
+            if value:
+                current = str(value)
+                break
+        base = current.split("?")[0]
+        if not base.endswith("/stream/video.mp4"):
+            return None
+        audio = base[:-len("video.mp4")] + "audio.mp4"
+        self._concat_urls = (base, audio)
+        self._concat_log(
+            f"[concat-seek] 連結 URL を再生中の URL から復元した: {base}")
+        return self._concat_urls
+
     def _concat_seek(self, sec: float) -> bool:
         """連結配信中の遠距離シークを「その位置から連結し直す再生」で実現する
 
@@ -4054,25 +4093,13 @@ class NicoPlayerWindow(QMainWindow):
         """
         urls = getattr(self, "_concat_urls", None)
         if not urls:
-            print(f"[concat-seek] 連結 URL が記録されていないため通常シーク: "
-                  f"target={sec:.1f}s", flush=True)
+            urls = self._recover_concat_urls()
+        if not urls:
+            self._concat_log(
+                f"[concat-seek] 連結 URL が記録されていないため通常シーク: "
+                f"target={sec:.1f}s")
             return False
         video_url, audio_url = urls
-        # 現在の URL は path プロパティで取る（filename は末尾の
-        # ファイル名だけを返すので、URL とは一致しない）
-        current = ""
-        for prop in ("path", "stream-open-filename"):
-            try:
-                value = self.player[prop]
-            except Exception:
-                value = None
-            if value:
-                current = str(value)
-                break
-        if not current.startswith(video_url.split("?")[0]):
-            print(f"[concat-seek] URL 不一致のため通常シークに任せる: "
-                  f"current={current!r} base={video_url!r}", flush=True)
-            return False
         # キャッシュ範囲内かは demuxer-cache-state の seekable-ranges では
         # 確実に判断できない（実機ログで、mpv 本体は「Cached seek not
         # possible」と蹴る位置でも範囲内扱いになり、通常シークに落ちて
@@ -4090,8 +4117,8 @@ class NicoPlayerWindow(QMainWindow):
                 return None
             return url + ("&" if "?" in url else "?") + f"start={sec:.2f}"
 
-        print(f"[concat-seek] 遠距離シーク {sec:.1f}s: "
-              f"その位置から連結し直して再生する", flush=True)
+        self._concat_log(f"[concat-seek] 遠距離シーク {sec:.1f}s: "
+                         f"その位置から連結し直して再生する")
         try:
             source = nico_stream.StreamInfo(
                 video_url=with_start(video_url),
@@ -4107,8 +4134,9 @@ class NicoPlayerWindow(QMainWindow):
             self.player.play(source.video_url)
             self.player.pause = False
         except Exception as e:
-            print(f"[concat-seek] 再生し直しに失敗したため通常シークに任せる: "
-                  f"{type(e).__name__}: {e}", flush=True)
+            self._concat_log(
+                f"[concat-seek] 再生し直しに失敗したため通常シークに任せる: "
+                f"{type(e).__name__}: {e}")
             return False
         self._select_embedded_sub()
         threading.Thread(target=self._concat_seek_cleanup,
@@ -4128,8 +4156,9 @@ class NicoPlayerWindow(QMainWindow):
         try:
             cur = self.player.time_pos
             if cur is not None and abs(float(cur) - sec) > 5.0:
-                print(f"[concat-seek] 再生位置が {float(cur):.1f}s で目標 "
-                      f"{sec:.1f}s とずれているためシークで寄せる", flush=True)
+                self._concat_log(
+                    f"[concat-seek] 再生位置が {float(cur):.1f}s で目標 "
+                    f"{sec:.1f}s とずれているためシークで寄せる")
                 self.player.seek(sec, reference="absolute")
         except Exception:
             pass
