@@ -783,6 +783,54 @@ class SegmentDumpTest(unittest.TestCase):
         dump_lines = [l for l in self.logs if "[hls-proxy:dump]" in l]
         self.assertEqual(len(dump_lines), 2)
 
+    def _refs(self, local):
+        with self._get(local.video_url) as response:
+            body = response.read().decode("utf-8")
+        return re.findall(r"/s/" + local.token + r"/r/([0-9a-f-]+)", body)
+
+    def _wait_dump_lines(self, count):
+        lines = []
+        for _ in range(50):
+            lines = [l for l in self.logs if "[hls-proxy:dump]" in l]
+            if len(lines) >= count:
+                break
+            threading.Event().wait(0.05)
+        return lines
+
+    def test_dump_with_range_from_zero(self):
+        # ffmpeg はセグメント取得に Range: bytes=0- を付けることがある。
+        # 先頭からの Range でも保存されること。
+        local = self.proxy.register_stream(self.upstream.base + "/video.m3u8")
+        refs = self._refs(local)
+        base = f"http://127.0.0.1:{self.proxy.port}/s/{local.token}/r/"
+        request = urllib.request.Request(
+            base + refs[2], headers={"Range": "bytes=0-"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            response.read()
+        lines = self._wait_dump_lines(1)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("seg#2", lines[0])
+        self.assertNotIn("partial=", lines[0])
+
+    def test_dump_partial_range_is_marked_partial(self):
+        # 先頭からの部分 Range では、届いた分だけを _partial として残す。
+        # moof / tfdt は先頭側にあるので、それでも要約が取れる。
+        self.upstream.route("/002.cmfv", _fake_segment(2000),
+                            support_range=True)
+        local = self.proxy.register_stream(self.upstream.base + "/video.m3u8")
+        refs = self._refs(local)
+        base = f"http://127.0.0.1:{self.proxy.port}/s/{local.token}/r/"
+        request = urllib.request.Request(
+            base + refs[2], headers={"Range": "bytes=0-63"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(len(response.read()), 64)
+        lines = self._wait_dump_lines(1)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("partial=64/88", lines[0])
+        self.assertIn("tfdt=2000", lines[0])
+        saved = sorted(os.listdir(self.dump_dir))
+        self.assertTrue(any(name.endswith("_partial") for name in saved))
+
 
 class FileDumpToggleTest(unittest.TestCase):
     """hls_dump_segs.txt による保存診断の有効化（環境変数の代わり）"""

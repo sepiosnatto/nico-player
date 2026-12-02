@@ -34,9 +34,11 @@
   ``NICO_HLS_DUMP_DIR``（既定 ``hls_seg_dump``）へ保存し、box 構造と
   ``tfdt`` を ``[hls-proxy:dump]`` に記録する。環境変数の代わりに、
   作業フォルダかモジュールのフォルダへ ``hls_dump_segs.txt``（中身は
-  番号をカンマ区切りで並べたもの）を置いても有効になる。デマルチ
-  プレクサが特定のセグメントから先を読まない場合に、そのセグメント
-  の中身を前のセグメントと比べるための材料。
+  番号をカンマ区切りで並べたもの）を置いても有効になる。``Range``
+  付きの要求でも先頭からのものは保存し、全体より短い場合は
+  ``_partial`` 付きで残す（``moof``／``tfdt`` は先頭側にあるため）。
+  デマルチプレクサが特定のセグメントから先を読まない場合に、その
+  セグメントの中身を前のセグメントと比べるための材料。
 * mpv のシークで切られた通信（``ConnectionResetError`` / ``BrokenPipeError``）は
   静かに捨てる。
 
@@ -322,6 +324,21 @@ def _iter_boxes(data: bytes, start: int, end: int):
             break
         yield box_type, pos, size, header
         pos += size
+
+
+def _range_start(range_header: Optional[str]) -> Optional[int]:
+    """``Range`` ヘッダの開始オフセットを返す
+
+    ヘッダが無い場合は 0（全体要求）。``bytes=123-`` のような形なら
+    その開始位置。サフィックス指定（``bytes=-500``）など解釈できない
+    場合は ``None``。
+    """
+    if not range_header:
+        return 0
+    match = re.match(r"bytes=(\d+)-", range_header.strip())
+    if not match:
+        return None
+    return int(match.group(1))
 
 
 def summarize_mp4_boxes(data: bytes) -> str:
@@ -649,10 +666,14 @@ class HlsProxy:
         """保存対象の参照なら収集中バッファを、対象外なら ``None`` を返す
 
         対象は ``dump_segments`` にある番号のセグメントと、init（MAP）。
-        Range 要求（部分配信）のときは不完全な実物になるので保存しない。
-        同じ実物はストリームごとに1回だけ保存する。
+        ``Range`` 付きでも、先頭（オフセット0）からの要求なら対象にする
+        （ffmpeg はセグメント取得に ``Range: bytes=0-`` を付けることが
+        ある）。途中から／解釈できない Range は対象外。同じ実物は
+        ストリームごとに1回だけ保存する。
         """
-        if not self.dump_segments or range_header:
+        if not self.dump_segments:
+            return None
+        if _range_start(range_header) != 0:
             return None
         info = self._ref_info(stream, ref_id)
         if not info:
@@ -670,8 +691,14 @@ class HlsProxy:
                 return None
         return bytearray()
 
-    def _save_dump(self, stream: _Stream, ref_id: Optional[str], data: bytes):
-        """収集したセグメント実物をファイルへ保存し、box 要約を記録する"""
+    def _save_dump(self, stream: _Stream, ref_id: Optional[str], data: bytes,
+                   expected: Optional[int] = None):
+        """収集したセグメント実物をファイルへ保存し、box 要約を記録する
+
+        全体サイズ（``expected``）より短い場合は部分保存として
+        ファイル名に ``_partial`` を付け、ログにも明記する。fMP4 の
+        ``moof``／``tfdt`` は先頭側にあるので、部分でも切り分けに使える。
+        """
         info = self._ref_info(stream, ref_id)
         if not info:
             return
@@ -679,6 +706,7 @@ class HlsProxy:
         kind = info.get("kind") or "ref"
         name = str(info.get("name") or "segment.mp4")
         safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+        partial = expected is not None and len(data) < expected
         if kind == "map":
             filename = f"{track}_init_{safe_name}"
             label = "init"
@@ -686,6 +714,8 @@ class HlsProxy:
             index = info.get("index")
             filename = f"{track}_{index:03d}_{safe_name}"
             label = f"seg#{index}"
+        if partial:
+            filename += "_partial"
         try:
             os.makedirs(self.dump_dir, exist_ok=True)
             path = os.path.join(self.dump_dir, filename)
@@ -697,8 +727,11 @@ class HlsProxy:
         with self._lock:
             self._dumped.add(
                 (stream.token, track, kind, info.get("index")))
-        self._log(f"[hls-proxy:dump] track={track} {label} size={len(data)} "
-                  f"boxes={summarize_mp4_boxes(data)} saved={path}")
+        line = (f"[hls-proxy:dump] track={track} {label} size={len(data)} "
+                f"boxes={summarize_mp4_boxes(data)} saved={path}")
+        if partial:
+            line += f" partial={len(data)}/{expected}"
+        self._log(line)
 
     # --- 上流の取得 -----------------------------------------------------
     def _open(self, url: str, headers: dict, range_header: Optional[str] = None):
@@ -839,7 +872,19 @@ class HlsProxy:
                 if dump_buf is not None:
                     dump_buf += chunk
             if dump_buf is not None:
-                self._save_dump(stream, ref_id, bytes(dump_buf))
+                expected = None
+                content_range = response.headers.get("Content-Range") or ""
+                if "/" in content_range:
+                    tail = content_range.rsplit("/", 1)[1]
+                    if tail.isdigit():
+                        expected = int(tail)
+                elif content_length is not None:
+                    try:
+                        expected = int(content_length)
+                    except (TypeError, ValueError):
+                        expected = None
+                self._save_dump(stream, ref_id, bytes(dump_buf),
+                                expected=expected)
         except HlsProxyError as e:
             self._log(f"[hls-proxy:err] {e}{ref_ctx} {redact_url(url)}")
             handler._send_text(502, "hls-proxy: upstream error")
