@@ -4046,14 +4046,16 @@ class NicoPlayerWindow(QMainWindow):
     def _concat_seek(self, sec: float) -> bool:
         """連結配信中の遠距離シークを「その位置から連結し直す再生」で実現する
 
-        連結ストリームは非 seekable なので、mpv のキャッシュ範囲外への
-        シークはそのままでは効かない。対象位置を含むセグメントから
+        連結ストリームは非 seekable なので、mpv の通常シークは
+        キャッシュ範囲外では効かない。対象位置を含むセグメントから
         連結し直した URL（中継の ``?start=`` 指定）で再生し直し、
-        mpv の開始位置指定で秒位置まで合わせる。キャッシュ範囲内なら
-        通常のシークに任せたいので False を返す（呼び出し側が続ける）。
+        mpv の開始位置指定で秒位置まで合わせる。現在位置から 2 秒以内の
+        微調整だけ通常シークに任せて False を返す（呼び出し側が続ける）。
         """
         urls = getattr(self, "_concat_urls", None)
         if not urls:
+            print(f"[concat-seek] 連結 URL が記録されていないため通常シーク: "
+                  f"target={sec:.1f}s", flush=True)
             return False
         video_url, audio_url = urls
         # 現在の URL は path プロパティで取る（filename は末尾の
@@ -4071,17 +4073,17 @@ class NicoPlayerWindow(QMainWindow):
             print(f"[concat-seek] URL 不一致のため通常シークに任せる: "
                   f"current={current!r} base={video_url!r}", flush=True)
             return False
+        # キャッシュ範囲内かは demuxer-cache-state の seekable-ranges では
+        # 確実に判断できない（実機ログで、mpv 本体は「Cached seek not
+        # possible」と蹴る位置でも範囲内扱いになり、通常シークに落ちて
+        # いた）。そのため判定には使わず、現在位置から 2 秒以内の
+        # 微調整だけ通常シークに任せ、それ以外はすべて連結し直す。
         try:
-            state = self.player["demuxer-cache-state"] or {}
-            ranges = state.get("seekable-ranges") or []
+            cur = self.player.time_pos
         except Exception:
-            ranges = []
-        for entry in ranges:
-            try:
-                if float(entry["start"]) - 1.0 <= sec <= float(entry["end"]):
-                    return False
-            except Exception:
-                continue
+            cur = None
+        if cur is not None and abs(float(cur) - sec) <= 2.0:
+            return False
 
         def with_start(url):
             if not url:
