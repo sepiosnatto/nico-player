@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import glob
 import shutil
@@ -780,6 +781,24 @@ def _fmt_flag(value) -> str:
     if value is None:
         return "--"
     return "True" if bool(value) else "False"
+
+
+# 詳細ログは人に見せることがあるので、Cookie や署名付き URL のトークンを伏せる。
+# mpv は v レベルで「Set property: http-header-fields=["Cookie: user_session=..."]」
+# のように設定値をそのまま出すことがある。
+_REDACT_PATTERNS = (
+    (re.compile(r"(?i)(cookie\s*[:=]\s*)([^\s,;\]]+)"), r"\1***"),
+    (re.compile(r"(?i)((?:user_)?session[_a-z]*\s*=\s*)([^\s,;\]]+)"), r"\1***"),
+    (re.compile(r"(?i)((?:authorization|api[_-]?key|access_token|token|hdnts|hls_token|dmc_token)\s*[:=]\s*(?:bearer|basic)?\s*)([^\s,;\]]+)"), r"\1***"),
+)
+
+
+def redact_log_secrets(text) -> str:
+    """詳細ログの1行から Cookie・トークンらしき値を伏せる"""
+    out = str(text or "")
+    for pattern, repl in _REDACT_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
 
 
 # import 時点のコマンドライン（__main__ で Qt に渡す前に取り除いても残る）
@@ -2207,7 +2226,7 @@ class NicoPlayerWindow(QMainWindow):
         if not text:
             return
         stamp = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
-        out = f"{stamp} {text}"
+        out = redact_log_secrets(f"{stamp} {text}")
         try:
             print(out, flush=True)
         except Exception:

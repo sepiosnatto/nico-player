@@ -264,6 +264,33 @@ class _LogLevelPlayer(_FakePlayer):
         raise RuntimeError("unknown")
 
 
+class RedactSecretsTest(unittest.TestCase):
+    """詳細ログを人に見せても、Cookie やトークンが漏れない"""
+
+    def setUp(self):
+        module = _import_player()
+        if module is None:
+            self.skipTest("nico_player を読み込めない環境")
+        self.redact = module.redact_log_secrets
+
+    def test_cookie_header_value_is_hidden(self):
+        line = '[mpv:v] cplayer: Set property: http-header-fields=["Cookie: user_session=abc123; path=/"]'
+        out = self.redact(line)
+        self.assertNotIn("abc123", out)
+        self.assertIn("Cookie: ***", out)
+
+    def test_session_and_tokens_are_hidden(self):
+        for text in ("user_session=xyz789", "hdnts=exp=1~acl=*~hmac=deadbeef",
+                     "Authorization: Bearer secret-token"):
+            out = self.redact(text)
+            for secret in ("xyz789", "deadbeef", "secret-token"):
+                self.assertNotIn(secret, out)
+
+    def test_normal_line_is_unchanged(self):
+        line = "[diag:tick] pos=15.00 v_cache=8.00 a_cache=7.90 avsync=0.10 eof=False"
+        self.assertEqual(self.redact(line), line)
+
+
 class LoglevelSwitchTest(unittest.TestCase):
     def test_enable_requests_v_and_disable_requests_warn(self):
         player = _LogLevelPlayer()
@@ -340,6 +367,22 @@ class VerboseFileTest(unittest.TestCase):
                 text = f.read()
         self.assertIn("[diag:tick] pos=1.00", text)
         self.assertRegex(text, r"^\d{2}:\d{2}:\d{2}\.\d{3} ")
+    def test_file_never_contains_cookie_values(self):
+        host = _host()
+        if host is None:
+            self.skipTest("nico_player を読み込めない環境")
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "nico_verbose.log")
+            host._verbose_file_path = path
+            module = host.module
+            with mock.patch("builtins.print"):
+                module.NicoPlayerWindow._verbose_write(
+                    host, "[mpv:v] cplayer: Set property: Cookie: user_session=secret123")
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        self.assertIn("[mpv:v]", text)
+        self.assertNotIn("secret123", text)
 
 
 class SettingsCheckboxTest(unittest.TestCase):

@@ -135,7 +135,7 @@ pyinstaller --noconfirm --clean --noconsole --onedir --name nico_player `
 - `buf` … バッファリングの進み具合（%）、`cache_dur` … 先読み済みの長さ（秒）
 - `drop` `dec_drop` `mistimed` … 落としたフレーム数、`vf_fps` … 実際に描画できている fps
 
-ふだんはオフのままで構いません（ログが増えます）。`nico_verbose.log` が 5MB を超えると、次に有効にしたときに `nico_verbose.log.1` へ退避します。
+ふだんはオフのままで構いません（ログが増えます）。`nico_verbose.log` が 5MB を超えると、次に有効にしたときに `nico_verbose.log.1` へ退避します。Cookie や URL の署名トークンらしき値は `***` に伏せて書き出すので、そのまま人に送って調べてもらえます。
 
 ## ローカルに作られるファイル（Git 管理外）
 
