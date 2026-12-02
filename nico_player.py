@@ -4068,6 +4068,8 @@ class NicoPlayerWindow(QMainWindow):
                 current = str(value)
                 break
         if not current.startswith(video_url.split("?")[0]):
+            print(f"[concat-seek] URL 不一致のため通常シークに任せる: "
+                  f"current={current!r} base={video_url!r}", flush=True)
             return False
         try:
             state = self.player["demuxer-cache-state"] or {}
@@ -4086,19 +4088,26 @@ class NicoPlayerWindow(QMainWindow):
                 return None
             return url + ("&" if "?" in url else "?") + f"start={sec:.2f}"
 
-        source = nico_stream.StreamInfo(
-            video_url=with_start(video_url),
-            audio_url=with_start(audio_url),
-            http_headers={}, cookies=None,
-            title=getattr(self, "_overlay_title", "") or "",
-        )
-        nico_stream.apply_to_player(self.player, source, log=_log)
+        print(f"[concat-seek] 遠距離シーク {sec:.1f}s: "
+              f"その位置から連結し直して再生する", flush=True)
         try:
-            self.player["start"] = f"{sec:.2f}"
-        except Exception:
-            pass
-        self.player.play(source.video_url)
-        self.player.pause = False
+            source = nico_stream.StreamInfo(
+                video_url=with_start(video_url),
+                audio_url=with_start(audio_url),
+                http_headers={}, cookies=None,
+                title=getattr(self, "_overlay_title", "") or "",
+            )
+            nico_stream.apply_to_player(self.player, source, log=_log)
+            try:
+                self.player["start"] = f"{sec:.2f}"
+            except Exception:
+                pass
+            self.player.play(source.video_url)
+            self.player.pause = False
+        except Exception as e:
+            print(f"[concat-seek] 再生し直しに失敗したため通常シークに任せる: "
+                  f"{type(e).__name__}: {e}", flush=True)
+            return False
         self._select_embedded_sub()
         threading.Thread(target=self._concat_seek_cleanup,
                          args=(sec,), daemon=True).start()
@@ -4117,6 +4126,8 @@ class NicoPlayerWindow(QMainWindow):
         try:
             cur = self.player.time_pos
             if cur is not None and abs(float(cur) - sec) > 5.0:
+                print(f"[concat-seek] 再生位置が {float(cur):.1f}s で目標 "
+                      f"{sec:.1f}s とずれているためシークで寄せる", flush=True)
                 self.player.seek(sec, reference="absolute")
         except Exception:
             pass
