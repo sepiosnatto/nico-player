@@ -5,7 +5,7 @@ import webbrowser
 import threading
 import requests
 from concurrent.futures import ThreadPoolExecutor
-from PySide6.QtCore import Qt, Signal, QObject, QSize, QEvent, QRect, QPoint
+from PySide6.QtCore import Qt, Signal, QObject, QSize, QEvent, QRect, QPoint, QTimer
 from PySide6.QtGui import QPixmap, QIcon, QFontMetrics
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QPushButton,
@@ -16,6 +16,19 @@ from PySide6.QtWidgets import (
 )
 from nico_update_check import UpdateNotice
 import nico_api
+
+
+# ウィンドウタイトル（メイン窓 / 分離時の左右パネル）
+# タイトルバーは「いま何を見ているか」ではなく「どのパネルか」だけを示す。
+# 動画のタイトルは動画左上のオーバーレイとコメントタブ上部に出す（nico_player.py）。
+APP_TITLE = "簡易ニコ動"
+APP_TITLE_LEFT = "簡易ニコ動左パネル"
+APP_TITLE_RIGHT = "簡易ニコ動右パネル"
+
+
+def window_title_for(detached: bool) -> str:
+    """メイン窓のタイトル。分離中は左側（動画側）のパネル名にする"""
+    return APP_TITLE_LEFT if detached else APP_TITLE
 
 
 class VideoRowWidget(QWidget):
@@ -225,7 +238,7 @@ class DetachedPanelWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("ニコ動 パネル")
+        self.setWindowTitle(APP_TITLE_RIGHT)
         self.resize(400, 680)
 
     def closeEvent(self, event):
@@ -793,6 +806,17 @@ class SidePanelWidget(QWidget):
         lay.setContentsMargins(4, 4, 4, 4)
         lay.setSpacing(4)
 
+        # 再生中の動画タイトル。コメント / 概要・タグのどちらのサブタブでも
+        # 見えるよう、サブタブの上に1本だけ置く（概要側の重複表示は廃止した）。
+        # 1行に省略して全文はツールチップで見せる。
+        self.now_playing_title = ""
+        self.now_playing_lbl = QLabel("")
+        self.now_playing_lbl.setObjectName("nowPlayingTitle")
+        self.now_playing_lbl.setStyleSheet("font-weight: bold; font-size: 12px;")
+        self.now_playing_lbl.setWordWrap(False)
+        self.now_playing_lbl.setVisible(False)
+        lay.addWidget(self.now_playing_lbl)
+
         sub_bar = QHBoxLayout()
         sub_bar.setSpacing(4)
         self.sub_cmt_btn = QPushButton("コメント")
@@ -827,11 +851,6 @@ class SidePanelWidget(QWidget):
         i_lay = QVBoxLayout(info_page)
         i_lay.setContentsMargins(2, 2, 2, 2)
         i_lay.setSpacing(6)
-
-        self.info_title = QLabel("動画を読み込むと詳細が表示されます")
-        self.info_title.setWordWrap(True)
-        self.info_title.setStyleSheet("font-weight: bold; font-size: 13px;")
-        i_lay.addWidget(self.info_title)
 
         self.info_stats = QLabel("")
         self.info_stats.setStyleSheet("color: #888; font-size: 11px;")
@@ -911,6 +930,41 @@ class SidePanelWidget(QWidget):
         self.sub_cmt_btn.setChecked(idx == 0)
         self.sub_info_btn.setChecked(idx == 1)
 
+    # --- 再生中の動画タイトル（コメントタブ最上部） ---
+    def set_now_playing_title(self, title: str):
+        """再生中の動画タイトルをセットする（空なら行ごと隠す）"""
+        lbl = getattr(self, "now_playing_lbl", None)
+        if lbl is None:
+            return
+        self.now_playing_title = str(title or "").strip()
+        lbl.setVisible(bool(self.now_playing_title))
+        # 省略した分はツールチップで全文を読めるようにしておく
+        lbl.setToolTip(self.now_playing_title)
+        self._elide_now_playing_title()
+        # 表示直後はラベルの幅がまだ確定していない（既定幅のまま）ので、
+        # レイアウトが済んだ次のループでもう一度省略し直す
+        QTimer.singleShot(0, self._elide_now_playing_title)
+
+    def _elide_now_playing_title(self):
+        """パネル幅に合わせてタイトルを1行で省略する（幅が変わったら呼ぶ）"""
+        lbl = getattr(self, "now_playing_lbl", None)
+        if lbl is None:
+            return
+        title = getattr(self, "now_playing_title", "")
+        if not title:
+            lbl.setText("")
+            return
+        # 左端の ▶ と左右の余白の分も含めて、パネル幅に収まるまで省略する
+        avail = max(60, lbl.width() - 12)
+        fm = QFontMetrics(lbl.font())
+        text = fm.elidedText("▶ " + title, Qt.ElideRight, avail)
+        if lbl.text() != text:
+            lbl.setText(text)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide_now_playing_title()
+
     def set_comment_font_size(self, pt: int):
         """コメント一覧の文字サイズを即座に変える（テーマ切替でもリセットされない）"""
         try:
@@ -968,7 +1022,7 @@ class SidePanelWidget(QWidget):
             self.seek_requested.emit(float(t))
 
     def set_video_detail(self, detail: dict):
-        self.info_title.setText(detail.get("title", ""))
+        self.set_now_playing_title(detail.get("title", ""))
         self.info_stats.setText(
             f"📅 {detail.get('registeredAt', '')}   ▶ {detail.get('viewCount', 0):,}   "
             f"💬 {detail.get('commentCount', 0):,}   📁 {detail.get('mylistCount', 0):,}"

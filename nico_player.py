@@ -14,8 +14,8 @@ if hasattr(os, "add_dll_directory"):
 
 import mpv
 import yt_dlp
-from PySide6.QtCore import Qt, QTimer, Signal, QObject, QUrl, QEvent
-from PySide6.QtGui import QKeySequence, QShortcut, QDesktopServices
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QUrl, QEvent, QRect, QPoint
+from PySide6.QtGui import QKeySequence, QShortcut, QDesktopServices, QCursor, QFontMetrics
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLineEdit, QPushButton, QSlider, QLabel, QSplitter, QMessageBox,
@@ -28,7 +28,9 @@ import nico_api
 import nico_stream
 import nico_updater
 import nico_vo
-from nico_panel import SidePanelWidget, DetachedPanelWindow
+from nico_panel import (SidePanelWidget, DetachedPanelWindow,
+                        APP_TITLE, APP_TITLE_LEFT, APP_TITLE_RIGHT,
+                        window_title_for)
 from nico_settings import SettingsDialog
 from nico_update_check import UpdateChecker
 # ⚙ 設定の「再生（GPU）」で選べる映像出力方式（nico_config.json の vo_mode）。
@@ -166,6 +168,93 @@ class ExitFsOverlay(QWidget):
         btn.clicked.connect(self.exit_requested.emit)
         lay.addWidget(btn)
         self.adjustSize()
+
+
+def title_overlay_should_show(video_rect, cursor_pos, window_visible: bool,
+                              window_active: bool, has_title: bool) -> bool:
+    """動画左上のタイトルオーバーレイを出してよいか
+
+    「動画エリアにマウスが乗っていて、メインウィンドウが見えていて、
+    そのウィンドウが操作中で、表示するタイトルがある」ときだけ True。
+    mpv は動画の上に子ウィジェットを重ねられないため、この判定を見て
+    独立したツールウィンドウを出し入れする（sync_tick から 200ms ごと）。
+    """
+    if not has_title or not window_visible or not window_active:
+        return False
+    try:
+        return bool(video_rect.contains(cursor_pos))
+    except Exception:
+        return False
+
+
+class VideoTitleOverlay(QWidget):
+    """動画エリア左上へマウスオーバー中だけ浮かぶ動画タイトル
+
+    Windows で mpv を wid 埋め込みしていると、動画の上に普通の子ウィジェットは
+    重ねられない（mpv が描画を上書きする）。ExitFsOverlay と同じく独立した
+    ツールウィンドウにして、動画エリア左上へ追従させる。
+    クリックは透過させ、動画クリックの一時停止トグルを邪魔しない。
+    """
+
+    MARGIN = 12          # 動画エリアの左上からの余白
+    MAX_WIDTH_RATIO = 0.8  # 動画幅のこの割合までを使ってよい
+
+    def __init__(self):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint
+                         | Qt.WindowTransparentForInput | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        # クリックを動画側へ通す（押しても一時停止しない）
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.label = QLabel("")
+        self.label.setTextFormat(Qt.PlainText)
+        self.label.setStyleSheet("""
+            QLabel {
+                background-color: rgba(0, 0, 0, 160);
+                color: #ffffff;
+                border-radius: 6px;
+                padding: 5px 10px;
+                font-size: 13px;
+            }
+        """)
+        lay.addWidget(self.label)
+        self.full_title = ""
+        self._last_max_width = -1
+
+    def elided_text(self, title: str, max_width: int) -> str:
+        """横幅に収まるよう右端を … で省略する（収まればそのまま）"""
+        if max_width <= 0:
+            return title
+        # ラベルの左右 padding（10px×2）を差し引いた幅で測る
+        fm = QFontMetrics(self.label.font())
+        return fm.elidedText(title, Qt.ElideRight, max(40, max_width - 20))
+
+    def set_title(self, title: str, max_width: int = 0):
+        title = str(title or "").strip()
+        self.full_title = title
+        # 省略しても全文はツールチップで読めるようにしておく
+        self.label.setToolTip(title)
+        text = self.elided_text(title, max_width)
+        if self.label.text() != text:
+            self.label.setText(text)
+            self.adjustSize()
+        self._last_max_width = max_width
+
+    def show_title(self, title: str, video_rect):
+        """動画エリアのグローバル矩形の左上にタイトルを出す"""
+        max_width = int(video_rect.width() * self.MAX_WIDTH_RATIO) - self.MARGIN * 2
+        if (str(title or "").strip() != self.full_title
+                or max_width != self._last_max_width):
+            self.set_title(title, max_width)
+        pos = QPoint(video_rect.x() + self.MARGIN, video_rect.y() + self.MARGIN)
+        if self.pos() != pos:
+            self.move(pos)
+        if not self.isVisible():
+            self.show()
+            self.raise_()
 
 
 class MainSignals(QObject):
@@ -356,6 +445,15 @@ def _fmt_size(value) -> str:
     return str(int(num)) if num.is_integer() else str(value)
 
 
+def apply_window_title(window, detached: bool):
+    """メインウィンドウのタイトルを「合体=簡易ニコ動 / 分離=簡易ニコ動左パネル」にする
+
+    タイトルバーには動画名を入れない（動画名は左上オーバーレイと
+    コメントタブ上部で見せる）。
+    """
+    window.setWindowTitle(window_title_for(detached))
+
+
 class NicoPlayerWindow(QMainWindow):
     # ⚙ 設定の「再生（GPU）」で選べるデコード方式（nico_config.json の hwdec に保存）
     # d3d11va / d3d11va-copy は Windows の D3D11 デコーダを名指しで指定する
@@ -375,7 +473,7 @@ class NicoPlayerWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("ニコ動 ASS弾幕プレイヤー（統合版）")
+        self.setWindowTitle(APP_TITLE)
         self.resize(1220, 700)
 
         self.signals = MainSignals()
@@ -670,6 +768,9 @@ class NicoPlayerWindow(QMainWindow):
 
         self.fs_overlay = ExitFsOverlay()
         self.fs_overlay.exit_requested.connect(self.exit_video_fullscreen)
+        # 動画エリア左上のタイトルオーバーレイ（マウスオーバー中だけ）
+        self.title_overlay = VideoTitleOverlay()
+        self._overlay_title = ""
 
         self.splitter.addWidget(self.video_pane)
         self.splitter.addWidget(self.panel)
@@ -1195,6 +1296,7 @@ class NicoPlayerWindow(QMainWindow):
             self.detached_win.setCentralWidget(self.panel)
             self.panel.set_detached_state(True)
             self._sync_detached_geometry()
+            self.detached_win.setWindowTitle(APP_TITLE_RIGHT)
             self.detached_win.show()
             self.resize(max(640, self.width() - 360), self.height())
         else:
@@ -1204,6 +1306,12 @@ class NicoPlayerWindow(QMainWindow):
             self.panel.set_detached_state(False)
             self.resize(self.width() + 360, self.height())
             self.splitter.setSizes([max(500, self.width() - 360), 360])
+        # 分離中は左パネル（動画側）、合体に戻したらアプリ名へ
+        self._apply_window_title()
+
+    def _apply_window_title(self):
+        """いまの合体／分離状態に合わせてタイトルバーを付け直す"""
+        apply_window_title(self, bool(self.panel.is_detached))
 
     def _on_magnet_toggled(self, checked: bool):
         if checked and self.panel.is_detached:
@@ -1992,6 +2100,16 @@ class NicoPlayerWindow(QMainWindow):
 
         threading.Thread(target=seek_worker, daemon=True).start()
 
+    def _set_playback_title(self, title: str):
+        """再生中の動画タイトルを覚えて、タイトルバーを状態に合わせて付け直す
+
+        動画名はタイトルバーには入れず、動画左上のオーバーレイと
+        コメントタブ上部（SidePanelWidget.set_now_playing_title）で見せる。
+        分離中でもタイトルバーはパネル名のまま（左パネル）になる。
+        """
+        self._overlay_title = str(title or "").strip()
+        self._apply_window_title()
+
     def on_video_loaded(self, detail: dict, url: str, ass_path: str, comments: list):
         if url and self.current_url and url != self.current_url:
             # 読み込み中に別の動画へ切り替わっていたら、この結果は捨てる
@@ -1999,7 +2117,7 @@ class NicoPlayerWindow(QMainWindow):
             return
         self.play_btn.setEnabled(True)
         self.play_btn.setText("再生")
-        self.setWindowTitle(f"{detail.get('title', '')} - ニコ動プレイヤー")
+        self._set_playback_title(detail.get("title", ""))
         # ストリーミング再生へ戻ったので、前の一時キャッシュは手放す
         self._playing_local = False
         self._play_ass_path = ass_path
@@ -2342,7 +2460,7 @@ class NicoPlayerWindow(QMainWindow):
             self._play_ass_path = ass_path
             self.current_comments = comments or []
             self.current_url = url
-            self.setWindowTitle(f"{detail.get('title', '')} - ニコ動プレイヤー")
+            self._set_playback_title(detail.get("title", ""))
             self.panel.set_video_detail(detail)
             self.panel.set_comments(comments or [])
             self.panel.switch_to_comment_tab()
@@ -2400,6 +2518,8 @@ class NicoPlayerWindow(QMainWindow):
         threading.Thread(target=after_open, daemon=True).start()
 
     def sync_tick(self):
+        # 動画左上のタイトルオーバーレイ（マウス位置を見るので早い段階で更新する）
+        self._update_title_overlay()
         self._sync_pause_button()
         dur = self.duration_sec or 0.0
         try:
@@ -2554,6 +2674,29 @@ class NicoPlayerWindow(QMainWindow):
         else:
             self.time_label.setText(f"{pm:02d}:{ps:02d} / --:--")
 
+    def _update_title_overlay(self):
+        """マウスが動画エリアに乗っている間だけ、左上にタイトルを浮かべる
+
+        mpv の描画に上書きされないよう別窓（VideoTitleOverlay）を
+        動画エリアのグローバル矩形の左上へ追従させる。全画面時も同じ。
+        """
+        ov = getattr(self, "title_overlay", None)
+        if ov is None:
+            return
+        try:
+            rect = QRect(self.video_container.mapToGlobal(QPoint(0, 0)),
+                         self.video_container.size())
+            visible = bool(self.isVisible()) and not bool(self.isMinimized())
+            active = bool(self.isActiveWindow())
+            show = title_overlay_should_show(
+                rect, QCursor.pos(), visible, active, bool(self._overlay_title))
+        except Exception:
+            show = False
+        if show:
+            ov.show_title(self._overlay_title, rect)
+        elif ov.isVisible():
+            ov.hide()
+
     def _toggle_pause_debounced(self):
         """クリックが mpv と Qt の両方から届いても二重に切り替えないようにする"""
         now = time.monotonic()
@@ -2622,6 +2765,7 @@ class NicoPlayerWindow(QMainWindow):
         self.timer.stop()
         try:
             self.fs_overlay.hide()
+            self.title_overlay.hide()
             self.detached_win.hide()
             if self._login_dlg is not None:
                 self._login_dlg.hide()
