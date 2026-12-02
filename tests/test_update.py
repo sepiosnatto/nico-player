@@ -140,7 +140,7 @@ class FetchLatestReleaseTest(unittest.TestCase):
 
 
 def make_package_zip(path, layout="folder", with_dll=True):
-    """テスト用の exe パッケージ zip を作る
+    """テスト用の exe パッケージ zip を作る（フル版相当）
 
     layout="folder": トップが nico_player/ 1 フォルダ
     layout="flat":   zip 直下に exe
@@ -345,6 +345,367 @@ class ScriptTest(unittest.TestCase):
             return found
 
         self.assertEqual(errors(tree.root_node), [])
+
+
+def make_github_release(marker="1", with_update=True, with_full=True) -> dict:
+    """テスト用の GitHub API のリリース JSON（生の形）"""
+    assets = []
+    if with_full:
+        assets.append({
+            "name": nico_updater.FULL_PACKAGE_NAME,
+            "browser_download_url": "https://example.com/" + nico_updater.FULL_PACKAGE_NAME,
+            "size": 333000000,
+        })
+    if with_update:
+        assets.append({
+            "name": nico_updater.UPDATE_PACKAGE_NAME,
+            "browser_download_url": "https://example.com/" + nico_updater.UPDATE_PACKAGE_NAME,
+            "size": 3500000,
+        })
+    body = ""
+    if marker is not None:
+        body = f"## 変更点\n- 軽くなった\n\n<!-- runtime-compat: {marker} -->\n"
+    return {
+        "tag_name": "v1.0.3",
+        "name": "nico-player v1.0.3",
+        "body": body,
+        "html_url": "https://github.com/sepiosnatto/nico-player/releases/tag/v1.0.3",
+        "published_at": "2026-12-01T00:00:00Z",
+        "assets": assets,
+    }
+
+
+def make_release(marker="1", with_update=True, with_full=True) -> dict:
+    """テスト用のリリース情報（fetch_latest_release が返す正規化済みの形）"""
+    rel = {
+        "tag_name": "v1.0.3",
+        "version": "1.0.3",
+        "name": "nico-player v1.0.3",
+        "body": "" if marker is None else f"<!-- runtime-compat: {marker} -->",
+        "html_url": "https://github.com/sepiosnatto/nico-player/releases/tag/v1.0.3",
+        "published_at": "2026-12-01T00:00:00Z",
+        "zip_name": "",
+        "zip_url": "",
+        "zip_size": 0,
+        "update_zip_name": "",
+        "update_zip_url": "",
+        "update_zip_size": 0,
+        "runtime_compat": "" if marker is None else marker,
+    }
+    if with_full:
+        rel.update({
+            "zip_name": nico_updater.FULL_PACKAGE_NAME,
+            "zip_url": "https://example.com/" + nico_updater.FULL_PACKAGE_NAME,
+            "zip_size": 333000000,
+        })
+    if with_update:
+        rel.update({
+            "update_zip_name": nico_updater.UPDATE_PACKAGE_NAME,
+            "update_zip_url": "https://example.com/" + nico_updater.UPDATE_PACKAGE_NAME,
+            "update_zip_size": 3500000,
+        })
+    return rel
+
+
+def make_update_zip(path):
+    """テスト用の軽量更新 zip（exe と文書だけ。_internal や dll は入らない）"""
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("nico_player/nico_player.exe", b"MZ-update")
+        zf.writestr("nico_player/使い方ガイド.md", "# ガイド（新）")
+        zf.writestr("nico_player/README.md", "readme（新）")
+        zf.writestr("nico_player/LICENSE", "MIT")
+        zf.writestr("nico_player/THIRD_PARTY_NOTICES.md", "notices")
+        zf.writestr("nico_player/images/main_window.png", b"\x89PNG-new")
+        zf.writestr("nico_player/runtime_compat.txt", "1\n")
+    return path
+
+
+class ReleaseAssetParseTest(unittest.TestCase):
+    """fetch_latest_release が軽量 zip と最近のマーカーを拾う"""
+
+    def test_picks_both_assets_and_marker(self):
+        data = make_github_release()
+        with mock.patch("nico_api.requests.get", return_value=FakeResponse(200, data)):
+            rel = nico_api.fetch_latest_release()
+        self.assertEqual(rel["zip_name"], nico_updater.FULL_PACKAGE_NAME)
+        self.assertEqual(rel["zip_size"], 333000000)
+        self.assertEqual(rel["update_zip_name"], nico_updater.UPDATE_PACKAGE_NAME)
+        self.assertEqual(
+            rel["update_zip_url"], "https://example.com/" + nico_updater.UPDATE_PACKAGE_NAME
+        )
+        self.assertEqual(rel["update_zip_size"], 3500000)
+        self.assertEqual(rel["runtime_compat"], "1")
+        # 軽量 zip をフル版と取り違えていない
+        self.assertNotEqual(rel["zip_url"], rel["update_zip_url"])
+
+    def test_missing_marker_is_empty(self):
+        data = make_github_release(marker=None)
+        with mock.patch("nico_api.requests.get", return_value=FakeResponse(200, data)):
+            rel = nico_api.fetch_latest_release()
+        self.assertEqual(rel["runtime_compat"], "")
+
+    def test_parse_runtime_compat_spacing(self):
+        self.assertEqual(nico_api.parse_runtime_compat("a\n<!--runtime-compat: 7-->\nb"), "7")
+        self.assertEqual(nico_api.parse_runtime_compat("<!-- RUNTIME-COMPAT: 7 -->"), "")
+        self.assertEqual(nico_api.parse_runtime_compat(""), "")
+
+    def test_asset_names_are_shared_with_updater(self):
+        # 片方だけ変えると選ぶ zip と探す zip がずれるので固定
+        self.assertEqual(nico_api.FULL_PACKAGE_NAME, nico_updater.FULL_PACKAGE_NAME)
+        self.assertEqual(nico_api.UPDATE_PACKAGE_NAME, nico_updater.UPDATE_PACKAGE_NAME)
+
+    def test_falls_back_to_windows_zip_when_names_change(self):
+        data = make_github_release(with_full=False, marker=None)
+        data["assets"] = [
+            {"name": "something-else.zip", "browser_download_url": "https://example.com/s.zip", "size": 5},
+            {"name": "nico_player-windows-arm64.zip", "browser_download_url": "https://example.com/a.zip", "size": 9},
+        ]
+        with mock.patch("nico_api.requests.get", return_value=FakeResponse(200, data)):
+            rel = nico_api.fetch_latest_release()
+        self.assertEqual(rel["zip_name"], "nico_player-windows-arm64.zip")
+        self.assertEqual(rel["zip_size"], 9)
+
+
+class RuntimeCompatFileTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nico_compat_")
+        self.path = os.path.join(self.tmp, "runtime_compat.txt")
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_missing_file_uses_build_constant(self):
+        with mock.patch("nico_api.RUNTIME_COMPAT_PATH", self.path):
+            self.assertEqual(
+                nico_api.load_installed_runtime_compat(), nico_api.RUNTIME_COMPAT_VERSION
+            )
+            self.assertEqual(nico_api.load_installed_runtime_compat("5"), "5")
+
+    def test_reads_written_value(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("2\n")
+        with mock.patch("nico_api.RUNTIME_COMPAT_PATH", self.path):
+            self.assertEqual(nico_api.load_installed_runtime_compat(), "2")
+
+    def test_ignores_broken_value(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("1\n-- 変な値")
+        with mock.patch("nico_api.RUNTIME_COMPAT_PATH", self.path):
+            self.assertEqual(
+                nico_api.load_installed_runtime_compat(), nico_api.RUNTIME_COMPAT_VERSION
+            )
+
+
+class SelectUpdateAssetTest(unittest.TestCase):
+    def test_lightweight_when_marker_matches(self):
+        asset = nico_updater.select_update_asset(make_release("1"), "1")
+        self.assertEqual(asset["kind"], "update")
+        self.assertEqual(asset["name"], nico_updater.UPDATE_PACKAGE_NAME)
+        self.assertEqual(asset["url"], "https://example.com/" + nico_updater.UPDATE_PACKAGE_NAME)
+        self.assertEqual(asset["size"], 3500000)
+
+    def test_full_when_runtime_compat_differs(self):
+        # 土台が変わったリリース: 軽量 zip を当てると動かなくなるのでフル版
+        asset = nico_updater.select_update_asset(make_release("2"), "1")
+        self.assertEqual(asset["kind"], "full")
+        self.assertEqual(asset["name"], nico_updater.FULL_PACKAGE_NAME)
+        self.assertEqual(asset["url"], "https://example.com/" + nico_updater.FULL_PACKAGE_NAME)
+        self.assertEqual(asset["size"], 333000000)
+
+    def test_full_when_marker_missing(self):
+        asset = nico_updater.select_update_asset(make_release(None), "1")
+        self.assertEqual(asset["kind"], "full")
+
+    def test_full_when_no_lightweight_asset(self):
+        asset = nico_updater.select_update_asset(make_release("1", with_update=False), "1")
+        self.assertEqual(asset["kind"], "full")
+
+    def test_full_when_local_compat_unknown(self):
+        for local in ("", None):
+            self.assertEqual(
+                nico_updater.select_update_asset(make_release("1"), local)["kind"], "full"
+            )
+
+    def test_full_when_release_is_not_a_dict(self):
+        self.assertEqual(nico_updater.select_update_asset(None, "1")["kind"], "full")
+
+
+class PrepareUpdateLightweightTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nico_test_")
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _prepare(self, release, zip_path, local):
+        def fake_download(url, dest, progress=None, cancel=None, **kw):
+            import shutil
+
+            shutil.copyfile(zip_path, dest)
+            return dest
+
+        work = os.path.join(self.tmp, "work")
+        os.makedirs(work, exist_ok=True)
+        with mock.patch("nico_updater.download_file", side_effect=fake_download):
+            return nico_updater.prepare_update(
+                release, work_dir=work, local_runtime_compat=local
+            )
+
+    def test_lightweight_zip_needs_only_the_exe(self):
+        zip_path = make_update_zip(os.path.join(self.tmp, "u.zip"))
+        info = self._prepare(make_release("1"), zip_path, "1")
+        self.assertEqual(info["asset"]["kind"], "update")
+        self.assertEqual(os.path.basename(info["zip_path"]), nico_updater.UPDATE_PACKAGE_NAME)
+        # dll が無くても足りない扱いにしない
+        self.assertEqual(nico_updater.validate_package(info["package_root"], "update"), [])
+        self.assertEqual(
+            nico_updater.validate_package(info["package_root"]), ["libmpv-2.dll"]
+        )
+        self.assertEqual(info["runtime_compat"], "1")
+
+    def test_lightweight_falls_back_to_marker_without_compat_file(self):
+        zip_path = os.path.join(self.tmp, "u2.zip")
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("nico_player/nico_player.exe", b"MZ")
+        info = self._prepare(make_release("1"), zip_path, "1")
+        self.assertEqual(info["runtime_compat"], "1")
+
+    def test_full_zip_when_runtime_compat_differs(self):
+        zip_path = make_package_zip(os.path.join(self.tmp, "f.zip"), "folder")
+        info = self._prepare(make_release("2"), zip_path, "1")
+        self.assertEqual(info["asset"]["kind"], "full")
+        self.assertEqual(os.path.basename(info["zip_path"]), nico_updater.FULL_PACKAGE_NAME)
+
+    def test_full_zip_without_compat_file_records_nothing(self):
+        zip_path = make_package_zip(os.path.join(self.tmp, "f2.zip"), "folder")
+        info = self._prepare(make_release("2"), zip_path, "1")
+        # パッケージに runtime_compat.txt が無い → 手元のファイルは触らない
+        self.assertEqual(info["runtime_compat"], "")
+
+
+class LightweightOverwriteTest(unittest.TestCase):
+    """軽量 zip を当てても、_internal・libmpv-2.dll・ユーザーデータが消えない
+
+    実際のコピーは Windows の PowerShell + robocopy が行うので、ここでは
+    スクリプトと同じ規則（zip に入っているファイルだけ上書き、除外リストは触らない）
+    を Python で再現して確かめる。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nico_test_")
+        self.target = os.path.join(self.tmp, "ニコ動")
+        self._write(os.path.join(self.target, "nico_player.exe"), b"MZ-old")
+        self._write(os.path.join(self.target, "libmpv-2.dll"), b"DLL-old")
+        self._write(os.path.join(self.target, "_internal", "base_library.zip"), b"PK-old")
+        self._write(os.path.join(self.target, "_internal", "PySide6", "Qt6Core.dll"), b"QT-old")
+        self._write(os.path.join(self.target, "nico_cookies.txt"), b"secret")
+        self._write(os.path.join(self.target, "nico_config.json"), b'{"theme": "dark"}')
+        self._write(os.path.join(self.target, "installed_version.txt"), b"1.0.2")
+        self._write(os.path.join(self.target, "web_profile", "state.json"), b"profile")
+        self._write(os.path.join(self.target, "downloads", "old.mp4"), b"video")
+        self._write(os.path.join(self.target, "使い方ガイド.md"), "# ガイド（旧）")
+        self._write(os.path.join(self.target, "images", "main_window.png"), b"\x89PNG-old")
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def _write(path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        mode = "wb" if isinstance(data, bytes) else "w"
+        with open(path, mode) as f:
+            f.write(data)
+
+    @staticmethod
+    def _read(path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def _copy_like_robocopy(self, src: str, dst: str):
+        """robocopy /E（上書き・除外指定）と同じ動きの再現"""
+        import shutil
+
+        preserve = set(nico_updater.PRESERVE_FILES) | set(nico_updater.PRESERVE_DIRS)
+        src_abs = os.path.abspath(src)
+
+        def ignore(dir_path, names):
+            if os.path.abspath(dir_path) != src_abs:
+                return []
+            return [n for n in names if n in preserve]
+
+        shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore)
+
+    def test_lightweight_update_keeps_internal_and_user_data(self):
+        zip_path = make_update_zip(os.path.join(self.tmp, "u.zip"))
+        work = os.path.join(self.tmp, "work")
+        os.makedirs(work)
+
+        def fake_download(url, dest, progress=None, cancel=None, **kw):
+            import shutil
+
+            shutil.copyfile(zip_path, dest)
+            return dest
+
+        with mock.patch("nico_updater.download_file", side_effect=fake_download):
+            info = nico_updater.prepare_update(
+                make_release("1"), work_dir=work, local_runtime_compat="1"
+            )
+        self.assertEqual(info["asset"]["kind"], "update")
+
+        # スクリプトが _internal を退避しないこと（軽量更新の判定）
+        script = nico_updater.build_update_script(
+            self.target, info["package_root"], 1,
+            work_dir=work, log_path=os.path.join(self.tmp, "log.txt"),
+            version="1.0.3", runtime_compat=info["runtime_compat"],
+        )
+        with open(script, "r", encoding="utf-8-sig") as f:
+            code = f.read()
+        self.assertIn("$ReplaceInternal  = $false", code)
+
+        self._copy_like_robocopy(info["package_root"], self.target)
+
+        # 本体と文書は新しいものに入れ替わる
+        self.assertEqual(self._read(os.path.join(self.target, "nico_player.exe")), b"MZ-update")
+        with open(os.path.join(self.target, "使い方ガイド.md"), encoding="utf-8") as f:
+            self.assertIn("新", f.read())
+        self.assertEqual(self._read(os.path.join(self.target, "images", "main_window.png")), b"\x89PNG-new")
+        self.assertEqual(self._read(os.path.join(self.target, "runtime_compat.txt")).strip(), b"1")
+
+        # 土台とユーザーデータはそのまま
+        self.assertEqual(self._read(os.path.join(self.target, "libmpv-2.dll")), b"DLL-old")
+        self.assertEqual(self._read(os.path.join(self.target, "_internal", "base_library.zip")), b"PK-old")
+        self.assertEqual(
+            self._read(os.path.join(self.target, "_internal", "PySide6", "Qt6Core.dll")), b"QT-old"
+        )
+        self.assertEqual(self._read(os.path.join(self.target, "nico_cookies.txt")), b"secret")
+        self.assertEqual(
+            self._read(os.path.join(self.target, "nico_config.json")), b'{"theme": "dark"}'
+        )
+        self.assertEqual(self._read(os.path.join(self.target, "web_profile", "state.json")), b"profile")
+        self.assertEqual(self._read(os.path.join(self.target, "downloads", "old.mp4")), b"video")
+
+    def test_full_update_script_restores_internal(self):
+        src = os.path.join(self.tmp, "pkg", "nico_player")
+        os.makedirs(os.path.join(src, "_internal"))
+        self._write(os.path.join(src, "nico_player.exe"), b"MZ")
+        script = nico_updater.build_update_script(
+            self.target, src, 1,
+            work_dir=os.path.join(self.tmp, "w"), log_path=os.path.join(self.tmp, "log.txt"),
+            runtime_compat="2",
+        )
+        with open(script, "r", encoding="utf-8-sig") as f:
+            code = f.read()
+        self.assertIn("$ReplaceInternal  = $true", code)
+        self.assertIn("$NewRuntimeCompat = '2'", code)
+        self.assertIn("_internal.old-update", code)
+        self.assertIn("if ($ReplaceInternal -and (Test-Path -LiteralPath $internalDir))", code)
+        self.assertIn("if ($ReplaceInternal -and (Test-Path -LiteralPath $BackupDir))", code)
 
 
 if __name__ == "__main__":

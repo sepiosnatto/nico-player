@@ -1036,6 +1036,19 @@ class NicoPlayerWindow(QMainWindow):
         lay.addWidget(head)
         lay.addWidget(QLabel(f"現在: v{nico_api.CURRENT_VERSION}   最新: v{latest}"))
 
+        asset = self._pick_update_asset(release)
+        if frozen and asset.get("url"):
+            if asset.get("kind") == "update":
+                how = "この更新は軽量版です（アプリ本体とガイドだけを差し替えます）。"
+            else:
+                how = "この更新はフル版です（同梱ライブラリごと入れ替えます）。"
+            size = asset.get("size") or 0
+            if size > 0:
+                how += f"ダウンロードは約 {size / 1048576:.1f} MB です。"
+            how_label = QLabel(how)
+            how_label.setWordWrap(True)
+            lay.addWidget(how_label)
+
         notes = QTextBrowser(dlg)
         notes.setPlainText(release.get("body") or "（リリースノートはありません）")
         notes.setFixedHeight(220)
@@ -1083,6 +1096,14 @@ class NicoPlayerWindow(QMainWindow):
         lay.addLayout(row)
         dlg.exec()
 
+    def _pick_update_asset(self, release: dict) -> dict:
+        """このリリースで使う zip（軽量更新 / フル版）を選ぶ"""
+        try:
+            local = nico_api.load_installed_runtime_compat()
+        except Exception:
+            local = ""
+        return nico_updater.select_update_asset(release, local)
+
     def _start_self_update(self, release: dict):
         """「今すぐ更新」が選ばれたときだけ、ダウンロード〜差し替えを始める"""
         if not nico_updater.is_frozen():
@@ -1092,7 +1113,8 @@ class NicoPlayerWindow(QMainWindow):
                 "GitHub Releases から exe 版を取得してください。",
             )
             return
-        if not release.get("zip_url"):
+        asset = self._pick_update_asset(release)
+        if not asset.get("url"):
             QMessageBox.warning(
                 self, "アップデート",
                 "リリースに配布用の zip が見つかりませんでした。\n"
@@ -1101,7 +1123,9 @@ class NicoPlayerWindow(QMainWindow):
             return
 
         self._update_cancel = threading.Event()
-        dlg = QProgressDialog("アップデートをダウンロードしています…", "キャンセル", 0, 100, self)
+        label = "軽量アップデートをダウンロードしています…" if asset.get("kind") == "update" \
+            else "アップデートをダウンロードしています…"
+        dlg = QProgressDialog(label, "キャンセル", 0, 100, self)
         dlg.setWindowTitle("アップデート")
         dlg.setWindowModality(Qt.WindowModal)
         dlg.setMinimumDuration(0)
@@ -1115,7 +1139,8 @@ class NicoPlayerWindow(QMainWindow):
         def worker():
             try:
                 info = nico_updater.apply_update(
-                    release, progress=self._report_update_progress, cancel=self._update_cancel
+                    release, progress=self._report_update_progress, cancel=self._update_cancel,
+                    asset=asset,
                 )
             except nico_updater.UpdateCancelled:
                 self.signals.update_failed.emit("__cancelled__")

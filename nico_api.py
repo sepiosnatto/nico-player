@@ -44,6 +44,22 @@ RELEASES_LATEST_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/late
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
 UPDATE_ASSET_SUFFIX = ".zip"
 
+# リリースに添付する zip の名前
+#   FULL_PACKAGE_NAME   … 全部入り（初回インストール用・土台が変わったとき用）
+#   UPDATE_PACKAGE_NAME … アプリ本体とガイドだけの軽量更新用
+FULL_PACKAGE_NAME = "nico_player-windows-x64.zip"
+UPDATE_PACKAGE_NAME = "nico_player-update.zip"
+
+# アプリの「土台」（_internal・libmpv・同梱ライブラリの構成）の世代番号。
+# libmpv や PySide6 などを足したり入れ替えたりして、軽量更新 zip だけでは
+# 動かなくなる変更をしたときだけ上げる。リリース本文の
+# <!-- runtime-compat: 1 --> と一致するときだけ軽量更新を使う。
+RUNTIME_COMPAT_VERSION = "1"
+RUNTIME_COMPAT_PATH = os.path.join(BASE_DIR, "runtime_compat.txt")
+RUNTIME_COMPAT_MARKER_RE = re.compile(
+    r"<!--\s*runtime-compat\s*:\s*([A-Za-z0-9._-]+)\s*-->"
+)
+
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 
 NICO_COLORS = {
@@ -136,6 +152,35 @@ def load_installed_version(base: str = "") -> str:
 CURRENT_VERSION = load_installed_version()
 
 
+def load_installed_runtime_compat(base: str = "") -> str:
+    """いま入っているアプリの「土台世代」を返す
+
+    自動更新のヘルパーが更新に成功すると runtime_compat.txt を書き残す。
+    手動でフル版 zip を展開した場合はこのファイルが無いので、そのビルドの
+    RUNTIME_COMPAT_VERSION をそのまま使う（同梱物の構成は変わっていない）。
+    値がおかしいときも安全側に倒して RUNTIME_COMPAT_VERSION を返す。
+    """
+    default = (base or RUNTIME_COMPAT_VERSION).strip()
+    try:
+        with open(RUNTIME_COMPAT_PATH, "r", encoding="utf-8") as f:
+            value = f.read().strip()
+    except OSError:
+        return default
+    if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", value or ""):
+        return value
+    return default
+
+
+def parse_runtime_compat(body: str) -> str:
+    """リリース本文から <!-- runtime-compat: 1 --> の値取り出す（無ければ ""）
+
+    "" は「このリリースがどの土台向けか分からない」という意味で、
+    呼び出し側はフル版 zip を選ぶ（安全側）。
+    """
+    m = RUNTIME_COMPAT_MARKER_RE.search(body or "")
+    return m.group(1) if m else ""
+
+
 def _github_token() -> str:
     """リリース確認に使う任意のアクセストークン（非公開リポジトリ用）
 
@@ -192,29 +237,46 @@ def fetch_latest_release(timeout: int = 10) -> dict:
 
     tag = str(data.get("tag_name") or "").strip()
     zip_name, zip_url, zip_size = "", "", 0
+    update_name, update_url, update_size = "", "", 0
+    other = None  # 想定外の名前の zip しか無いときの予備（Windows 版らしいものを優先）
     for asset in data.get("assets") or []:
         name = str(asset.get("name") or "")
         url = asset.get("browser_download_url") or ""
         if not name.lower().endswith(UPDATE_ASSET_SUFFIX) or not url:
             continue
-        # Windows 版の zip を優先し、無ければ最初の zip を使う
-        if not zip_url or "windows" in name.lower():
-            zip_name, zip_url = name, url
-            try:
-                zip_size = int(asset.get("size") or 0)
-            except (TypeError, ValueError):
-                zip_size = 0
+        try:
+            size = int(asset.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        if name == UPDATE_PACKAGE_NAME:
+            update_name, update_url, update_size = name, url, size
+        elif name == FULL_PACKAGE_NAME:
+            zip_name, zip_url, zip_size = name, url, size
+        elif other is None or ("windows" in name.lower() and "windows" not in other[0].lower()):
+            other = (name, url, size)
+    if not zip_url and other is not None:
+        # 名前が変わった古い／新しいリリースでも拾えるようにしておく
+        zip_name, zip_url, zip_size = other
+
+    body = data.get("body") or ""
 
     return {
         "tag_name": tag,
         "version": tag[1:] if tag[:1] in ("v", "V") else tag,
         "name": data.get("name") or tag,
-        "body": data.get("body") or "",
+        "body": body,
         "html_url": data.get("html_url") or RELEASES_PAGE_URL,
         "published_at": data.get("published_at") or "",
+        # 全部入り（初回・土台が変わったとき用）
         "zip_name": zip_name,
         "zip_url": zip_url,
         "zip_size": zip_size,
+        # 軽量更新用（本体とガイドだけ。無いリリースもある）
+        "update_zip_name": update_name,
+        "update_zip_url": update_url,
+        "update_zip_size": update_size,
+        # リリース本文の <!-- runtime-compat: 1 -->（無ければ ""）
+        "runtime_compat": parse_runtime_compat(body),
     }
 
 

@@ -8,6 +8,7 @@ Qt を import しないので、GUI なしでそのまま単体テストでき�
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,10 +17,17 @@ import zipfile
 
 APP_EXE_NAME = "nico_player.exe"
 
+# リリースに添付する zip の名前（nico_api.py と同じ値。片方だけ変えないこと）
+FULL_PACKAGE_NAME = "nico_player-windows-x64.zip"
+UPDATE_PACKAGE_NAME = "nico_player-update.zip"
+
 # 新しいファイルと一緒に必ず残すもの（ユーザーのデータ）
 REQUIRED_FILES = (APP_EXE_NAME, "libmpv-2.dll")
 PRESERVE_FILES = ("nico_cookies.txt", "nico_config.json")
 PRESERVE_DIRS = ("web_profile", "downloads")
+
+# runtime_compat.txt に書ける値（変な値は読まない）
+RUNTIME_COMPAT_VALUE_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 # 本体の終了を待つ上限（秒）。これを過ぎたら強制終了して差し替える。
 WAIT_SECONDS = 30
@@ -122,9 +130,86 @@ def find_package_root(extract_dir: str):
     return None
 
 
-def validate_package(root: str) -> list:
-    """差し替えに必要なファイルが揃っているか調べ、足りないものを返す"""
-    return [f for f in REQUIRED_FILES if not os.path.isfile(os.path.join(root, f))]
+def validate_package(root: str, kind: str = "full") -> list:
+    """差し替えに必要なファイルが揃っているか調べ、足りないものを返す
+
+    軽量更新 zip（kind="update"）には _internal や libmpv-2.dll が入らず、
+    アプリ本体と文書だけなので、exe があることだけを確かめる。
+    """
+    files = (APP_EXE_NAME,) if kind == "update" else REQUIRED_FILES
+    return [f for f in files if not os.path.isfile(os.path.join(root, f))]
+
+
+# ---------------------------------------------------------------------------
+# どちらの zip を使うか（軽量更新 / フル版）
+# ---------------------------------------------------------------------------
+
+def _to_int(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def select_update_asset(release_info, local_runtime_compat) -> dict:
+    """リリース情報と手元の土台世代から、使う zip を選ぶ
+
+    軽量更新 zip（UPDATE_PACKAGE_NAME）は、リリース本文の
+    <!-- runtime-compat: X --> と手元の runtime_compat.txt が一致するときだけ使う。
+    マーカーが無い・値が違う・軽量 zip が添付されていないときは、
+    安全側に倒してフル版（FULL_PACKAGE_NAME）を選ぶ。
+
+    戻り値: {"kind": "update" | "full", "name", "url", "size", "runtime_compat"}
+    """
+    info = release_info if isinstance(release_info, dict) else {}
+    local = str(local_runtime_compat or "").strip()
+    marker = str(info.get("runtime_compat") or "").strip()
+    update_url = str(info.get("update_zip_url") or "").strip()
+
+    if update_url and local and marker and marker == local:
+        return {
+            "kind": "update",
+            "name": str(info.get("update_zip_name") or UPDATE_PACKAGE_NAME),
+            "url": update_url,
+            "size": _to_int(info.get("update_zip_size")),
+            "runtime_compat": marker,
+        }
+
+    return {
+        "kind": "full",
+        "name": str(info.get("zip_name") or FULL_PACKAGE_NAME),
+        "url": str(info.get("zip_url") or "").strip(),
+        "size": _to_int(info.get("zip_size")),
+        "runtime_compat": marker,
+    }
+
+
+def installed_runtime_compat() -> str:
+    """手元のアプリの土台世代（nico_api があればそちらに任せる）"""
+    try:
+        import nico_api
+
+        return nico_api.load_installed_runtime_compat()
+    except Exception:
+        return ""
+
+
+def _read_compat_file(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            value = f.read().strip()
+    except OSError:
+        return ""
+    return value if RUNTIME_COMPAT_VALUE_RE.fullmatch(value or "") else ""
+
+
+def package_runtime_compat(root: str, fallback: str = "") -> str:
+    """展開したパッケージが持つ runtime_compat.txt の値（無ければ fallback）
+
+    更新後にこの値を手元の runtime_compat.txt へ書き写す。フル版 zip にも
+    同梱されているので、土台が新しくなったときは自動でそちらに揃う。
+    """
+    return _read_compat_file(os.path.join(root, "runtime_compat.txt")) or (fallback or "").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -174,21 +259,37 @@ def download_file(url: str, dest_path: str, progress=None, cancel=None,
     return dest_path
 
 
-def prepare_update(release: dict, work_dir=None, progress=None, cancel=None) -> dict:
-    """zip のダウンロード〜展開〜中身の確認までを行い、結果を返す
+def prepare_update(release: dict, work_dir=None, progress=None, cancel=None,
+                   asset=None, local_runtime_compat=None) -> dict:
+    """使う zip を選び、ダウンロード〜展開〜中身の確認までを行って結果を返す
 
-    戻り値: work_dir / zip_path / package_root / target_dir / pid
+    asset を渡さなければ release と手元の土台世代から
+    select_update_asset() で選ぶ（軽量更新 zip があればそちら、
+    土台が違う・マーカーが無いときはフル版）。
+
+    戻り値: work_dir / zip_path / package_root / target_dir / pid /
+            asset / runtime_compat（更新後に書き写す土台世代。空なら触らない）
     失敗したときは作った作業フォルダを片付けて UpdateError を投げる。
     """
-    url = (release or {}).get("zip_url") or ""
+    release = release if isinstance(release, dict) else {}
+    if asset is None:
+        if local_runtime_compat is None:
+            local_runtime_compat = installed_runtime_compat()
+        asset = select_update_asset(release, local_runtime_compat)
+    kind = "update" if asset.get("kind") == "update" else "full"
+
+    url = str(asset.get("url") or "")
     if not url:
+        if kind == "update":
+            raise UpdateError("軽量更新の zip が見つかりませんでした（リリースに添付されていません）。")
         raise UpdateError("配布用の zip が見つかりませんでした（リリースに添付されていません）。")
 
     created = work_dir is None
     if created:
         work_dir = tempfile.mkdtemp(prefix="nico_update_")
-    zip_name = os.path.basename(str(release.get("zip_name") or "nico_player-windows-x64.zip"))
-    zip_path = os.path.join(work_dir, zip_name or "nico_player-windows-x64.zip")
+    default_name = UPDATE_PACKAGE_NAME if kind == "update" else FULL_PACKAGE_NAME
+    zip_name = os.path.basename(str(asset.get("name") or default_name))
+    zip_path = os.path.join(work_dir, zip_name or default_name)
 
     try:
         download_file(url, zip_path, progress=progress, cancel=cancel)
@@ -198,9 +299,13 @@ def prepare_update(release: dict, work_dir=None, progress=None, cancel=None) -> 
         root = find_package_root(pkg_dir)
         if not root:
             raise UpdateError("zip の中に nico_player.exe が見つかりませんでした。")
-        missing = validate_package(root)
+        missing = validate_package(root, kind)
         if missing:
             raise UpdateError("zip の中身が足りません: " + ", ".join(missing))
+        # 軽量 zip に runtime_compat.txt が無い場合はリリース本文のマーカーを使う
+        runtime_compat = package_runtime_compat(
+            root, asset.get("runtime_compat") if kind == "update" else ""
+        )
     except Exception:
         if created:
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -212,6 +317,8 @@ def prepare_update(release: dict, work_dir=None, progress=None, cancel=None) -> 
         "package_root": root,
         "target_dir": app_dir(),
         "pid": os.getpid(),
+        "asset": asset,
+        "runtime_compat": runtime_compat,
     }
 
 
@@ -237,15 +344,23 @@ def _find_powershell() -> str:
 
 
 def build_update_script(target_dir: str, package_root: str, pid: int,
-                        work_dir=None, log_path=None, version: str = "") -> str:
+                        work_dir=None, log_path=None, version: str = "",
+                        runtime_compat: str = "", replace_internal=None) -> str:
     """フォルダを差し替えて新しい exe を起動する PowerShell スクリプトを書き出す
 
     日本語を含むフォルダ名でも文字化けしないよう、スクリプトは UTF-8 (BOM 付き)で
     保存し、`powershell -File` から実行する。version を渡すと、更新成功後に
     installed_version.txt へその版を書き残す（次回起動時のバージョン表示用）。
+    runtime_compat を渡すと runtime_compat.txt も書き換える。
+
+    replace_internal は省略すると「パッケージに _internal が入っているか」で決まる。
+    軽量更新 zip には _internal が入らないので、既存の _internal を退避・削除
+    せずそのまま使う（コピーするのは zip に入っているファイルだけ）。
     """
     target_dir = os.path.abspath(target_dir)
     package_root = os.path.abspath(package_root)
+    if replace_internal is None:
+        replace_internal = os.path.isdir(os.path.join(package_root, "_internal"))
     if log_path is None:
         log_path = os.path.join(tempfile.gettempdir(), "nico_player_update.log")
     script_path = os.path.join(tempfile.gettempdir(), f"nico_player_update_{int(pid)}.ps1")
@@ -254,6 +369,8 @@ def build_update_script(target_dir: str, package_root: str, pid: int,
     preserve_dirs = ", ".join(_ps_quote(os.path.join(target_dir, d)) for d in PRESERVE_DIRS)
     work_dir_line = _ps_quote(work_dir) if work_dir else "$null"
     version_line = _ps_quote(version) if version else "$null"
+    compat_line = _ps_quote(runtime_compat) if runtime_compat else "$null"
+    replace_line = "$true" if replace_internal else "$false"
 
     script = f"""# nico-player 自動アップデート用ヘルパー（アプリが自動生成）
 # 本体の終了を待ってから、展開済みの新しいファイルでフォルダを差し替え、
@@ -266,6 +383,8 @@ $AppPid        = {int(pid)}
 $LogPath       = {_ps_quote(log_path)}
 $ExeName       = {_ps_quote(APP_EXE_NAME)}
 $NewVersion    = {version_line}
+$NewRuntimeCompat = {compat_line}
+$ReplaceInternal  = {replace_line}
 $PreserveFiles = @({preserve_files})
 $PreserveDirs  = @({preserve_dirs})
 $BackupDir     = Join-Path $TargetDir '_internal.old-update'
@@ -291,7 +410,7 @@ function Start-App {{
 
 function Restore-Backup {{
     try {{
-        if (Test-Path -LiteralPath $BackupDir) {{
+        if ($ReplaceInternal -and (Test-Path -LiteralPath $BackupDir)) {{
             $internalDir = Join-Path $TargetDir '_internal'
             if (Test-Path -LiteralPath $internalDir) {{
                 Remove-Item -LiteralPath $internalDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -316,6 +435,7 @@ function Restore-Backup {{
 Write-Log '--- update helper start ---'
 Write-Log "target=$TargetDir"
 Write-Log "source=$SourceDir"
+Write-Log "replace _internal=$ReplaceInternal"
 
 try {{
     # 1) 本体が終わるまで待つ（最大 {WAIT_SECONDS} 秒）。終わらなければ強制終了する。
@@ -332,8 +452,9 @@ try {{
     Write-Log 'app stopped'
 
     # 2) 旧 _internal と exe を退避（コピーに失敗したら元に戻せるように）
+    #    軽量更新（$ReplaceInternal = $false）のときは _internal に触らない。
     $internalDir = Join-Path $TargetDir '_internal'
-    if (Test-Path -LiteralPath $internalDir) {{
+    if ($ReplaceInternal -and (Test-Path -LiteralPath $internalDir)) {{
         if (Test-Path -LiteralPath $BackupDir) {{
             Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
         }}
@@ -381,6 +502,14 @@ try {{
             Write-Log "version file failed: $($_.Exception.Message)"
         }}
     }}
+    if ($NewRuntimeCompat) {{
+        try {{
+            Set-Content -LiteralPath (Join-Path $TargetDir 'runtime_compat.txt') -Value $NewRuntimeCompat -Encoding ASCII
+            Write-Log "wrote runtime_compat.txt ($NewRuntimeCompat)"
+        }} catch {{
+            Write-Log "runtime compat file failed: $($_.Exception.Message)"
+        }}
+    }}
     Write-Log 'update completed'
     Start-App
 }} catch {{
@@ -426,13 +555,18 @@ def launch_update_helper(script_path: str):
         raise UpdateError(f"更新プログラムを起動できませんでした: {e}") from e
 
 
-def apply_update(release: dict, progress=None, cancel=None) -> dict:
+def apply_update(release: dict, progress=None, cancel=None,
+                 asset=None, local_runtime_compat=None) -> dict:
     """ダウンロード〜ヘルパー起動までを通しで行う（呼び出し側はこのあと終了する）"""
-    info = prepare_update(release, progress=progress, cancel=cancel)
+    info = prepare_update(
+        release, progress=progress, cancel=cancel,
+        asset=asset, local_runtime_compat=local_runtime_compat,
+    )
     try:
         script = build_update_script(
             info["target_dir"], info["package_root"], info["pid"],
             work_dir=info["work_dir"], version=str(release.get("version") or ""),
+            runtime_compat=info.get("runtime_compat") or "",
         )
         proc = launch_update_helper(script)
     except Exception:
