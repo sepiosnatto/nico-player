@@ -32,9 +32,11 @@
 * セグメント実物の保存（任意）: 環境変数 ``NICO_HLS_DUMP_SEGS`` に
   番号（例 ``154,155``）を指定すると、そのセグメントと init（MAP）を
   ``NICO_HLS_DUMP_DIR``（既定 ``hls_seg_dump``）へ保存し、box 構造と
-  ``tfdt`` を ``[hls-proxy:dump]`` に記録する。デマルチプレクサが
-  特定のセグメントから先を読まない場合に、そのセグメントの中身を
-  前のセグメントと比べるための材料。
+  ``tfdt`` を ``[hls-proxy:dump]`` に記録する。環境変数の代わりに、
+  作業フォルダかモジュールのフォルダへ ``hls_dump_segs.txt``（中身は
+  番号をカンマ区切りで並べたもの）を置いても有効になる。デマルチ
+  プレクサが特定のセグメントから先を読まない場合に、そのセグメント
+  の中身を前のセグメントと比べるための材料。
 * mpv のシークで切られた通信（``ConnectionResetError`` / ``BrokenPipeError``）は
   静かに捨てる。
 
@@ -393,13 +395,22 @@ class HlsProxy:
         self.backoff = max(0.0, float(backoff))
         self.max_streams = max(1, int(max_streams))
         # セグメント実物の保存（診断用）: 番号の集合と保存先。
-        # 未指定なら環境変数 NICO_HLS_DUMP_SEGS / NICO_HLS_DUMP_DIR を使う。
+        # 未指定なら環境変数 NICO_HLS_DUMP_SEGS / NICO_HLS_DUMP_DIR を、
+        # それも無ければ設定ファイル hls_dump_segs.txt を使う。
+        self._dump_source = None
         if dump_segments is None:
             raw = os.environ.get("NICO_HLS_DUMP_SEGS", "")
             dump_segments = {
                 int(token) for token in re.split(r"[,\s]+", raw.strip())
                 if token.isdigit()
             }
+            if dump_segments:
+                self._dump_source = "env"
+            else:
+                from_file = self._read_dump_segments_file()
+                if from_file:
+                    dump_segments = from_file
+                    self._dump_source = "file"
         self.dump_segments = {int(n) for n in (dump_segments or set())}
         if dump_dir is None:
             dump_dir = os.environ.get("NICO_HLS_DUMP_DIR") or "hls_seg_dump"
@@ -422,8 +433,9 @@ class HlsProxy:
         self._log(f"[hls-proxy] 起動 http://{self.host}:{self.port}/")
         if self.dump_segments:
             numbers = ",".join(str(n) for n in sorted(self.dump_segments))
+            source = f" source={self._dump_source}" if self._dump_source else ""
             self._log(f"[hls-proxy] セグメント保存 有効 segs={numbers} "
-                      f"dir={self.dump_dir}")
+                      f"dir={self.dump_dir}{source}")
 
     # --- ログ -----------------------------------------------------------
     def _log(self, line: str):
@@ -600,6 +612,38 @@ class HlsProxy:
         self._log(line)
 
     # --- セグメント実物の保存（診断用） ---------------------------------
+    @staticmethod
+    def _read_dump_segments_file() -> set:
+        """設定ファイル ``hls_dump_segs.txt`` から保存対象の番号を読む
+
+        探す場所は作業フォルダとこのモジュールのフォルダ。中身は
+        ``154,155`` のように番号をカンマ／空白／改行で並べたもの
+        （``#`` から始まる行はコメント）。無い・読めない場合は空集合。
+        起動方法に左右される環境変数の代わりに使うための受け皿。
+        """
+        candidates = [
+            os.path.join(os.getcwd(), "hls_dump_segs.txt"),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "hls_dump_segs.txt"),
+        ]
+        for path in candidates:
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    raw = fh.read()
+            except OSError:
+                continue
+            numbers = set()
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                for token in re.split(r"[,\s]+", line):
+                    if token.isdigit():
+                        numbers.add(int(token))
+            if numbers:
+                return numbers
+        return set()
+
     def _dump_buffer_for(self, stream: _Stream, ref_id: Optional[str],
                          range_header: Optional[str]):
         """保存対象の参照なら収集中バッファを、対象外なら ``None`` を返す

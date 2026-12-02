@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -781,6 +782,64 @@ class SegmentDumpTest(unittest.TestCase):
             response.read()
         dump_lines = [l for l in self.logs if "[hls-proxy:dump]" in l]
         self.assertEqual(len(dump_lines), 2)
+
+
+class FileDumpToggleTest(unittest.TestCase):
+    """hls_dump_segs.txt による保存診断の有効化（環境変数の代わり）"""
+
+    def setUp(self):
+        self.upstream = FakeUpstream()
+        self.addCleanup(self.upstream.close)
+        self.logs = []
+        self.workdir = tempfile.mkdtemp(prefix="hls-dump-cfg-")
+        with open(os.path.join(self.workdir, "hls_dump_segs.txt"),
+                  "w", encoding="utf-8") as fh:
+            fh.write("# 保存したい番号\n2\n")
+        self._old_cwd = os.getcwd()
+        os.chdir(self.workdir)
+        self.addCleanup(os.chdir, self._old_cwd)
+        env = dict(os.environ)
+        env.pop("NICO_HLS_DUMP_SEGS", None)
+        env.pop("NICO_HLS_DUMP_DIR", None)
+        patcher = unittest.mock.patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.proxy = nico_hls_proxy.HlsProxy(log=self.logs.append, backoff=0.01)
+        self.addCleanup(self.proxy.close)
+        self.upstream.route("/video.m3u8", """#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:1
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:6.0,
+001.cmfv
+#EXTINF:6.0,
+002.cmfv
+#EXT-X-ENDLIST
+""", content_type="application/vnd.apple.mpegurl")
+        self.upstream.route("/init.mp4", b"INITSEG")
+        self.upstream.route("/001.cmfv", _fake_segment(1000))
+        self.upstream.route("/002.cmfv", _fake_segment(2000))
+
+    def test_file_enables_dump_without_env(self):
+        self.assertEqual(self.proxy.dump_segments, {2})
+        startup = [l for l in self.logs if "セグメント保存" in l]
+        self.assertEqual(len(startup), 1)
+        self.assertIn("source=file", startup[0])
+        local = self.proxy.register_stream(self.upstream.base + "/video.m3u8")
+        with urllib.request.urlopen(local.video_url, timeout=10) as response:
+            body = response.read().decode("utf-8")
+        refs = re.findall(r"/s/" + local.token + r"/r/([0-9a-f-]+)", body)
+        base = f"http://127.0.0.1:{self.proxy.port}/s/{local.token}/r/"
+        for ref in refs:
+            with urllib.request.urlopen(base + ref, timeout=10) as response:
+                response.read()
+        for _ in range(50):
+            if any("[hls-proxy:dump]" in l and "seg#2" in l for l in self.logs):
+                break
+            threading.Event().wait(0.05)
+        dump_dir = os.path.join(self.workdir, "hls_seg_dump")
+        saved = sorted(os.listdir(dump_dir))
+        self.assertTrue(any(name.startswith("video_002_") for name in saved))
+        self.assertFalse(any(name.startswith("video_001_") for name in saved))
 
 
 if __name__ == "__main__":
