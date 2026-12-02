@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLineEdit, QPushButton, QSlider, QLabel, QSplitter, QMessageBox,
     QDialog, QProgressDialog, QTextBrowser, QFrame, QCheckBox, QComboBox,
+    QTextEdit, QPlainTextEdit, QAbstractSpinBox,
 )
 from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -47,6 +48,106 @@ FFMPEG_MISSING_MSG = (
     "ターミナルで「pip install imageio-ffmpeg」を実行するか、\n"
     "ffmpeg.exe をアプリと同じフォルダに置いてから、もう一度お試しください。"
 )
+
+
+# ---------------------------------------------------------------------------
+# 音声ストリーム枯渇（音だけ途中で聞こえなくなる）検知のしきい値
+# ---------------------------------------------------------------------------
+# ニコ動は映像と音声を別の HLS ストリームで配るため、通信が詰まると
+# 映像は進むのに音声キャッシュだけ尽きる（音だけ止まる）ことがある。
+AUDIO_DRY_VIDEO_MIN = 2.0    # 映像はこれ以上先まで読めているのに…
+AUDIO_DRY_AUDIO_MAX = 0.3    # 音声キャッシュはほぼ空
+AUDIO_DRY_WAIT = 1.2         # この状態が続いたら復帰（従来は 2.0 秒）
+AUDIO_DRY_MAX_RETRY = 6      # 1 回の再生での復帰上限（従来は 3 回）
+AUDIO_DRY_COOLDOWN = 8.0     # 同じ位置での復帰を繰り返さないための待ち時間
+AUDIO_DRY_SAME_POS = 1.5     # この秒数以内の位置なら「同じ位置」とみなす
+AUDIO_DRY_RESET_AFTER = 120.0  # これだけ音声が途切れずに進んだら復帰回数を戻す
+
+
+def audio_dry_action(*, now, pos, since, video_dur, audio_dur, retry_count,
+                     last_resume_at=None, last_resume_pos=None) -> str:
+    """音声枯渇ウォッチドッグの判定（純粋関数。再生操作やログはしない）
+
+    ``sync_tick`` から毎回呼ばれる。戻り値は次のいずれか:
+
+    * ``"clear"``  … 音声キャッシュは足りている（計測をリセットする）
+    * ``"watch"``  … 枯渇しているが、まだ続きを見る
+    * ``"cool"``   … 同じ位置で最近復帰したので、しばらく様子を見る
+    * ``"giveup"`` … 復帰回数の上限に達した
+    * ``"resume"`` … 復帰させる
+
+    クールダウンを入れているのは、音声が根本的に取れないときに
+    「復帰→また同じ位置で枯渇」を無限に繰り返さないため。
+    """
+    if video_dur is None or audio_dur is None:
+        return "clear"
+    if video_dur < AUDIO_DRY_VIDEO_MIN or audio_dur > AUDIO_DRY_AUDIO_MAX:
+        return "clear"
+    if since is None:
+        return "watch"
+    if now - since < AUDIO_DRY_WAIT:
+        return "watch"
+    if (last_resume_pos is not None and last_resume_at is not None
+            and abs(pos - last_resume_pos) <= AUDIO_DRY_SAME_POS
+            and now - last_resume_at < AUDIO_DRY_COOLDOWN):
+        return "cool"
+    if retry_count >= AUDIO_DRY_MAX_RETRY:
+        return "giveup"
+    return "resume"
+
+
+# ---------------------------------------------------------------------------
+# スペースキーで再生 / 一時停止
+# ---------------------------------------------------------------------------
+
+def is_text_input_widget(widget) -> bool:
+    """スペースキーを「空白の入力」に使うウィジェットか
+
+    URL 欄・検索欄・コメント入力欄のような文字入力中は、スペースキーで
+    再生 / 一時停止に奪わない（そのまま空白を打てるようにする）。
+    コンボボックスの編集用入力欄など、内部の子ウィジェットも親をたどって拾う。
+    """
+    if widget is None:
+        return False
+    text_types = (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)
+    if isinstance(widget, text_types):
+        return True
+    # QComboBox は編集可能なら内部の QLineEdit が、編集不可なら自分自身が
+    # フォーカスを持つ。どちらもスペース（ドロップダウンを開く）を奪わない。
+    if isinstance(widget, QComboBox):
+        return True
+    parent = widget.parentWidget() if isinstance(widget, QWidget) else None
+    while parent is not None:
+        if isinstance(parent, (QTextEdit, QPlainTextEdit, QComboBox,
+                               QAbstractSpinBox)):
+            return True
+        parent = parent.parentWidget()
+    return False
+
+
+def space_should_toggle_playback(*, focus_widget=None, target_widget=None,
+                                 active_modal=None, active_popup=None,
+                                 allowed_windows=()) -> bool:
+    """このスペースキーで再生 / 一時停止を切り替えてよいか
+
+    * 文字入力中（URL 欄など）は切り替えない
+    * ダイアログやポップアップ（メニュー・コンボボックスの一覧）が開いている
+      あいだは切り替えない（スペースの意味が変わるため）
+    * ``allowed_windows`` を渡したときは、そのウィンドウ（メイン・分離パネル
+      など）に属するウィジェットからのキーだけを対象にする
+    """
+    if active_modal is not None or active_popup is not None:
+        return False
+    if is_text_input_widget(focus_widget) or is_text_input_widget(target_widget):
+        return False
+    if allowed_windows:
+        for widget in (focus_widget, target_widget):
+            if not isinstance(widget, QWidget):
+                continue
+            window = widget.window()
+            if window is not None and window not in allowed_windows:
+                return False
+    return True
 
 
 def _ffmpeg_bin_cache_dir():
@@ -677,6 +778,9 @@ class NicoPlayerWindow(QMainWindow):
         # 音声ストリーム枯渇（音声だけキャッシュ切れ）検知用の状態
         self._audio_dry_since = None
         self._audio_retry_count = 0
+        # 音声枯渇からの復帰を同じ位置で繰り返さないための記録
+        self._audio_resume_at = 0.0
+        self._audio_resume_pos = None
         # GPU（hwdec）診断の結果。再生開始ごとに1回だけ更新する
         self.playback_diag = {}
         self.playback_diag_text = "再生状態: 未再生"
@@ -1008,6 +1112,12 @@ class NicoPlayerWindow(QMainWindow):
 
         QShortcut(QKeySequence("Escape"), self, activated=self.exit_video_fullscreen)
         QShortcut(QKeySequence("F11"), self, activated=self.toggle_video_fullscreen)
+        # スペースキーで再生 / 一時停止。QShortcut ではなくアプリ全体の
+        # イベントフィルタで扱う（文字入力中のスペースを奪わず、ボタンに
+        # フォーカスが残っていてもボタンを押してしまわないようにする）。
+        _app = QApplication.instance()
+        if _app is not None:
+            _app.installEventFilter(self)
 
         # mpv 初期化
         # ytdl_hook（外部の yt-dlp(.exe) を起動する仕組み）は使わない。
@@ -1025,15 +1135,14 @@ class NicoPlayerWindow(QMainWindow):
             "input_vo_keyboard": True,
             "cache": "yes",
             "cache_on_disk": "no",
-            "demuxer_max_bytes": "500MiB",
-            "demuxer_readahead_secs": 120,
+            "demuxer_max_bytes": nico_stream.STREAM_DEMUXER_MAX_BYTES,
+            "demuxer_readahead_secs": nico_stream.STREAM_READAHEAD_SECS,
             "network_timeout": 30,
             "demuxer_lavf_o": "max_reload=1000",
-            # HTTP/HLS レベルの自動再接続（値を "4xx,5xx" で渡すため [] で引用）
-            "stream_lavf_o": (
-                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,"
-                "reconnect_on_http_error=[4xx,5xx],reconnect_delay_max=10"
-            ),
+            # HLS の自動再接続（stream-lavf-o）とキャッシュ秒数は、初期化
+            # オプションではなく再生のたびに nico_stream.apply_to_player で
+            # プロパティとして入れる。古い libmpv が知らない値でも起動全体を
+            # 落とさずに済む（設定は nico_stream.STREAM_LAVF_RECONNECT）。
             "log_handler": self._on_mpv_log,
             # 上の log_handler には warn 以上だけを流す（info/debug は出さない）
             "loglevel": "warn",
@@ -1837,6 +1946,9 @@ class NicoPlayerWindow(QMainWindow):
         self._video_retry_count = 0
         self._audio_dry_since = None
         self._audio_retry_count = 0
+        # 音声枯渇からの復帰を同じ位置で繰り返さないための記録
+        self._audio_resume_at = 0.0
+        self._audio_resume_pos = None
         self.play_btn.setEnabled(False)
         # 読み込み中はアイコンを暗くする（文字にするとアドレスバーからはみ出す）
         self._set_play_button_state(True, "動画を読み込み中...")
@@ -2468,6 +2580,9 @@ class NicoPlayerWindow(QMainWindow):
         self._video_retry_count = 0
         self._audio_dry_since = None
         self._audio_retry_count = 0
+        # 音声枯渇からの復帰を同じ位置で繰り返さないための記録
+        self._audio_resume_at = 0.0
+        self._audio_resume_pos = None
         self._last_tick_pos = None
         self._last_progress_time = time.monotonic()
         self._is_resuming = False
@@ -2806,6 +2921,9 @@ class NicoPlayerWindow(QMainWindow):
         self._video_retry_count = 0
         self._video_dry_since = None
         self._audio_retry_count = 0
+        # 音声枯渇からの復帰を同じ位置で繰り返さないための記録
+        self._audio_resume_at = 0.0
+        self._audio_resume_pos = None
         self._audio_dry_since = None
         self._desync_since = None
         self._last_tick_pos = None
@@ -2980,18 +3098,39 @@ class NicoPlayerWindow(QMainWindow):
             else:
                 self._video_dry_since = None
             # 音声ストリームだけ枯渇するケース（音声が途中で聞こえなくなる）
-            if video_dur >= 5.0 and audio_dur <= 0.3:
+            # 終端付近は音声キャッシュが 0 になるのが正常なので判定しない。
+            # 再生位置ごと止まっているときは stall-resume の担当なので触らない。
+            near_end = bool(dur and dur > 0 and pos >= dur - 2.0)
+            progressing = (now - self._last_progress_time) <= 1.0
+            action = "clear" if (near_end or not progressing) else audio_dry_action(
+                now=now, pos=pos, since=self._audio_dry_since,
+                video_dur=video_dur, audio_dur=audio_dur,
+                retry_count=self._audio_retry_count,
+                last_resume_at=self._audio_resume_at,
+                last_resume_pos=self._audio_resume_pos)
+            if action == "clear":
+                self._audio_dry_since = None
+                # しばらく音声が途切れずに進んだら復帰回数を戻す（長い動画で
+                # 上限に達したまま何もできなくなるのを防ぐ）
+                if (self._audio_retry_count
+                        and now - self._audio_resume_at >= AUDIO_DRY_RESET_AFTER):
+                    self._audio_retry_count = 0
+            elif action == "watch":
                 if self._audio_dry_since is None:
                     self._audio_dry_since = now
-                elif (now - self._audio_dry_since >= 2.0
-                        and self._audio_retry_count < 3):
-                    self._audio_retry_count += 1
-                    self._audio_dry_since = None
-                    self._last_progress_time = now
-                    print(f"[audio-dry-resume] pos={pos:.1f}s v_cache={video_dur:.2f}s a_cache={audio_dur:.2f}s", flush=True)
-                    self._resume_at(pos)
-            else:
+            elif action == "cool":
+                # 同じ位置での空振り復帰を避ける（次の判定まで様子を見る）
+                self._audio_dry_since = now
+            elif action == "giveup":
                 self._audio_dry_since = None
+            elif action == "resume":
+                self._audio_retry_count += 1
+                self._audio_dry_since = None
+                self._audio_resume_at = now
+                self._audio_resume_pos = pos
+                self._last_progress_time = now
+                print(f"[audio-dry-resume] pos={pos:.1f}s v_cache={video_dur:.2f}s a_cache={audio_dur:.2f}s ({self._audio_retry_count}/{AUDIO_DRY_MAX_RETRY})", flush=True)
+                self._resume_at(pos)
         else:
             # キャッシュ状態が取れないときは判定せず、古い計測を残さない
             self._video_dry_since = None
@@ -3046,7 +3185,50 @@ class NicoPlayerWindow(QMainWindow):
             if (event.type() == QEvent.Type.MouseButtonPress
                     and event.button() == Qt.LeftButton):
                 self._toggle_pause_debounced()
+        # スペースキーで再生 / 一時停止（メイン・分離パネル・全画面の共通）
+        if self._handle_space_key(event, obj):
+            return True
         return super().eventFilter(obj, event)
+
+    def _handle_space_key(self, event, obj=None) -> bool:
+        """スペースキーを再生/一時停止として扱ったら True（イベントは消費する）
+
+        文字入力中・ダイアログ表示中は何もしない（そのまま空白を打てる）。
+        押しっぱなしの連続入力では一度だけ切り替える。
+        """
+        if event.type() != QEvent.Type.KeyPress or event.key() != Qt.Key_Space:
+            return False
+        mods = event.modifiers()
+        if mods & (Qt.ShiftModifier | Qt.ControlModifier
+                   | Qt.AltModifier | Qt.MetaModifier):
+            return False
+        if not self._space_should_toggle(obj):
+            return False
+        if not event.isAutoRepeat():
+            self._toggle_pause_debounced()
+        event.accept()
+        return True
+
+    def _space_should_toggle(self, obj=None) -> bool:
+        """このスペースキーで再生 / 一時停止を切り替えてよい状況か
+
+        URL 欄・検索欄・コメント入力欄などの文字入力中（空白を打ちたいとき）と、
+        ダイアログ・メニューが開いている間は切り替えない。
+        """
+        app = QApplication.instance()
+        if app is None:
+            return False
+        allowed = []
+        for win in (self, getattr(self, "detached_win", None),
+                    getattr(self, "fs_overlay", None),
+                    getattr(self, "title_overlay", None)):
+            if isinstance(win, QWidget):
+                allowed.append(win)
+        return space_should_toggle_playback(
+            focus_widget=app.focusWidget(), target_widget=obj,
+            active_modal=app.activeModalWidget(),
+            active_popup=app.activePopupWidget(),
+            allowed_windows=allowed)
 
     def toggle_pause(self):
         self.player.pause = not bool(self.player.pause)

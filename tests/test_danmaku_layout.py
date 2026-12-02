@@ -245,13 +245,16 @@ class StyleTest(unittest.TestCase):
 
     def test_font_and_outline(self):
         s = self.style_fields()
-        self.assertEqual(s["Fontname"], "Meiryo")
-        self.assertEqual(s["Bold"], "-1")
-        self.assertGreaterEqual(float(s["Outline"]), 2.2)
-        self.assertGreaterEqual(float(s["Shadow"]), 1.0)
-        # 白文字・黒縁取り
-        self.assertEqual(s["PrimaryColour"], "&H00FFFFFF")
-        self.assertEqual(s["OutlineColour"], "&H00000000")
+        # 公式寄り: スッキリしたゴシック・太字オフ・ちょい透けた白文字・細い黒縁
+        self.assertEqual(s["Fontname"], "Yu Gothic UI")
+        self.assertEqual(s["Bold"], "0")
+        self.assertGreaterEqual(float(s["Outline"]), 1.0)
+        self.assertLessEqual(float(s["Outline"]), 1.5)
+        self.assertGreaterEqual(float(s["Shadow"]), 0.4)
+        self.assertLessEqual(float(s["Shadow"]), 0.8)
+        # 白文字（ちょい透け・約90%不透明）・半透明の黒縁
+        self.assertEqual(s["PrimaryColour"], "&H1AFFFFFF")
+        self.assertEqual(s["OutlineColour"], "&H30000000")
 
     def test_style_scales_with_font_scale(self):
         small = self.style_fields(0.6)
@@ -270,6 +273,47 @@ class StyleTest(unittest.TestCase):
         self.assertLessEqual(len(ys), 12)
         gaps = [b - a for a, b in zip(ys, ys[1:])]
         self.assertTrue(all(g >= float(s["Fontsize"]) for g in gaps), gaps)
+
+
+class BlackCommentOutlineTest(unittest.TestCase):
+    """黒文字だけ白縁（\\3c&HFFFFFF&）にする（黒縁だと文字が潰れるため）"""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        self.path = os.path.join(self._dir.name, "black.ass")
+
+    def _dialogue(self, comments):
+        nico_api.build_ass_file(comments, self.path)
+        with open(self.path, "r", encoding="utf-8-sig") as f:
+            return [l for l in f.read().splitlines() if l.startswith("Dialogue:")]
+
+    def test_black_comment_gets_white_outline(self):
+        """黒文字は白縁 + 黒文字タグ（\\c&H000000&）になる"""
+        lines = self._dialogue([_comment("黒コメント", 0, color="#000000")])
+        self.assertEqual(len(lines), 1)
+        self.assertIn("\\3c&HFFFFFF&", lines[0])
+        self.assertIn("\\c&H000000&", lines[0])
+
+    def test_other_colors_keep_style_outline(self):
+        """白や色付きコメントに白縁タグを付けない（背景で見えなくなる）"""
+        for color in ("#FFFFFF", "#FF0000", "#0000FF", "#CCCC99"):
+            lines = self._dialogue([_comment("色コメント", 0, color=color)])
+            self.assertNotIn("\\3c", lines[0], color)
+
+    def test_fixed_comments_also_get_white_outline(self):
+        """上固定・下固定の黒文字にも白縁を付ける"""
+        for pos in ("ue", "shita"):
+            lines = self._dialogue([_comment("固定", 0, pos=pos, color="#000000")])
+            self.assertTrue(lines[0].startswith("Dialogue: 1,"), pos)
+            self.assertIn("\\3c&HFFFFFF&", lines[0], pos)
+
+    def test_is_black_comment_color(self):
+        for color in ("#000000", "#0A0A0A", "#050505", "#1a1a1a"):
+            self.assertTrue(nico_api.is_black_comment_color(color), color)
+        # 青は輝度が低いだけで黒ではない / 濃い灰色も黒とはみなさない
+        for color in ("#FFFFFF", "#0000FF", "#333333", "", "#FFF"):
+            self.assertFalse(nico_api.is_black_comment_color(color), color)
 
 
 if __name__ == "__main__":

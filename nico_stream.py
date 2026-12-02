@@ -35,6 +35,39 @@ DEFAULT_FORMAT = "bestvideo+bestaudio/best"
 #: これを超えたら再接続時に取り直す。
 STREAM_URL_TTL_SECONDS = 600.0
 
+#: HLS / HTTP の通信切断に耐えるための ffmpeg(avformat) の再接続オプション。
+#: ニコ動は映像と音声を別の HLS ストリームで配るので、一時的な切断でも
+#: 「映像は進むのに音声だけ止まる」ことがある。
+#:
+#: 注意: ``stream-lavf-o`` は値をカンマで区切るため、``reconnect_on_http_error``
+#: の ``4xx,5xx`` は mpv の固定長クォート ``%N%string``（N は UTF-8 のバイト数、
+#: ここでは 7）で囲む。囲まないと黙って ``4xx`` だけになり、5xx では再接続しない。
+STREAM_LAVF_RECONNECT = (
+    "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,"
+    "reconnect_on_http_error=%7%4xx,5xx,reconnect_delay_max=5"
+)
+
+#: 先読み（キャッシュ）の秒数。音声が途切れないよう短すぎない値にする。
+STREAM_CACHE_SECS = 60
+#: 先読みで保持する最大バイト数（メモリ使用量の上限）。
+STREAM_DEMUXER_MAX_BYTES = "500MiB"
+#: 先読みの秒数（demuxer-readahead-secs）。
+STREAM_READAHEAD_SECS = 120.0
+
+
+def stream_resilience_options() -> dict:
+    """通信切断耐性のために mpv へ入れるプロパティ（名前 → 値）
+
+    mpv の初期化オプションではなく、再生のたびにプロパティとして入れる。
+    古い libmpv ビルドが知らない名前でも、初期化全体を落とさずに無視できる。
+    """
+    return {
+        "stream-lavf-o": STREAM_LAVF_RECONNECT,
+        "cache-secs": STREAM_CACHE_SECS,
+        "demuxer-max-bytes": STREAM_DEMUXER_MAX_BYTES,
+        "demuxer-readahead-secs": STREAM_READAHEAD_SECS,
+    }
+
 
 class StreamResolveError(RuntimeError):
     """ストリーム URL を解決できなかった"""
@@ -358,11 +391,18 @@ def apply_to_player(player, stream: StreamInfo, log=None) -> bool:
     * 音声が分離している場合は ``audio-files`` に音声 URL を入れる
     * ``User-Agent`` / ``Referer`` は mpv の専用プロパティへ
     * 残りのヘッダ（Cookie など）は ``http-header-fields`` へ
+    * 通信切断・音声枯渇に耐えるための先読み/再接続設定を入れる
 
     :return: ``audio-files`` の設定に成功したか
     """
     log = log or (lambda *_a, **_k: None)
     headers = dict(stream.http_headers or {})
+
+    # 再接続とキャッシュの設定は、ファイルを開く前に必ず入れておく
+    # （再生中に音声だけ枯渇するのを減らす）
+    for name, value in stream_resilience_options().items():
+        if not _set_prop(player, name, value):
+            log(f"[stream] {name} を設定できませんでした: {value}")
 
     # 大文字小文字を無視して専用プロパティ行きのヘッダを取り出す
     lowered = {str(k).lower(): k for k in headers}

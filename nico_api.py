@@ -398,6 +398,48 @@ def hex_to_ass_bgr(hex_color: str) -> str:
     return f"&H{h[4:6]}{h[2:4]}{h[0:2]}&"
 
 
+# ---------------------------------------------------------------------------
+# 弾幕の見た目（公式ニコニコ動画のコメント表示に寄せる）
+# ---------------------------------------------------------------------------
+# 公式は「太字にしない・ほんのり透けた白文字・細い半透明の黒縁・控えめな影」。
+# 黒文字だけは黒縁だと文字が潰れて読めないので、ASS タグで白縁
+# （\3c&HFFFFFF&）を付ける（縁の太さはスタイルの Outline のまま）。
+DANMAKU_FONT_NAME = "Yu Gothic UI"      # 公式に近い、スッキリしたゴシック
+DANMAKU_PRIMARY_COLOUR = "&H1AFFFFFF"   # 白（約 90% 不透明・ちょい透け）
+DANMAKU_OUTLINE_COLOUR = "&H30000000"   # 細い半透明の黒縁
+DANMAKU_SHADOW_COLOUR = "&H80000000"    # 控えめな影
+DANMAKU_BLACK_RGB_MAX = 0x40            # RGB の最大成分がこれ以下なら「黒系」
+DANMAKU_BLACK_LUMA_MAX = 46.0           # 知覚輝度（0〜255）のしきい値
+
+
+def is_black_comment_color(hex_color: str) -> bool:
+    """黒（または黒に近い）コメント色か
+
+    公式は黒文字に白い縁取りを付ける。黒縁のままだと文字が潰れて読めないため。
+    青（#0000FF）のように輝度が低いだけの色を「黒」と誤判定しないよう、
+    RGB の最大成分もあわせて見る。
+    """
+    h = str(hex_color or "").strip().lstrip("#")
+    if len(h) != 6:
+        return False
+    try:
+        r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return False
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    return max(r, g, b) <= DANMAKU_BLACK_RGB_MAX and luma <= DANMAKU_BLACK_LUMA_MAX
+
+
+def danmaku_outline_width(font_scale: float = 1.0) -> float:
+    """縁取りの太さ（公式寄りの細め。文字サイズには控えめに追従）"""
+    return max(1.0, 1.3 * font_scale)
+
+
+def danmaku_shadow_width(font_scale: float = 1.0) -> float:
+    """影の太さ（映像に馴染むよう控えめに）"""
+    return max(0.3, 0.6 * font_scale)
+
+
 def ms_to_ass_time(ms: int) -> str:
     ms = max(0, int(ms))
     cs = (ms % 1000) // 10
@@ -525,6 +567,9 @@ def build_ass_file(comments: list, out_path: str, font_scale: float = 1.0):
         flow_lane_h = max(flow_lane_h, min(spread, int(flow_lane_h * 1.25)))
     fixed_lanes_n = max(1, min(6, (play_h // 2 - fixed_margin) // fixed_lane_h))
 
+    outline_w = danmaku_outline_width(font_scale)
+    shadow_w = danmaku_shadow_width(font_scale)
+
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {play_w}
@@ -533,7 +578,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Danmaku,Meiryo,{base_fs},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,{max(1.8, 2.4 * font_scale):.1f},{max(1.0, 1.2 * font_scale):.1f},5,0,0,0,1
+Style: Danmaku,{DANMAKU_FONT_NAME},{base_fs},{DANMAKU_PRIMARY_COLOUR},{DANMAKU_PRIMARY_COLOUR},{DANMAKU_OUTLINE_COLOUR},{DANMAKU_SHADOW_COLOUR},0,0,0,0,100,100,0,0,1,{outline_w:.1f},{shadow_w:.1f},5,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -554,19 +599,21 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         else:
             fs = base_fs
         color_tag = f"\\c{hex_to_ass_bgr(c['color'])}" if c["color"] != "#FFFFFF" else ""
+        # 黒文字は黒縁だと潰れるので、白縁に切り替える（公式と同じ扱い）
+        outline_tag = "\\3c&HFFFFFF&" if is_black_comment_color(c["color"]) else ""
         size_tag = f"\\fs{fs}" if fs != base_fs else ""
 
         if pos == "ue":
             chosen = pick_lane(ue_lanes, t)
             ue_lanes[chosen] = t + fixed_ms
             y = fixed_margin + (chosen % fixed_lanes_n) * fixed_lane_h
-            tag = f"{{\\an8\\pos({play_w // 2},{y}){size_tag}{color_tag}}}"
+            tag = f"{{\\an8\\pos({play_w // 2},{y}){size_tag}{color_tag}{outline_tag}}}"
             lines.append(f"Dialogue: 1,{ms_to_ass_time(t)},{ms_to_ass_time(t + fixed_ms)},Danmaku,,0,0,0,,{tag}{body}\n")
         elif pos == "shita":
             chosen = pick_lane(shita_lanes, t)
             shita_lanes[chosen] = t + fixed_ms
             y = play_h - fixed_margin - (chosen % fixed_lanes_n) * fixed_lane_h
-            tag = f"{{\\an2\\pos({play_w // 2},{y}){size_tag}{color_tag}}}"
+            tag = f"{{\\an2\\pos({play_w // 2},{y}){size_tag}{color_tag}{outline_tag}}}"
             lines.append(f"Dialogue: 1,{ms_to_ass_time(t)},{ms_to_ass_time(t + fixed_ms)},Danmaku,,0,0,0,,{tag}{body}\n")
         else:
             tw = estimate_text_width(body, fs)
@@ -575,7 +622,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             y = flow_top + (chosen % flow_lanes_n) * flow_lane_h
             x1 = play_w + tw // 2 + 20
             x2 = -(tw // 2 + 20)
-            tag = f"{{\\an5\\move({x1},{y},{x2},{y}){size_tag}{color_tag}}}"
+            tag = f"{{\\an5\\move({x1},{y},{x2},{y}){size_tag}{color_tag}{outline_tag}}}"
             lines.append(f"Dialogue: 0,{ms_to_ass_time(t)},{ms_to_ass_time(t + flow_ms)},Danmaku,,0,0,0,,{tag}{body}\n")
 
     with open(out_path, "w", encoding="utf-8-sig") as f:
