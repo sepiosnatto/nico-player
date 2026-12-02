@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 import json
@@ -417,6 +418,74 @@ def _scale_px(value: float, font_scale: float, minimum: int = 1) -> int:
     return max(minimum, int(round(value * font_scale)))
 
 
+# ASS の設計解像度と、弾幕が画面を横切る時間（ミリ秒）
+ASS_PLAY_W = 1280
+ASS_PLAY_H = 720
+FLOW_MS = 4000
+FIXED_MS = 3000
+
+
+def pick_lane(lanes: list, t: int) -> int:
+    """固定コメント（上/下）用のレーン選択。
+
+    lanes は各レーンの「その時刻までは埋まっている」終了時刻の配列。
+    空いているレーンがあれば先頭（上コメントは上から、下コメントは下から）
+    から順に使い、全部埋まっているときは最上段へ集中させず、
+    最も早く空くレーンへ分散させる。
+    """
+    for i, ready in enumerate(lanes):
+        if t >= ready:
+            return i
+    return min(range(len(lanes)), key=lambda i: (lanes[i], i))
+
+
+def flow_ready_time(t_prev: int, tw_prev: int, tw_new: int,
+                    play_w: int = ASS_PLAY_W, flow_ms: int = FLOW_MS) -> int:
+    r"""同じレーンに続けて流してよい最初の時刻を返す。
+
+    流れるコメントの中心は x1 = play_w + tw/2 + 20 から
+    x2 = -(tw/2 + 20) へ flow_ms かけて等速で動く（\move と同じ）。
+    文字幅が違うと速度も変わる（長い文字ほど速い）ので、時間だけの
+    固定間隔では短いコメントの直後に長いコメントが追い越して重なる。
+    次の2つを両方満たす時刻にする。
+
+    1. 右端抜け: 新しいコメントが右端に入るとき、前のコメントの右端が
+       画面右端（play_w）を完全に通過していること。
+    2. 追い越し防止: 前のコメントが左端から消えるまで、新しいコメントの
+       左端が前のコメントの右端に追いつかないこと（速度差の吸収）。
+    """
+    v_prev = (play_w + tw_prev + 40) / flow_ms
+    v_new = (play_w + tw_new + 40) / flow_ms
+    # 1. 前のコメントの右端が play_w を抜けるまで
+    ready_entry = t_prev + (tw_prev + 20) / v_prev
+    # 2. 前のコメントが左端から消える時刻（t_prev + flow_ms）に、
+    #    新しいコメントの左端が前の右端（=-20）より右にいること
+    ready_no_overtake = t_prev + flow_ms - (play_w + 40) / v_new
+    return int(math.ceil(max(ready_entry, ready_no_overtake)))
+
+
+def choose_flow_lane(lanes: list, t: int, tw_new: int,
+                     play_w: int = ASS_PLAY_W, flow_ms: int = FLOW_MS) -> int:
+    """流れるコメント用のレーン選択。
+
+    lanes の各要素は (そのレーンに最後に入れたコメントの開始時刻, その幅)
+    または None（未使用）。空きレーンを上から順に使い、全部埋まっている
+    ときは最も早く流し始められるレーンへ分散させる。
+    """
+    best_i = 0
+    best_ready = None
+    for i, prev in enumerate(lanes):
+        if prev is None:
+            return i
+        ready = flow_ready_time(prev[0], prev[1], tw_new, play_w, flow_ms)
+        if t >= ready:
+            return i
+        if best_ready is None or ready < best_ready:
+            best_ready = ready
+            best_i = i
+    return best_i
+
+
 def build_ass_file(comments: list, out_path: str, font_scale: float = 1.0):
     """コメント一覧から mpv 用 ASS 弾幕ファイルを生成する
 
@@ -431,9 +500,9 @@ def build_ass_file(comments: list, out_path: str, font_scale: float = 1.0):
         font_scale = 1.0
     font_scale = max(0.3, min(3.0, font_scale))
 
-    play_w, play_h = 1280, 720
-    flow_ms = 4000
-    fixed_ms = 3000
+    play_w, play_h = ASS_PLAY_W, ASS_PLAY_H
+    flow_ms = FLOW_MS
+    fixed_ms = FIXED_MS
 
     # 文字サイズ（Danmaku スタイルの基準 + 各コメントの big/small/medium）
     base_fs = _scale_px(38, font_scale, 10)
@@ -447,7 +516,13 @@ def build_ass_file(comments: list, out_path: str, font_scale: float = 1.0):
     flow_top = _scale_px(36, font_scale, 8)
 
     # 画面に収まるレーン数を文字サイズから計算する
-    flow_lanes_n = max(1, min(13, (play_h - flow_top - 16) // flow_lane_h))
+    # （弾幕は 11〜12 行まで。詰め込みすぎると窮屈で読みにくい）
+    flow_lanes_n = max(1, min(12, (play_h - flow_top - 16) // flow_lane_h))
+    # レーンが余っているときは、間隔を広げて画面上部にゆとりを持って散らす
+    # （ただし文字サイズに対して空けすぎないよう、自然な行間の 1.25 倍まで）
+    if flow_lanes_n > 1:
+        spread = (play_h - flow_top - 16) // flow_lanes_n
+        flow_lane_h = max(flow_lane_h, min(spread, int(flow_lane_h * 1.25)))
     fixed_lanes_n = max(1, min(6, (play_h // 2 - fixed_margin) // fixed_lane_h))
 
     header = f"""[Script Info]
@@ -458,12 +533,12 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Danmaku,Yu Gothic UI,{base_fs},&H1AFFFFFF,&H1AFFFFFF,&H1A000000,&H00000000,-1,0,0,0,100,100,0,0,1,{max(1.6, 2.2 * font_scale):.1f},0,5,0,0,0,1
+Style: Danmaku,Meiryo,{base_fs},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,{max(1.8, 2.4 * font_scale):.1f},{max(1.0, 1.2 * font_scale):.1f},5,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    naka_lanes = [0] * flow_lanes_n
+    naka_lanes = [None] * flow_lanes_n   # (開始時刻, 文字幅)
     ue_lanes = [0] * fixed_lanes_n
     shita_lanes = [0] * fixed_lanes_n
     lines = [header]
@@ -482,37 +557,22 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         size_tag = f"\\fs{fs}" if fs != base_fs else ""
 
         if pos == "ue":
-            chosen = 0
-            for i, end_t in enumerate(ue_lanes):
-                if t >= end_t:
-                    chosen = i
-                    break
+            chosen = pick_lane(ue_lanes, t)
             ue_lanes[chosen] = t + fixed_ms
             y = fixed_margin + (chosen % fixed_lanes_n) * fixed_lane_h
             tag = f"{{\\an8\\pos({play_w // 2},{y}){size_tag}{color_tag}}}"
             lines.append(f"Dialogue: 1,{ms_to_ass_time(t)},{ms_to_ass_time(t + fixed_ms)},Danmaku,,0,0,0,,{tag}{body}\n")
         elif pos == "shita":
-            chosen = 0
-            for i, end_t in enumerate(shita_lanes):
-                if t >= end_t:
-                    chosen = i
-                    break
+            chosen = pick_lane(shita_lanes, t)
             shita_lanes[chosen] = t + fixed_ms
             y = play_h - fixed_margin - (chosen % fixed_lanes_n) * fixed_lane_h
             tag = f"{{\\an2\\pos({play_w // 2},{y}){size_tag}{color_tag}}}"
             lines.append(f"Dialogue: 1,{ms_to_ass_time(t)},{ms_to_ass_time(t + fixed_ms)},Danmaku,,0,0,0,,{tag}{body}\n")
         else:
-            chosen = 0
-            for i, ready_t in enumerate(naka_lanes):
-                if t >= ready_t:
-                    chosen = i
-                    break
-            # 文字が大きいほど横切る時間も長くする（レーン再利用の間隔）
-            gap = max(750, min(2200, len(c["body"]) * 100))
-            gap = max(600, min(3000, int(gap * font_scale)))
-            naka_lanes[chosen] = t + gap
+            tw = estimate_text_width(body, fs)
+            chosen = choose_flow_lane(naka_lanes, t, tw, play_w, flow_ms)
+            naka_lanes[chosen] = (t, tw)
             y = flow_top + (chosen % flow_lanes_n) * flow_lane_h
-            tw = estimate_text_width(c["body"], fs)
             x1 = play_w + tw // 2 + 20
             x2 = -(tw // 2 + 20)
             tag = f"{{\\an5\\move({x1},{y},{x2},{y}){size_tag}{color_tag}}}"
