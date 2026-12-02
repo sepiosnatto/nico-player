@@ -405,8 +405,10 @@ class PlayerWiringTest(unittest.TestCase):
 
     def test_play_uses_resolved_stream_url(self):
         block = _block(self.src, "def _play_stream", "def _select_embedded_sub")
-        self.assertIn("nico_stream.apply_to_player(self.player, stream, log=_log)", block)
-        self.assertIn("self.player.play(stream.video_url)", block)
+        # HLS はローカル中継を経由するが、中継できないときは解決済み URL をそのまま使う
+        self.assertIn("proxy_hook = getattr(self, \"_proxied_stream\", None)", block)
+        self.assertIn("nico_stream.apply_to_player(self.player, source, log=_log)", block)
+        self.assertIn("self.player.play(source.video_url)", block)
 
     def test_resume_reuses_or_re_resolves(self):
         block = _block(self.src, "def _resume_at", "    # --- 通常再生のストリーム解決")

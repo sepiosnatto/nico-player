@@ -1,0 +1,602 @@
+"""ローカル HLS 中継（プロキシ）サーバー
+
+通常再生（HLS）で、上流（ニコ動 domand）の一時エラーや「特定の秒数で映像だけ
+``eof`` になって打ち切られる」問題に耐えるための、127.0.0.1 上の小さな中継。
+
+    mpv ──▶ http://127.0.0.1:<port>/s/<token>/video.m3u8 ──▶ 上流 .m3u8
+                     └─ /s/<token>/r/<id>（セグメント・キー・init）
+
+中継がやること:
+
+* ``.m3u8`` を上流からリトライ付きで取得し、``#EXT-X-KEY`` / ``#EXT-X-MAP`` /
+  セグメント URI をローカルの短い参照 URL へ書き換える。署名トークン付きの
+  上流 URL はここで吸収され、mpv のログには出ない。
+* セグメント／キー／init の取得では、登録時の ``User-Agent`` / ``Referer`` /
+  ``Cookie`` を付けて上流へ中継する（``Range`` はそのまま転送）。
+* ネットワークエラー・タイムアウト・5xx/429 は短いバックオフで数回リトライ。
+  だめなら ``[hls-proxy:err]`` を伏字 URL で記録して 502 を返す
+  （mpv 側の再接続・ウォッチドッグが拾える状態にする）。
+* mpv のシークで切られた通信（``ConnectionResetError`` / ``BrokenPipeError``）は
+  静かに捨てる。
+
+Qt / mpv に依存しないので、テストからそのまま起動できる。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import secrets
+import socket
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Optional
+
+#: 書き換えたプレイリストの Content-Type（mpv / ffmpeg は拡張子が無くても
+#: これで HLS と判断できる）
+PLAYLIST_CONTENT_TYPE = "application/vnd.apple.mpegurl"
+
+#: 同時に保持するストリーム登録数（古いものから捨ててメモリ肥大を防ぐ）
+MAX_STREAMS = 5
+#: 1ストリームあたりに保持する参照（セグメント等）の数
+MAX_REFS_PER_STREAM = 4000
+#: 上流取得のリトライ回数とバックオフ（秒）
+DEFAULT_RETRIES = 3
+DEFAULT_BACKOFF = 0.4
+DEFAULT_TIMEOUT = 15.0
+#: リトライ対象の HTTP ステータス
+RETRY_HTTP_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+#: 上流の読み取り単位
+CHUNK_SIZE = 64 * 1024
+#: これを超える本文はメモリに溜めず、そのまま流す（巨大セグメント対策）
+STREAMING_THRESHOLD = 32 * 1024 * 1024
+
+#: プレイリスト中の ``URI="..."``（EXT-X-KEY / MAP / MEDIA / PART など）
+_URI_ATTR_RE = re.compile(r'(?i)(URI=")([^"]*)(")')
+
+
+# ---------------------------------------------------------------------------
+# ログの伏字
+# ---------------------------------------------------------------------------
+
+_SECRET_PATTERNS = (
+    (re.compile(r"(?i)(cookie\s*[:=]\s*)([^\s,;\]]+)"), r"\1***"),
+    (re.compile(r"(?i)((?:user_)?session[_a-z]*\s*=\s*)[^\s,;&\]]+"), r"\1***"),
+    (re.compile(
+        r"(?i)((?:hdnts|hls_token|dmc_token|access_token|token|signature|sig|"
+        r"api[_-]?key|auth)\s*=\s*)[^\s,;&\]]+"), r"\1***"),
+    (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)?\s*)[^\s,;\]]+"), r"\1***"),
+)
+
+
+def redact_text(text) -> str:
+    """ログ1行から Cookie・署名トークンらしき値を伏せる"""
+    out = str(text or "")
+    for pattern, repl in _SECRET_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def redact_url(url) -> str:
+    """URL をログに出せる形にする（クエリ＝署名トークンは丸ごと伏せる）"""
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError:
+        return "***"
+    if not parts.scheme or not parts.netloc:
+        return _SECRET_PATTERNS[1][0].sub(r"\1***", text)
+    query = "?***" if parts.query else ""
+    return redact_text(f"{parts.scheme}://{parts.netloc}{parts.path}{query}")
+
+
+def is_hls_url(url) -> bool:
+    """mpv に直接渡す HLS（.m3u8）の URL か
+
+    ``http(s)://`` で、パスまたはクエリに ``.m3u8`` / ``m3u8`` を含むもの。
+    """
+    text = str(url or "").strip()
+    lowered = text.lower()
+    if not lowered.startswith(("http://", "https://")):
+        return False
+    if ".m3u8" in lowered:
+        return True
+    try:
+        parts = urllib.parse.urlsplit(lowered)
+    except ValueError:
+        return False
+    if parts.path.endswith(".m3u"):
+        return True
+    try:
+        query = urllib.parse.parse_qs(parts.query)
+    except ValueError:
+        return False
+    return any("m3u8" in str(value) for values in query.values() for value in values)
+
+
+def cookie_header_value(cookies) -> str:
+    """yt-dlp の ``cookies`` 文字列を Cookie ヘッダ用の ``name=value; ...`` に直す
+
+    nico_stream と同じ規則（Domain / Path などの属性は落とす）。中継だけを
+    単体で使う場面もあるので、ここでも同じ変換を持っておく。
+    """
+    if not cookies:
+        return ""
+    attributes = {"domain", "path", "expires", "max-age", "secure", "httponly", "samesite"}
+    pairs = []
+    for stem in str(cookies).split(";"):
+        stem = stem.strip()
+        if not stem or "=" not in stem:
+            continue
+        name, _, value = stem.partition("=")
+        name = name.strip()
+        value = value.strip()
+        if not name or name.lower() in attributes:
+            continue
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+        pairs.append(f"{name}={value}")
+    return "; ".join(pairs)
+
+
+# ---------------------------------------------------------------------------
+# 登録されたストリーム
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ProxyStream:
+    """中継に登録した結果（mpv に渡すローカル URL）"""
+
+    token: str
+    video_url: str
+    audio_url: Optional[str] = None
+
+
+@dataclass
+class _Stream:
+    token: str
+    video_url: str
+    audio_url: Optional[str]
+    headers: dict
+    #: 参照 ID → 上流 URL（セグメント・キー・init・子プレイリスト）
+    refs: "OrderedDict[str, str]" = field(default_factory=OrderedDict)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+class HlsProxyError(RuntimeError):
+    """上流から取得できなかった"""
+
+    def __init__(self, message: str, url: str = "", status: Optional[int] = None):
+        super().__init__(message)
+        self.url = url
+        self.status = status
+
+
+# ---------------------------------------------------------------------------
+# HTTP サーバー
+# ---------------------------------------------------------------------------
+
+class _ProxyHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+
+class _ProxyHandler(BaseHTTPRequestHandler):
+    """中継のリクエスト処理（1リクエスト＝1スレッド）"""
+
+    server_version = "nico-hls-proxy/1.0"
+    protocol_version = "HTTP/1.1"
+
+    # 既定では stderr に1行ずつ出す。中継のログは HlsProxy 側でまとめる。
+    def log_message(self, fmt, *args):  # noqa: A003 - 基底クラスの名前
+        return
+
+    def do_GET(self):  # noqa: N802 - 基底クラスの名前
+        self._handle(head=False)
+
+    def do_HEAD(self):  # noqa: N802 - 基底クラスの名前
+        self._handle(head=True)
+
+    # --- ルーティング ---------------------------------------------------
+    def _handle(self, head: bool):
+        proxy = getattr(self.server, "proxy", None)
+        if proxy is None:
+            self._send_text(503, "proxy closed")
+            return
+        try:
+            parts = [p for p in urllib.parse.urlsplit(self.path).path.split("/") if p]
+        except ValueError:
+            parts = []
+        if len(parts) == 3 and parts[0] == "s" and parts[2] in ("video.m3u8", "audio.m3u8"):
+            stream = proxy.get_stream(parts[1])
+            if stream is None:
+                self._send_text(404, "unknown stream")
+                return
+            url = stream.video_url if parts[2] == "video.m3u8" else stream.audio_url
+            if not url:
+                self._send_text(404, "no such track")
+                return
+            proxy.serve(stream, url, self, head=head)
+            return
+        if len(parts) == 4 and parts[0] == "s" and parts[2] == "r":
+            stream = proxy.get_stream(parts[1])
+            if stream is None:
+                self._send_text(404, "unknown stream")
+                return
+            url = proxy.lookup_ref(stream, parts[3])
+            if not url:
+                self._send_text(404, "unknown ref")
+                return
+            proxy.serve(stream, url, self, head=head)
+            return
+        self._send_text(404, "not found")
+
+    # --- 応答ヘルパ -----------------------------------------------------
+    def _send_text(self, status: int, text: str):
+        body = (text + "\n").encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def write_body(self, data: bytes):
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # mpv のシークで切られただけ。静かに捨てる。
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 中継本体
+# ---------------------------------------------------------------------------
+
+class HlsProxy:
+    """127.0.0.1 で動く HLS 中継サーバー
+
+    :param log: ログ1行を受け取る関数（``[hls-proxy] ...``）。伏字は済ませて渡す。
+    """
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 0, log=None,
+                 retries: int = DEFAULT_RETRIES, timeout: float = DEFAULT_TIMEOUT,
+                 backoff: float = DEFAULT_BACKOFF,
+                 max_streams: int = MAX_STREAMS):
+        self._log_fn = log
+        self.retries = max(1, int(retries))
+        self.timeout = max(1.0, float(timeout))
+        self.backoff = max(0.0, float(backoff))
+        self.max_streams = max(1, int(max_streams))
+        self._streams = OrderedDict()
+        self._lock = threading.Lock()
+
+        self._server = _ProxyHTTPServer((host or "127.0.0.1", int(port or 0)), _ProxyHandler)
+        self._server.proxy = self
+        self.host = self._server.server_address[0]
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.1},
+            name="hls-proxy",
+            daemon=True,
+        )
+        self._thread.start()
+        self._log(f"[hls-proxy] 起動 http://{self.host}:{self.port}/")
+
+    # --- ログ -----------------------------------------------------------
+    def _log(self, line: str):
+        if self._log_fn is None:
+            return
+        try:
+            self._log_fn(redact_text(line))
+        except Exception:
+            pass
+
+    # --- 登録 -----------------------------------------------------------
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def register_stream(self, video_url: str, audio_url: Optional[str] = None,
+                        http_headers=None, cookies=None,
+                        title: str = "") -> ProxyStream:
+        """ストリームを登録し、mpv に渡すローカル URL を返す
+
+        :param http_headers: 上流へ送るヘッダ（User-Agent / Referer など）
+        :param cookies: yt-dlp の ``cookies`` 文字列（属性混じりでもよい）
+        """
+        if not video_url:
+            raise ValueError("video_url が空です")
+
+        headers = {}
+        for key, value in (http_headers or {}).items():
+            if not key or value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                headers[str(key)] = text
+        cookie_value = ""
+        if not any(k.lower() == "cookie" for k in headers):
+            cookie_value = cookie_header_value(cookies)
+            if cookie_value:
+                headers["Cookie"] = cookie_value
+
+        token = secrets.token_urlsafe(9)
+        stream = _Stream(
+            token=token,
+            video_url=str(video_url),
+            audio_url=str(audio_url) if audio_url else None,
+            headers=headers,
+        )
+        with self._lock:
+            self._streams[token] = stream
+            self._streams.move_to_end(token)
+            while len(self._streams) > self.max_streams:
+                self._streams.popitem(last=False)
+
+        base = f"{self.base_url}/s/{token}"
+        self._log(
+            f"[hls-proxy] 登録 token={token} video={redact_url(video_url)} "
+            f"audio={'あり' if stream.audio_url else 'なし'} headers={len(headers)}"
+        )
+        return ProxyStream(
+            token=token,
+            video_url=f"{base}/video.m3u8",
+            audio_url=f"{base}/audio.m3u8" if stream.audio_url else None,
+        )
+
+    @property
+    def stream_count(self) -> int:
+        with self._lock:
+            return len(self._streams)
+
+    def get_stream(self, token: str) -> Optional[_Stream]:
+        with self._lock:
+            return self._streams.get(token)
+
+    def lookup_ref(self, stream: _Stream, ref_id: str) -> Optional[str]:
+        with stream.lock:
+            url = stream.refs.get(ref_id)
+            if url is not None:
+                stream.refs.move_to_end(ref_id)
+            return url
+
+    # --- 参照 URL の発行 ------------------------------------------------
+    def _ref_url(self, stream: _Stream, url: str) -> str:
+        """上流 URL をローカルの短い参照 URL にする（同じ URL は同じ ID）"""
+        url = str(url or "").strip()
+        digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+        with stream.lock:
+            ref_id = digest
+            existing = stream.refs.get(ref_id)
+            if existing != url:
+                suffix = 0
+                while ref_id in stream.refs and stream.refs[ref_id] != url:
+                    suffix += 1
+                    ref_id = f"{digest}-{suffix}"
+                stream.refs[ref_id] = url
+                while len(stream.refs) > MAX_REFS_PER_STREAM:
+                    stream.refs.popitem(last=False)
+            stream.refs.move_to_end(ref_id)
+        return f"/s/{stream.token}/r/{ref_id}"
+
+    # --- 上流の取得 -----------------------------------------------------
+    def _open(self, url: str, headers: dict, range_header: Optional[str] = None):
+        """上流 URL を開く（リトライ付き）。失敗時は HlsProxyError"""
+        request_headers = dict(headers or {})
+        if range_header:
+            request_headers["Range"] = range_header
+        # 本文を書き換えるので圧縮は要求しない
+        if not any(k.lower() == "accept-encoding" for k in request_headers):
+            request_headers["Accept-Encoding"] = "identity"
+
+        last_error = None
+        for attempt in range(1, self.retries + 1):
+            try:
+                request = urllib.request.Request(url, headers=request_headers, method="GET")
+                return urllib.request.urlopen(request, timeout=self.timeout)
+            except urllib.error.HTTPError as e:
+                last_error = e
+                status = int(getattr(e, "code", 0) or 0)
+                if status in RETRY_HTTP_STATUS and attempt < self.retries:
+                    self._log(
+                        f"[hls-proxy:retry] status={status} {attempt}/{self.retries} "
+                        f"{redact_url(url)}"
+                    )
+                    self._backoff_sleep(attempt)
+                    continue
+                raise HlsProxyError(
+                    f"上流から取得できません（status={status}）", url=url, status=status
+                ) from e
+            except (urllib.error.URLError, socket.timeout, TimeoutError,
+                    ConnectionError, OSError) as e:
+                last_error = e
+                if attempt < self.retries:
+                    self._log(
+                        f"[hls-proxy:retry] {type(e).__name__} {attempt}/{self.retries} "
+                        f"{redact_url(url)}"
+                    )
+                    self._backoff_sleep(attempt)
+                    continue
+                raise HlsProxyError(
+                    f"上流に接続できません（{type(e).__name__}）", url=url
+                ) from e
+        raise HlsProxyError(f"上流から取得できません（{last_error}）", url=url)
+
+    def _backoff_sleep(self, attempt: int):
+        if self.backoff <= 0:
+            return
+        try:
+            time.sleep(min(self.backoff * attempt, 2.0))
+        except Exception:
+            pass
+
+    # --- 応答 -----------------------------------------------------------
+    def serve(self, stream: _Stream, url: str, handler: _ProxyHandler, head: bool = False):
+        """上流の内容をそのまま／書き換えてクライアント（mpv）へ返す"""
+        range_header = None
+        try:
+            range_header = handler.headers.get("Range")
+        except Exception:
+            range_header = None
+        try:
+            response = self._open(url, stream.headers, range_header=range_header)
+        except HlsProxyError as e:
+            self._log(f"[hls-proxy:err] {e} {redact_url(url)}")
+            handler._send_text(502, "hls-proxy: upstream error")
+            return
+
+        try:
+            status = int(getattr(response, "status", 200) or 200)
+            final_url = response.geturl() or url
+            content_type = response.headers.get("Content-Type") or "application/octet-stream"
+            content_length = response.headers.get("Content-Length")
+
+            if head:
+                handler.send_response(status)
+                handler.send_header("Content-Type", content_type)
+                if content_length is not None:
+                    handler.send_header("Content-Length", content_length)
+                self._copy_range_headers(response, handler)
+                handler.end_headers()
+                return
+
+            first = response.read(CHUNK_SIZE)
+            head = first.lstrip()
+            if head.startswith(b"\xef\xbb\xbf"):
+                head = head[3:]
+            if head.startswith(b"#EXTM3U"):
+                # プレイリスト（マスターでもメディアでも）→ 書き換えて返す
+                body = first + response.read()
+                if len(body) > STREAMING_THRESHOLD:  # pragma: no cover - 現実には起きない
+                    self._log(f"[hls-proxy:err] プレイリストが大きすぎます {redact_url(final_url)}")
+                    handler._send_text(502, "hls-proxy: playlist too large")
+                    return
+                text = body.decode("utf-8", errors="replace")
+                rewritten = self._rewrite_playlist(stream, text, final_url)
+                payload = rewritten.encode("utf-8")
+                handler.send_response(status)
+                handler.send_header("Content-Type", PLAYLIST_CONTENT_TYPE)
+                handler.send_header("Content-Length", str(len(payload)))
+                handler.send_header("Cache-Control", "no-store")
+                handler.end_headers()
+                handler.write_body(payload)
+                return
+
+            handler.send_response(status)
+            handler.send_header("Content-Type", content_type)
+            self._copy_range_headers(response, handler)
+            if content_length is not None and int(content_length) <= STREAMING_THRESHOLD:
+                handler.send_header("Content-Length", content_length)
+            else:
+                # 長さ不明・巨大: 区切りなしで流し、終わりで接続を閉じる
+                handler.send_header("Connection", "close")
+                handler.close_connection = True
+            handler.end_headers()
+            handler.write_body(first)
+            while True:
+                chunk = response.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                handler.write_body(chunk)
+        except HlsProxyError as e:
+            self._log(f"[hls-proxy:err] {e} {redact_url(url)}")
+            handler._send_text(502, "hls-proxy: upstream error")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # mpv のシークで切られた。静かに捨てる。
+            return
+        except Exception as e:
+            self._log(f"[hls-proxy:err] {type(e).__name__}: {e} {redact_url(url)}")
+            handler._send_text(502, "hls-proxy: error")
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _copy_range_headers(response, handler: _ProxyHandler):
+        for name in ("Content-Range", "Accept-Ranges", "Last-Modified", "ETag"):
+            value = response.headers.get(name)
+            if value:
+                try:
+                    handler.send_header(name, value)
+                except Exception:
+                    pass
+
+    # --- プレイリストの書き換え -----------------------------------------
+    def _rewrite_playlist(self, stream: _Stream, text: str, base_url: str) -> str:
+        """``.m3u8`` の中身をローカル参照 URL に書き換える
+
+        * ``#EXT-X-KEY`` / ``#EXT-X-MAP`` / ``#EXT-X-MEDIA`` などの ``URI="..."``
+        * 行そのものが URI のセグメント（およびマスタープレイリストの子 m3u8）
+        """
+        lines = text.splitlines()
+        out = []
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                out.append(line)
+                continue
+            if stripped.startswith("#"):
+                out.append(_URI_ATTR_RE.sub(self._uri_replacer(stream, base_url), line))
+                continue
+            out.append(self._ref_url(stream, urllib.parse.urljoin(base_url, stripped)))
+        body = "\n".join(out)
+        if not body.endswith("\n"):
+            body += "\n"
+        return body
+
+    def _uri_replacer(self, stream: _Stream, base_url: str):
+        def repl(match):
+            target = urllib.parse.urljoin(base_url, match.group(2))
+            return match.group(1) + self._ref_url(stream, target) + match.group(3)
+        return repl
+
+    # --- 終了 -----------------------------------------------------------
+    def close(self):
+        """サーバーを止める（何度呼んでも安全）"""
+        server = getattr(self, "_server", None)
+        self._server = None
+        if server is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+        thread = getattr(self, "_thread", None)
+        if thread is not None and thread.is_alive():
+            try:
+                thread.join(timeout=3.0)
+            except Exception:
+                pass
+        with self._lock:
+            self._streams.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+# 短い別名（呼び出し側を読みやすくする）
+HlsProxyServer = HlsProxy

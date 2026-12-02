@@ -95,7 +95,7 @@ class ReconnectOptionsTest(unittest.TestCase):
         src = _src()
         block = _block(src, "def _play_stream", "def _select_embedded_sub")
         self.assertLess(block.index("nico_stream.apply_to_player"),
-                        block.index("self.player.play(stream.video_url)"))
+                        block.index("self.player.play(source.video_url)"))
 
 
 class AudioDryWatchdogTest(unittest.TestCase):

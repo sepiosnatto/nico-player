@@ -94,6 +94,7 @@ python nico_player.py
 | `nico_panel.py` | 右側パネル（ホーム / コメント・概要 / 履歴 / 検索）と分離ウィンドウ |
 | `nico_api.py` | ニコニコ動画 API 呼び出し、Cookie 保存、設定ファイル読み書き、ASS 生成 |
 | `nico_stream.py` | 通常再生のストリーム URL 解決（Python 同梱の `yt_dlp` → mpv。外部 `yt-dlp.exe` 不要） |
+| `nico_hls_proxy.py` | HLS のローカル中継（127.0.0.1）。`.m3u8`・セグメント取得の自動リトライと、mpv へ渡す URL からの Cookie／署名トークンの隔離 |
 | `requirements.txt` | 依存パッケージ |
 | `使い方ガイド.md` | 画面写真つきの操作ガイド（配布 zip にも同梱） |
 | `images/` | README・ガイドで使うスクリーンショット |
@@ -136,6 +137,15 @@ pyinstaller --noconfirm --clean --noconsole --onedir --name nico_player `
 - `drop` `dec_drop` `mistimed` … 落としたフレーム数、`vf_fps` … 実際に描画できている fps
 
 ふだんはオフのままで構いません（ログが増えます）。`nico_verbose.log` が 5MB を超えると、次に有効にしたときに `nico_verbose.log.1` へ退避します。Cookie や URL の署名トークンらしき値は `***` に伏せて書き出すので、そのまま人に送って調べてもらえます。
+
+## HLS のローカル中継（自動リトライ）
+
+通常再生（HLS）は、アプリ内で起動するローカル中継（`127.0.0.1` の空きポート）を経由して再生します。中継が上流（domand）から `.m3u8`・セグメント・キーを取得し、mpv には `http://127.0.0.1:<port>/s/<token>/video.m3u8` だけを渡します。
+
+- 上流の一時エラー（5xx / 429・タイムアウト・接続切れ）は短い間隔で最大3回まで自動リトライします
+- 中継のログは `[hls-proxy]` `[hls-proxy:retry]` `[hls-proxy:err]` として詳細ログ（`--verbose`）と `nico_verbose.log` に出ます。URL のクエリ（署名トークン）は `?***` に伏せます
+- 中継を起動できないときは、従来どおり上流 URL を直接 mpv に渡します
+- 映像だけが終端前に終わってしまう場合は、`[video-eof-resume]` を出して同じ位置から自動復帰します（8秒クールダウン・最大5回・120秒進んだら回数リセット）
 
 ## ローカルに作られるファイル（Git 管理外）
 

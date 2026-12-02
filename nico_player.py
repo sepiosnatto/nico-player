@@ -27,6 +27,7 @@ from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
 import nico_api
+import nico_hls_proxy
 import nico_stream
 import nico_updater
 import nico_vo
@@ -63,6 +64,66 @@ AUDIO_DRY_MAX_RETRY = 6      # 1 回の再生での復帰上限（従来は 3 �
 AUDIO_DRY_COOLDOWN = 8.0     # 同じ位置での復帰を繰り返さないための待ち時間
 AUDIO_DRY_SAME_POS = 1.5     # この秒数以内の位置なら「同じ位置」とみなす
 AUDIO_DRY_RESET_AFTER = 120.0  # これだけ音声が途切れずに進んだら復帰回数を戻す
+
+
+# ---------------------------------------------------------------------------
+# 映像の終端打ち切り（特定位置での eof）検知のしきい値
+# ---------------------------------------------------------------------------
+# 実機ログ（nico_verbose.log）では、mpv に domand の .m3u8 を直接渡すと
+# 924.0s などで映像側だけ eof=1 になって打ち切られ、そのとき a_cache が
+# 読めない（--）ため上の音声枯渇判定（audio_dur is not None が条件）が動かず
+# そのまま止まっていた。音声キャッシュが読めなくても復帰できる安全網。
+VIDEO_EOF_END_MARGIN = 5.0   # 終端からこの秒数以内は「正常な終わり」
+VIDEO_DRY_VIDEO_MAX = 0.3    # 映像キャッシュはほぼ空
+VIDEO_EOF_WAIT = 2.0         # この状態が続いたら復帰
+VIDEO_EOF_MAX_RETRY = 5      # 1 回の再生での復帰上限
+VIDEO_EOF_COOLDOWN = 8.0     # 同じ位置での復帰を繰り返さないための待ち時間
+VIDEO_EOF_SAME_POS = 1.5     # この秒数以内の位置なら「同じ位置」とみなす
+VIDEO_EOF_RESET_AFTER = 120.0  # これだけ正常に進んだら復帰回数を戻す
+
+
+def video_dry_action(*, now, pos, dur, since, video_dur=None, eof_reached=False,
+                     idle_active=False, progressing=False, retry_count=0,
+                     last_resume_at=None, last_resume_pos=None) -> str:
+    """映像の終端打ち切り（eof）ウォッチドッグの判定（純粋関数）
+
+    ``sync_tick`` から毎回呼ばれる。戻り値は ``audio_dry_action`` と同じ
+    ``"clear"`` / ``"watch"`` / ``"cool"`` / ``"giveup"`` / ``"resume"``。
+
+    ``progressing`` は「直近1秒で再生位置が進んだか」。映像キャッシュが
+    薄いだけで普通に流れている再生を中断しないための歯止めで、
+    eof / idle が立っているときは位置が進んでいても止まったとみなす。
+    """
+    if not dur or dur <= 0:
+        return "clear"
+    if pos >= dur - VIDEO_EOF_END_MARGIN:
+        # 終端付近は正常な終わり（通常の eof 処理に任せる）
+        return "clear"
+
+    starved = False
+    if video_dur is not None and video_dur <= VIDEO_DRY_VIDEO_MAX:
+        starved = True
+    if eof_reached:
+        starved = True
+    if idle_active and (video_dur is None or video_dur <= VIDEO_DRY_VIDEO_MAX):
+        starved = True
+    if not starved:
+        return "clear"
+    if progressing and not eof_reached and not idle_active:
+        # 映像キャッシュが薄いだけで再生は進んでいる = 止まっていない
+        return "clear"
+
+    if since is None:
+        return "watch"
+    if now - since < VIDEO_EOF_WAIT:
+        return "watch"
+    if (last_resume_pos is not None and last_resume_at is not None
+            and abs(pos - last_resume_pos) <= VIDEO_EOF_SAME_POS
+            and now - last_resume_at < VIDEO_EOF_COOLDOWN):
+        return "cool"
+    if retry_count >= VIDEO_EOF_MAX_RETRY:
+        return "giveup"
+    return "resume"
 
 
 def audio_dry_action(*, now, pos, since, video_dur, audio_dur, retry_count,
@@ -896,6 +957,13 @@ class NicoPlayerWindow(QMainWindow):
         # 音声枯渇からの復帰を同じ位置で繰り返さないための記録
         self._audio_resume_at = 0.0
         self._audio_resume_pos = None
+        # 映像の終端打ち切り（eof）からの復帰用の状態
+        self._video_eof_since = None
+        self._video_eof_retry_count = 0
+        self._video_eof_resume_at = 0.0
+        self._video_eof_resume_pos = None
+        # HLS のローカル中継（nico_hls_proxy）。初回の通常再生で起動する
+        self._hls_proxy = None
         # GPU（hwdec）診断の結果。再生開始ごとに1回だけ更新する
         self.playback_diag = {}
         self.playback_diag_text = "再生状態: 未再生"
@@ -2077,6 +2145,10 @@ class NicoPlayerWindow(QMainWindow):
         # 音声枯渇からの復帰を同じ位置で繰り返さないための記録
         self._audio_resume_at = 0.0
         self._audio_resume_pos = None
+        self._video_eof_since = None
+        self._video_eof_retry_count = 0
+        self._video_eof_resume_at = 0.0
+        self._video_eof_resume_pos = None
         self.play_btn.setEnabled(False)
         # 読み込み中はアイコンを暗くする（文字にするとアドレスバーからはみ出す）
         self._set_play_button_state(True, "動画を読み込み中...")
@@ -2711,6 +2783,7 @@ class NicoPlayerWindow(QMainWindow):
         self._desync_since = None
         self._video_dry_since = None
         self._audio_dry_since = None
+        self._video_eof_since = None
         # 解決済みの URL がまだ新しいうちはそれを使い回す（ニコ動の HLS URL には
         # 有効期限があるので、古い場合は取り直してから再生する）
         stream = self._resolved_stream
@@ -2820,14 +2893,108 @@ class NicoPlayerWindow(QMainWindow):
             f"詳細: {message}"
         )
 
+    def _proxy_log(self, line: str):
+        """HLS 中継のログを 詳細ログ（有効時）/ コンソールへ流す
+
+        Cookie・署名トークンは中継側と ``redact_log_secrets`` の両方で伏せる。
+        """
+        text = redact_log_secrets(str(line or "").rstrip())
+        if not text:
+            return
+        try:
+            if getattr(self, "mpv_verbose", False):
+                self._verbose_write(text)
+                return
+        except Exception:
+            pass
+        _log(text)
+
+    def _ensure_hls_proxy(self):
+        """ローカル HLS 中継を（まだ無ければ）起動して返す"""
+        proxy = getattr(self, "_hls_proxy", None)
+        if proxy is not None:
+            return proxy
+        try:
+            proxy = nico_hls_proxy.HlsProxy(log=self._proxy_log)
+        except Exception as e:
+            self._proxy_log(f"[hls-proxy] 起動できませんでした（直接再生にフォールバック）: {e}")
+            return None
+        self._hls_proxy = proxy
+        return proxy
+
+    def _close_hls_proxy(self):
+        """ローカル HLS 中継を止める（終了時）"""
+        proxy = getattr(self, "_hls_proxy", None)
+        self._hls_proxy = None
+        if proxy is None:
+            return
+        try:
+            proxy.close()
+        except Exception:
+            pass
+
+    def _proxied_stream(self, stream):
+        """HLS ストリームをローカル中継経由の StreamInfo に差し替える
+
+        mpv に domand の .m3u8 を直接渡すと、``stream-lavf-o`` の再接続設定が
+        無視され、特定の位置で映像だけ ``eof`` になって打ち切られる。中継を
+        挟んで上流 URL・ヘッダを預けることで、セグメント取得のリトライと
+        Cookie / 署名トークンの隔離を行う。
+
+        HLS でない・中継を起動できない・登録に失敗したときは ``None``
+        （呼び出し側は従来どおり上流 URL を直接再生する）。
+        """
+        try:
+            video_url = getattr(stream, "video_url", "") or ""
+        except Exception:
+            video_url = ""
+        if not nico_hls_proxy.is_hls_url(video_url):
+            return None
+        proxy = self._ensure_hls_proxy()
+        if proxy is None:
+            return None
+        try:
+            local = proxy.register_stream(
+                video_url,
+                getattr(stream, "audio_url", None),
+                http_headers=getattr(stream, "http_headers", None),
+                cookies=getattr(stream, "cookies", None),
+                title=getattr(stream, "title", ""),
+            )
+        except Exception as e:
+            self._proxy_log(f"[hls-proxy] 中継の登録に失敗したため直接再生します: {e}")
+            return None
+        # mpv にはローカル URL だけを渡す（上流のヘッダ・Cookie は中継が付ける）
+        return nico_stream.StreamInfo(
+            video_url=local.video_url,
+            audio_url=local.audio_url,
+            http_headers={},
+            cookies=None,
+            title=getattr(stream, "title", "") or "",
+        )
+
     def _play_stream(self, stream, start: float = 0.0):
-        """StreamInfo を mpv に渡して再生する"""
-        nico_stream.apply_to_player(self.player, stream, log=_log)
+        """StreamInfo を mpv に渡して再生する
+
+        HLS（.m3u8）はローカル中継（nico_hls_proxy）を経由させる。中継が
+        使えないときは上流 URL をそのまま再生する（従来の挙動）。
+        """
+        source = stream
+        proxy_hook = getattr(self, "_proxied_stream", None)
+        if callable(proxy_hook):
+            try:
+                proxied = proxy_hook(stream)
+            except Exception as e:
+                _log(f"[hls-proxy] 中継の準備に失敗したため直接再生します: {e}")
+                proxied = None
+            if proxied is not None:
+                source = proxied
+        nico_stream.apply_to_player(self.player, source, log=_log)
         try:
             self.player["start"] = f"{start:.2f}" if start > 0 else "none"
         except Exception:
             pass
-        self.player.play(stream.video_url)
+        self.player.play(source.video_url)
         self.player.pause = False
 
         if start <= 0:
@@ -2923,6 +3090,10 @@ class NicoPlayerWindow(QMainWindow):
         # 音声枯渇からの復帰を同じ位置で繰り返さないための記録
         self._audio_resume_at = 0.0
         self._audio_resume_pos = None
+        self._video_eof_since = None
+        self._video_eof_retry_count = 0
+        self._video_eof_resume_at = 0.0
+        self._video_eof_resume_pos = None
         self._last_tick_pos = None
         self._last_progress_time = time.monotonic()
         self._is_resuming = False
@@ -3265,6 +3436,8 @@ class NicoPlayerWindow(QMainWindow):
         self._audio_resume_at = 0.0
         self._audio_resume_pos = None
         self._audio_dry_since = None
+        self._video_eof_since = None
+        self._video_eof_retry_count = 0
         self._desync_since = None
         self._last_tick_pos = None
         self._last_progress_time = time.monotonic()
@@ -3475,6 +3648,56 @@ class NicoPlayerWindow(QMainWindow):
             # キャッシュ状態が取れないときは判定せず、古い計測を残さない
             self._video_dry_since = None
             self._audio_dry_since = None
+
+        # --- 映像の終端打ち切り（特定位置での eof）検知ウォッチドッグ ---
+        # 実機ログでは、domand の .m3u8 を直接 mpv に渡すと 924.0s などで
+        # 映像側だけ eof=1 になり、a_cache が読めない（--）ため上の枯渇判定
+        # （audio_dur is not None が条件）も発火せず止まっていた。音声キャッシュ
+        # が読めなくても、映像が尽きた／終端前に eof・idle が続いたら復帰する。
+        if paused or self._is_resuming or self.is_seeking or self._playing_local:
+            self._video_eof_since = None
+        elif pos > 1.0:
+            eof_reached = bool(self._mpv_raw("eof-reached", False))
+            idle_active = bool(self._mpv_raw("idle-active", False))
+            action = video_dry_action(
+                now=now, pos=pos, dur=dur, since=self._video_eof_since,
+                video_dur=video_dur, eof_reached=eof_reached,
+                idle_active=idle_active,
+                progressing=(now - self._last_progress_time) <= 1.0,
+                retry_count=self._video_eof_retry_count,
+                last_resume_at=self._video_eof_resume_at,
+                last_resume_pos=self._video_eof_resume_pos)
+            if action == "clear":
+                self._video_eof_since = None
+                # しばらく正常に進んだら復帰回数を戻す（上限に達したまま
+                # 何もできなくなるのを防ぐ）
+                if (self._video_eof_retry_count
+                        and now - self._video_eof_resume_at >= VIDEO_EOF_RESET_AFTER):
+                    self._video_eof_retry_count = 0
+            elif action == "watch":
+                if self._video_eof_since is None:
+                    self._video_eof_since = now
+            elif action == "cool":
+                # 同じ位置での空振り復帰を避ける（次の判定まで様子を見る）
+                self._video_eof_since = now
+            elif action == "giveup":
+                self._video_eof_since = None
+            elif action == "resume":
+                self._video_eof_retry_count += 1
+                self._video_eof_since = None
+                self._video_eof_resume_at = now
+                self._video_eof_resume_pos = pos
+                self._last_progress_time = now
+                print(
+                    f"[video-eof-resume] pos={pos:.1f}s "
+                    f"v_cache={_fmt_tick_value(video_dur)} a_cache={_fmt_tick_value(audio_dur)} "
+                    f"eof={eof_reached} idle={idle_active} "
+                    f"({self._video_eof_retry_count}/{VIDEO_EOF_MAX_RETRY})",
+                    flush=True,
+                )
+                self._resume_at(pos)
+        else:
+            self._video_eof_since = None
 
         # 詳細ログ（--verbose / ⚙ のチェック）: 1秒に1回の状態1行
         self._verbose_tick(pos, video_dur, audio_dur, avsync)
@@ -3767,6 +3990,8 @@ class NicoPlayerWindow(QMainWindow):
             self.player.terminate()
         except Exception:
             pass
+        # ローカル HLS 中継を止める（mpv を終了してから）
+        self._close_hls_proxy()
         # 一時キャッシュは終了時に消しておく（掴まれていたら少し待って再試行）
         for path in (self._temp_video_path, self._temp_ass_path):
             if not path:
