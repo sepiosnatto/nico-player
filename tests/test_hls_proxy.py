@@ -832,6 +832,91 @@ class SegmentDumpTest(unittest.TestCase):
         self.assertTrue(any(name.endswith("_partial") for name in saved))
 
 
+class Aes128Test(unittest.TestCase):
+    """AES-128-CBC の実装検証（NIST SP 800-38A のテストベクタ）"""
+
+    KEY = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
+    IV = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+    PLAIN = bytes.fromhex(
+        "6bc1bee22e409f96e93d7e117393172a"
+        "ae2d8a571e03ac9c9eb76fac45af8e51"
+        "30c81c46a35ce411e5fbc1191a0a52ef"
+        "f69f2445df4f9b17ad2b417be66c3710")
+    CIPHER = bytes.fromhex(
+        "7649abac8119b246cee98e9b12e9197d"
+        "5086cb9b507219ee95db113a917678b2"
+        "73bed6b8e3c1743b7116e69e22229516"
+        "3ff1caa1681fac09120eca307586e1a7")
+
+    def test_encrypt_matches_nist_vector(self):
+        self.assertEqual(
+            nico_hls_proxy.aes128_cbc_encrypt(self.KEY, self.IV, self.PLAIN),
+            self.CIPHER)
+
+    def test_decrypt_matches_nist_vector(self):
+        self.assertEqual(
+            nico_hls_proxy.aes128_cbc_decrypt(self.KEY, self.IV, self.CIPHER),
+            self.PLAIN)
+
+
+class EncryptedDumpTest(unittest.TestCase):
+    """AES-128 暗号化セグメントの保存時に、復号して box を読む"""
+
+    KEY = bytes(range(16))
+    IV = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+
+    def _encrypt(self, plain: bytes) -> bytes:
+        pad = 16 - (len(plain) % 16)
+        padded = plain + bytes([pad]) * pad
+        return nico_hls_proxy.aes128_cbc_encrypt(self.KEY, self.IV, padded)
+
+    def setUp(self):
+        self.upstream = FakeUpstream()
+        self.logs = []
+        self.dump_dir = tempfile.mkdtemp(prefix="hls-dump-enc-")
+        self.proxy = nico_hls_proxy.HlsProxy(
+            log=self.logs.append, backoff=0.01,
+            dump_segments={2}, dump_dir=self.dump_dir)
+        self.addCleanup(self.proxy.close)
+        self.addCleanup(self.upstream.close)
+        self.upstream.route("/video.m3u8", """#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:1
+#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x000102030405060708090a0b0c0d0e0f
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:6.0,
+001.cmfv
+#EXTINF:6.0,
+002.cmfv
+#EXT-X-ENDLIST
+""", content_type="application/vnd.apple.mpegurl")
+        self.upstream.route("/key.bin", self.KEY)
+        self.upstream.route("/init.mp4", b"INITSEG")
+        self.upstream.route("/001.cmfv", self._encrypt(_fake_segment(1000)))
+        self.upstream.route("/002.cmfv", self._encrypt(_fake_segment(2000)))
+
+    def test_dump_decrypts_segment_and_reads_tfdt(self):
+        local = self.proxy.register_stream(self.upstream.base + "/video.m3u8")
+        with urllib.request.urlopen(local.video_url, timeout=10) as response:
+            body = response.read().decode("utf-8")
+        refs = re.findall(r"/s/" + local.token + r"/r/([0-9a-f-]+)", body)
+        seg2_url = (f"http://127.0.0.1:{self.proxy.port}"
+                    f"/s/{local.token}/r/{refs[-1]}")
+        with urllib.request.urlopen(seg2_url, timeout=10) as response:
+            response.read()
+        lines = []
+        for _ in range(50):
+            lines = [l for l in self.logs
+                     if "[hls-proxy:dump]" in l and "seg#2" in l]
+            if lines:
+                break
+            threading.Event().wait(0.05)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("decrypted=yes", lines[0])
+        self.assertIn("tfdt=2000", lines[0])
+        saved = sorted(os.listdir(self.dump_dir))
+        self.assertTrue(any(name.endswith(".dec-head") for name in saved))
+
+
 class FileDumpToggleTest(unittest.TestCase):
     """hls_dump_segs.txt による保存診断の有効化（環境変数の代わり）"""
 

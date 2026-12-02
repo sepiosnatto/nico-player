@@ -37,6 +37,9 @@
   番号をカンマ区切りで並べたもの）を置いても有効になる。``Range``
   付きの要求でも先頭からのものは保存し、全体より短い場合は
   ``_partial`` 付きで残す（``moof``／``tfdt`` は先頭側にあるため）。
+  セグメントが AES-128 暗号化されている場合は、プレイリストの
+  ``#EXT-X-KEY`` で鍵を取得して先頭だけ復号し（復号済みの先頭は
+  ``.dec-head`` として併せて保存）、復号後の box を記録する。
   デマルチプレクサが特定のセグメントから先を読まない場合に、その
   セグメントの中身を前のセグメントと比べるための材料。
 * mpv のシークで切られた通信（``ConnectionResetError`` / ``BrokenPipeError``）は
@@ -204,6 +207,10 @@ class _Stream:
     playlist_seen: dict = field(default_factory=dict)
     #: トラック名（video / audio）→ メディアプレイリストの合計尺（秒）
     track_totals: dict = field(default_factory=dict)
+    #: トラック名 → ``#EXT-X-KEY`` の情報（method / url / iv）診断の復号用
+    key_info: dict = field(default_factory=dict)
+    #: トラック名 → 取得済みの鍵バイト列（診断の復号用キャッシュ）
+    key_bytes: dict = field(default_factory=dict)
 
 
 class HlsProxyError(RuntimeError):
@@ -324,6 +331,151 @@ def _iter_boxes(data: bytes, start: int, end: int):
             break
         yield box_type, pos, size, header
         pos += size
+
+
+# ---------------------------------------------------------------------------
+# AES-128（暗号化セグメントの復号診断用、標準ライブラリのみで実装）
+# ---------------------------------------------------------------------------
+
+def _gf_mul(a: int, b: int) -> int:
+    """GF(2^8) の乗算（多項式 x^8+x^4+x^3+x+1）"""
+    result = 0
+    for _ in range(8):
+        if b & 1:
+            result ^= a
+        high = a & 0x80
+        a = (a << 1) & 0xFF
+        if high:
+            a ^= 0x1B
+        b >>= 1
+    return result
+
+
+def _gf_inv(x: int) -> int:
+    if x == 0:
+        return 0
+    result = 1
+    base = x
+    exp = 254
+    while exp:
+        if exp & 1:
+            result = _gf_mul(result, base)
+        base = _gf_mul(base, base)
+        exp >>= 1
+    return result
+
+
+def _build_aes_tables():
+    def rotl8(value: int, shift: int) -> int:
+        return ((value << shift) | (value >> (8 - shift))) & 0xFF
+
+    sbox = []
+    for i in range(256):
+        inv = _gf_inv(i)
+        sbox.append(inv ^ rotl8(inv, 1) ^ rotl8(inv, 2)
+                    ^ rotl8(inv, 3) ^ rotl8(inv, 4) ^ 0x63)
+    inv_sbox = [0] * 256
+    for i, s in enumerate(sbox):
+        inv_sbox[s] = i
+    mul = {c: [_gf_mul(x, c) for x in range(256)] for c in (2, 3, 9, 11, 13, 14)}
+    return sbox, inv_sbox, mul
+
+
+_AES_SBOX, _AES_INV_SBOX, _AES_MUL = _build_aes_tables()
+
+
+def _aes128_expand_key(key: bytes):
+    """AES-128 の鍵拡張（11個のラウンド鍵を返す）"""
+    words = list(key)
+    rcon = 1
+    while len(words) < 176:
+        temp = words[-4:]
+        if len(words) % 16 == 0:
+            temp = [_AES_SBOX[temp[1]] ^ rcon, _AES_SBOX[temp[2]],
+                    _AES_SBOX[temp[3]], _AES_SBOX[temp[0]]]
+            rcon = _gf_mul(rcon, 2)
+        for byte in temp:
+            words.append(words[-16] ^ byte)
+    return [words[i * 16:(i + 1) * 16] for i in range(11)]
+
+
+def _aes_shift_rows(state, inverse: bool = False):
+    out = [0] * 16
+    for r in range(4):
+        for c in range(4):
+            src = (c - r) % 4 if inverse else (c + r) % 4
+            out[r + 4 * c] = state[r + 4 * src]
+    return out
+
+
+def _aes_mix_columns(state, inverse: bool = False):
+    out = [0] * 16
+    for c in range(4):
+        a0, a1, a2, a3 = state[4 * c:4 * c + 4]
+        if not inverse:
+            m2, m3 = _AES_MUL[2], _AES_MUL[3]
+            out[4 * c] = m2[a0] ^ m3[a1] ^ a2 ^ a3
+            out[4 * c + 1] = a0 ^ m2[a1] ^ m3[a2] ^ a3
+            out[4 * c + 2] = a0 ^ a1 ^ m2[a2] ^ m3[a3]
+            out[4 * c + 3] = m3[a0] ^ a1 ^ a2 ^ m2[a3]
+        else:
+            m9, m11 = _AES_MUL[9], _AES_MUL[11]
+            m13, m14 = _AES_MUL[13], _AES_MUL[14]
+            out[4 * c] = m14[a0] ^ m11[a1] ^ m13[a2] ^ m9[a3]
+            out[4 * c + 1] = m9[a0] ^ m14[a1] ^ m11[a2] ^ m13[a3]
+            out[4 * c + 2] = m13[a0] ^ m9[a1] ^ m14[a2] ^ m11[a3]
+            out[4 * c + 3] = m11[a0] ^ m13[a1] ^ m9[a2] ^ m14[a3]
+    return out
+
+
+def _aes_encrypt_block(block, round_keys):
+    state = [b ^ k for b, k in zip(block, round_keys[0])]
+    for rnd in range(1, 10):
+        state = [_AES_SBOX[b] for b in state]
+        state = _aes_shift_rows(state)
+        state = _aes_mix_columns(state)
+        state = [b ^ k for b, k in zip(state, round_keys[rnd])]
+    state = [_AES_SBOX[b] for b in state]
+    state = _aes_shift_rows(state)
+    return [b ^ k for b, k in zip(state, round_keys[10])]
+
+
+def _aes_decrypt_block(block, round_keys):
+    state = [b ^ k for b, k in zip(block, round_keys[10])]
+    for rnd in range(9, 0, -1):
+        state = _aes_shift_rows(state, inverse=True)
+        state = [_AES_INV_SBOX[b] for b in state]
+        state = [b ^ k for b, k in zip(state, round_keys[rnd])]
+        state = _aes_mix_columns(state, inverse=True)
+    state = _aes_shift_rows(state, inverse=True)
+    state = [_AES_INV_SBOX[b] for b in state]
+    return [b ^ k for b, k in zip(state, round_keys[0])]
+
+
+def aes128_cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    """AES-128-CBC 暗号化（16バイト倍数長のデータ専用、テスト用）"""
+    round_keys = _aes128_expand_key(key)
+    out = bytearray()
+    prev = list(iv)
+    for off in range(0, len(data) - 15, 16):
+        block = [b ^ p for b, p in zip(data[off:off + 16], prev)]
+        enc = _aes_encrypt_block(block, round_keys)
+        out += bytes(enc)
+        prev = enc
+    return bytes(out)
+
+
+def aes128_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    """AES-128-CBC 復号（末尾の端数ブロックは切り捨てる）"""
+    round_keys = _aes128_expand_key(key)
+    out = bytearray()
+    prev = list(iv)
+    for off in range(0, len(data) - 15, 16):
+        block = list(data[off:off + 16])
+        dec = _aes_decrypt_block(block, round_keys)
+        out += bytes(d ^ p for d, p in zip(dec, prev))
+        prev = block
+    return bytes(out)
 
 
 def _range_start(range_header: Optional[str]) -> Optional[int]:
@@ -629,6 +781,90 @@ class HlsProxy:
         self._log(line)
 
     # --- セグメント実物の保存（診断用） ---------------------------------
+    def _note_key_info(self, stream: _Stream, line: str, base_url: str,
+                       track: Optional[str]):
+        """``#EXT-X-KEY`` 行から暗号化情報を記録する（保存診断の復号用）
+
+        鍵そのものは記録しない。メソッド・鍵の上流 URL・明示 IV のみ。
+        """
+        method_match = re.search(r"METHOD=([A-Za-z0-9-]+)", line)
+        if not method_match:
+            return
+        method = method_match.group(1)
+        uri_match = re.search(r'URI="([^"]*)"', line)
+        iv_match = re.search(r"IV=0x([0-9A-Fa-f]+)", line)
+        iv = None
+        if iv_match:
+            try:
+                iv = bytes.fromhex(iv_match.group(1).rjust(32, "0")[-32:])
+            except ValueError:
+                iv = None
+        with stream.lock:
+            stream.key_info[track or "-"] = {
+                "method": method,
+                "url": (urllib.parse.urljoin(base_url, uri_match.group(1))
+                        if uri_match else None),
+                "iv": iv,
+            }
+
+    def _fetch_key_bytes(self, stream: _Stream, track: str) -> Optional[bytes]:
+        """診断の復号用に鍵を取得する（ストリーム内でキャッシュ）"""
+        with stream.lock:
+            cached = stream.key_bytes.get(track)
+            info = stream.key_info.get(track)
+        if cached is not None:
+            return cached
+        if not info or not info.get("url"):
+            return None
+        try:
+            response = self._open(info["url"], stream.headers)
+            try:
+                data = response.read()
+            finally:
+                response.close()
+        except Exception:
+            return None
+        if len(data) != 16:
+            return None
+        with stream.lock:
+            stream.key_bytes[track] = data
+        return data
+
+    def _decrypt_dump_prefix(self, stream: _Stream, info: dict,
+                             data: bytes) -> Optional[bytes]:
+        """暗号化セグメントの先頭を復号して返す（box 要約用）
+
+        ``moof``／``tfdt`` は先頭側にあるので、64KiB から始めて
+        ``tfdt`` が取れるまで上限 512KiB まで広げる。鍵が無い・
+        メソッドが AES-128 でない・IV が決まらない場合は ``None``。
+        """
+        track = info.get("track") or "-"
+        with stream.lock:
+            key_info = stream.key_info.get(track)
+        if not key_info or str(key_info.get("method", "")).upper() != "AES-128":
+            return None
+        key = self._fetch_key_bytes(stream, track)
+        if key is None:
+            return None
+        iv = key_info.get("iv")
+        if iv is None:
+            index = info.get("index")
+            if index is None:
+                return None
+            iv = int(index).to_bytes(16, "big")
+        limit = 64 * 1024
+        plain = b""
+        while True:
+            count = min(len(data), limit)
+            count -= count % 16
+            if count <= 0:
+                return None
+            plain = aes128_cbc_decrypt(key, iv, data[:count])
+            if ("tfdt=" in summarize_mp4_boxes(plain)
+                    or count >= len(data) or limit >= 512 * 1024):
+                return plain
+            limit *= 4
+
     @staticmethod
     def _read_dump_segments_file() -> set:
         """設定ファイル ``hls_dump_segs.txt`` から保存対象の番号を読む
@@ -727,8 +963,24 @@ class HlsProxy:
         with self._lock:
             self._dumped.add(
                 (stream.token, track, kind, info.get("index")))
+        boxes = summarize_mp4_boxes(data)
+        suffix = ""
+        if kind == "segment":
+            # 暗号化セグメントは復号した先頭から box を読む
+            try:
+                plain = self._decrypt_dump_prefix(stream, info, data)
+            except Exception:
+                plain = None
+            if plain is not None:
+                boxes = summarize_mp4_boxes(plain)
+                suffix += " decrypted=yes"
+                try:
+                    with open(path + ".dec-head", "wb") as fh:
+                        fh.write(plain)
+                except Exception:
+                    pass
         line = (f"[hls-proxy:dump] track={track} {label} size={len(data)} "
-                f"boxes={summarize_mp4_boxes(data)} saved={path}")
+                f"boxes={boxes} saved={path}{suffix}")
         if partial:
             line += f" partial={len(data)}/{expected}"
         self._log(line)
@@ -1082,6 +1334,7 @@ class HlsProxy:
                 kind = "attr"
                 if stripped.startswith("#EXT-X-KEY"):
                     kind = "key"
+                    self._note_key_info(stream, stripped, base_url, track)
                 elif stripped.startswith("#EXT-X-MAP"):
                     kind = "map"
                 elif stripped.startswith("#EXT-X-MEDIA") or stripped.startswith("#EXT-X-SESSION"):
