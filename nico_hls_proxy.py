@@ -42,6 +42,14 @@
   ``.dec-head`` として併せて保存）、復号後の box を記録する。
   デマルチプレクサが特定のセグメントから先を読まない場合に、その
   セグメントの中身を前のセグメントと比べるための材料。
+* 連結配信: ``/s/<token>/stream/video.mp4`` / ``audio.mp4`` では、
+  init セグメントと全メディアセグメントを（AES-128 暗号化されていれば
+  復号しながら）1本の fMP4 として返す。mpv には HLS のデマルチプレクサを
+  経由させず、通常の MP4 として読ませるための形式で、「特定のセグメント
+  境界から先が読めなくなる」問題を回避する。先頭からの順次読みには
+  そのまま流し、``Range`` 要求には全体サイズを確定させて 206 で応える
+  （シーク対応）。init の尺（mvhd など）が 0 の場合は、プレイリストの
+  合計尺で埋めてから返す。
 * mpv のシークで切られた通信（``ConnectionResetError`` / ``BrokenPipeError``）は
   静かに捨てる。
 
@@ -186,6 +194,9 @@ class ProxyStream:
     token: str
     video_url: str
     audio_url: Optional[str] = None
+    #: 連結配信（init + 全セグメントを復号して1本にした MP4）の URL
+    video_stream_url: Optional[str] = None
+    audio_stream_url: Optional[str] = None
 
 
 @dataclass
@@ -211,6 +222,11 @@ class _Stream:
     key_info: dict = field(default_factory=dict)
     #: トラック名 → 取得済みの鍵バイト列（診断の復号用キャッシュ）
     key_bytes: dict = field(default_factory=dict)
+    #: トラック名 → メディアプレイリストの目録（連結配信用）
+    #: ``{"init_url": str|None, "segments": [(番号, URL)], "total": 秒}``
+    catalogs: dict = field(default_factory=dict)
+    #: トラック名 → 連結配信の読み取り口（遅延生成して保持）
+    concat_readers: dict = field(default_factory=dict)
 
 
 class HlsProxyError(RuntimeError):
@@ -269,6 +285,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 return
             track = "video" if parts[2] == "video.m3u8" else "audio"
             proxy.serve(stream, url, self, head=head, track=track)
+            return
+        if len(parts) == 4 and parts[0] == "s" and parts[2] == "stream" \
+                and parts[3] in ("video.mp4", "audio.mp4"):
+            stream = proxy.get_stream(parts[1])
+            if stream is None:
+                self._send_text(404, "unknown stream")
+                return
+            track = "video" if parts[3] == "video.mp4" else "audio"
+            if track == "audio" and not stream.audio_url:
+                self._send_text(404, "no such track")
+                return
+            proxy.serve_concat(stream, track, self, head=head)
             return
         if len(parts) == 4 and parts[0] == "s" and parts[2] == "r":
             stream = proxy.get_stream(parts[1])
@@ -465,8 +493,8 @@ def aes128_cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
     return bytes(out)
 
 
-def aes128_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
-    """AES-128-CBC 復号（末尾の端数ブロックは切り捨てる）"""
+def _aes128_cbc_decrypt_slow(key: bytes, iv: bytes, data: bytes) -> bytes:
+    """AES-128-CBC 復号（素朴な実装。検証用／フォールバック）"""
     round_keys = _aes128_expand_key(key)
     out = bytearray()
     prev = list(iv)
@@ -476,6 +504,232 @@ def aes128_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
         out += bytes(d ^ p for d, p in zip(dec, prev))
         prev = block
     return bytes(out)
+
+
+# --- 高速な復号（連結配信では数 MB のセグメントを実時間で復号するため） ---
+#
+# 使えるものから順に使う:
+#   1. PyCryptodome（``Crypto``）/ ``cryptography`` が入っていればそれ
+#   2. OpenSSL の libcrypto を ctypes 経由（Python 同梱のものが拾える）
+#   3. T-table 化した純 Python 実装（素朴な実装より大幅に速い）
+# どれも NIST テストベクタで自己検証してから採用する。
+
+def _build_aes_td_tables():
+    """復号用 T-table（InvSubBytes + InvMixColumns を1回の引き算に畳む）"""
+    m9, m11, m13, m14 = (_AES_MUL[9], _AES_MUL[11], _AES_MUL[13], _AES_MUL[14])
+
+    def pack(b0, b1, b2, b3):
+        return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+
+    td0, td1, td2, td3 = [], [], [], []
+    for x in range(256):
+        s = _AES_INV_SBOX[x]
+        td0.append(pack(m14[s], m9[s], m13[s], m11[s]))
+        td1.append(pack(m11[s], m14[s], m9[s], m13[s]))
+        td2.append(pack(m13[s], m11[s], m14[s], m9[s]))
+        td3.append(pack(m9[s], m13[s], m11[s], m14[s]))
+    return td0, td1, td2, td3
+
+
+_AES_TD = _build_aes_td_tables()
+
+
+def _aes128_expand_key_words(key: bytes):
+    """鍵拡張を 32bit ワード列（44個）で返す"""
+    words = list(struct.unpack(">4I", key))
+    rcon = 1
+    for i in range(4, 44):
+        temp = words[i - 1]
+        if i % 4 == 0:
+            # RotWord + SubWord + Rcon
+            temp = ((_AES_SBOX[(temp >> 16) & 0xFF] << 24)
+                    | (_AES_SBOX[(temp >> 8) & 0xFF] << 16)
+                    | (_AES_SBOX[temp & 0xFF] << 8)
+                    | _AES_SBOX[(temp >> 24) & 0xFF]) ^ (rcon << 24)
+            rcon = _gf_mul(rcon, 2)
+        words.append(words[i - 4] ^ temp)
+    return words
+
+
+def _inv_mix_word(word: int) -> int:
+    m9, m11, m13, m14 = (_AES_MUL[9], _AES_MUL[11], _AES_MUL[13], _AES_MUL[14])
+    a0, a1, a2, a3 = (word >> 24) & 0xFF, (word >> 16) & 0xFF, (word >> 8) & 0xFF, word & 0xFF
+    return ((m14[a0] ^ m11[a1] ^ m13[a2] ^ m9[a3]) << 24
+            | (m9[a0] ^ m14[a1] ^ m11[a2] ^ m13[a3]) << 16
+            | (m13[a0] ^ m9[a1] ^ m14[a2] ^ m11[a3]) << 8
+            | (m11[a0] ^ m13[a1] ^ m9[a2] ^ m14[a3]))
+
+
+def _aes128_decrypt_round_keys(key: bytes):
+    """等価逆暗号（Equivalent Inverse Cipher）用の復号ラウンド鍵"""
+    words = _aes128_expand_key_words(key)
+    round_keys = [words[40:44]]
+    for r in range(1, 10):
+        round_keys.append([_inv_mix_word(w) for w in words[40 - 4 * r:44 - 4 * r]])
+    round_keys.append(words[0:4])
+    return round_keys
+
+
+def _aes128_cbc_decrypt_fast(key: bytes, iv: bytes, data: bytes) -> bytes:
+    """T-table 化した純 Python の AES-128-CBC 復号"""
+    td0, td1, td2, td3 = _AES_TD
+    inv_sbox = _AES_INV_SBOX
+    round_keys = _aes128_decrypt_round_keys(key)
+    out = bytearray(len(data))
+    prev = struct.unpack(">4I", iv)
+    for off in range(0, len(data) - 15, 16):
+        c0, c1, c2, c3 = struct.unpack_from(">4I", data, off)
+        rk = round_keys[0]
+        s0, s1, s2, s3 = c0 ^ rk[0], c1 ^ rk[1], c2 ^ rk[2], c3 ^ rk[3]
+        for rnd in range(1, 10):
+            rk = round_keys[rnd]
+            s0, s1, s2, s3 = (
+                td0[s0 >> 24] ^ td1[(s3 >> 16) & 0xFF] ^ td2[(s2 >> 8) & 0xFF] ^ td3[s1 & 0xFF] ^ rk[0],
+                td0[s1 >> 24] ^ td1[(s0 >> 16) & 0xFF] ^ td2[(s3 >> 8) & 0xFF] ^ td3[s2 & 0xFF] ^ rk[1],
+                td0[s2 >> 24] ^ td1[(s1 >> 16) & 0xFF] ^ td2[(s0 >> 8) & 0xFF] ^ td3[s3 & 0xFF] ^ rk[2],
+                td0[s3 >> 24] ^ td1[(s2 >> 16) & 0xFF] ^ td2[(s1 >> 8) & 0xFF] ^ td3[s0 & 0xFF] ^ rk[3],
+            )
+        rk = round_keys[10]
+        o0 = ((inv_sbox[s0 >> 24] << 24) | (inv_sbox[(s3 >> 16) & 0xFF] << 16)
+              | (inv_sbox[(s2 >> 8) & 0xFF] << 8) | inv_sbox[s1 & 0xFF]) ^ rk[0] ^ prev[0]
+        o1 = ((inv_sbox[s1 >> 24] << 24) | (inv_sbox[(s0 >> 16) & 0xFF] << 16)
+              | (inv_sbox[(s3 >> 8) & 0xFF] << 8) | inv_sbox[s2 & 0xFF]) ^ rk[1] ^ prev[1]
+        o2 = ((inv_sbox[s2 >> 24] << 24) | (inv_sbox[(s1 >> 16) & 0xFF] << 16)
+              | (inv_sbox[(s0 >> 8) & 0xFF] << 8) | inv_sbox[s3 & 0xFF]) ^ rk[2] ^ prev[2]
+        o3 = ((inv_sbox[s3 >> 24] << 24) | (inv_sbox[(s2 >> 16) & 0xFF] << 16)
+              | (inv_sbox[(s1 >> 8) & 0xFF] << 8) | inv_sbox[s0 & 0xFF]) ^ rk[3] ^ prev[3]
+        struct.pack_into(">4I", out, off, o0, o1, o2, o3)
+        prev = (c0, c1, c2, c3)
+    return bytes(out)
+
+
+def _aes_backend_crypto():
+    from Crypto.Cipher import AES
+
+    def decrypt(key, iv, data):
+        return AES.new(key, AES.MODE_CBC, iv).decrypt(data)
+
+    return decrypt
+
+
+def _aes_backend_cryptography():
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    def decrypt(key, iv, data):
+        decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        return decryptor.update(data) + decryptor.finalize()
+
+    return decrypt
+
+
+def _aes_backend_openssl():
+    import ctypes
+    import ctypes.util
+
+    names = []
+    found = ctypes.util.find_library("crypto")
+    if found:
+        names.append(found)
+    names += ["libcrypto.so.3", "libcrypto.so", "libcrypto-3-x64.dll",
+              "libcrypto-3.dll", "libcrypto-1_1-x64.dll", "libcrypto-1_1.dll",
+              "libcrypto.dll", "libeay32.dll"]
+    lib = None
+    for name in names:
+        try:
+            lib = ctypes.CDLL(name)
+            break
+        except OSError:
+            continue
+    if lib is None:
+        raise ImportError("libcrypto が見つかりません")
+    lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+    lib.EVP_CIPHER_CTX_new.argtypes = []
+    lib.EVP_CIPHER_CTX_free.restype = None
+    lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_aes_128_cbc.restype = ctypes.c_void_p
+    lib.EVP_aes_128_cbc.argtypes = []
+    lib.EVP_DecryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                       ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.EVP_DecryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.POINTER(ctypes.c_int),
+                                      ctypes.c_char_p, ctypes.c_int]
+    lib.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    cipher = lib.EVP_aes_128_cbc()
+    if not cipher:
+        raise ImportError("EVP_aes_128_cbc が使えません")
+
+    def decrypt(key, iv, data):
+        ctx = lib.EVP_CIPHER_CTX_new()
+        if not ctx:
+            raise RuntimeError("EVP_CIPHER_CTX_new に失敗")
+        try:
+            if lib.EVP_DecryptInit_ex(ctx, cipher, None, key, iv) != 1:
+                raise RuntimeError("EVP_DecryptInit_ex に失敗")
+            lib.EVP_CIPHER_CTX_set_padding(ctx, 0)
+            out = ctypes.create_string_buffer(len(data) + 32)
+            out_len = ctypes.c_int(0)
+            if lib.EVP_DecryptUpdate(ctx, out, ctypes.byref(out_len), data, len(data)) != 1:
+                raise RuntimeError("EVP_DecryptUpdate に失敗")
+            return out.raw[:out_len.value]
+        finally:
+            lib.EVP_CIPHER_CTX_free(ctx)
+
+    return decrypt
+
+
+_AES_BACKEND = None
+_AES_BACKEND_LOCK = threading.Lock()
+#: ネイティブ backend の呼び出しを直列化する（ctypes 経由の OpenSSL は
+#: 並行呼び出しで落ちる環境があるため。復号自体は一瞬で終わるので
+#: 直列化しても実時間再生には影響しない）
+_AES_CALL_LOCK = threading.Lock()
+#: 自己検証用（NIST SP 800-38A の CBC テストベクタ先頭ブロック）
+_AES_TEST_KEY = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
+_AES_TEST_IV = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+_AES_TEST_CIPHER = bytes.fromhex("7649abac8119b246cee98e9b12e9197d")
+_AES_TEST_PLAIN = bytes.fromhex("6bc1bee22e409f96e93d7e117393172a")
+
+
+def _aes_decrypt_backend():
+    """使える最速の復号バックエンドを（検証して）返す"""
+    global _AES_BACKEND
+    if _AES_BACKEND is not None:
+        return _AES_BACKEND
+    with _AES_BACKEND_LOCK:
+        if _AES_BACKEND is not None:
+            return _AES_BACKEND
+        backend = None
+        for factory in (_aes_backend_crypto, _aes_backend_cryptography,
+                        _aes_backend_openssl):
+            try:
+                candidate = factory()
+                if candidate(_AES_TEST_KEY, _AES_TEST_IV, _AES_TEST_CIPHER) == _AES_TEST_PLAIN:
+                    backend = candidate
+                    break
+            except Exception:
+                continue
+        if backend is None:
+            if _aes128_cbc_decrypt_fast(
+                    _AES_TEST_KEY, _AES_TEST_IV, _AES_TEST_CIPHER) == _AES_TEST_PLAIN:
+                backend = _aes128_cbc_decrypt_fast
+            else:  # pragma: no cover - 実装バグ時の最後の砦
+                backend = _aes128_cbc_decrypt_slow
+        _AES_BACKEND = backend
+        return backend
+
+
+def aes128_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    """AES-128-CBC 復号（末尾の端数ブロックは切り捨てる）
+
+    連結配信で大きなセグメントも実時間で復号できるよう、利用可能な
+    最速のバックエンド（ネイティブ実装優先）を使う。
+    """
+    count = len(data) - (len(data) % 16)
+    if count <= 0:
+        return b""
+    backend = _aes_decrypt_backend()
+    with _AES_CALL_LOCK:
+        return backend(key, iv, data[:count])
 
 
 def _range_start(range_header: Optional[str]) -> Optional[int]:
@@ -541,6 +795,335 @@ def summarize_mp4_boxes(data: bytes) -> str:
         return ",".join(parts) or "?"
     except Exception:
         return "?"
+
+
+def _parse_range_header(value: Optional[str]):
+    """``Range`` ヘッダを ``(start, end)``（end は排他・末尾までなら None）に
+
+    サフィックス指定（``bytes=-500``）は ``(None, 500)`` のように
+    start=None で「末尾から数えた長さ」を返す。解釈できない場合は None。
+    """
+    match = re.match(r"bytes=(\d*)-(\d*)\s*$", (value or "").strip())
+    if not match:
+        return None
+    first, last = match.group(1), match.group(2)
+    if not first and not last:
+        return None
+    if not first:
+        return (None, int(last))
+    start = int(first)
+    end = int(last) + 1 if last else None
+    return (start, end)
+
+
+def _patch_init_durations(data: bytes, total_seconds: float) -> bytes:
+    """init セグメントの尺（mvhd / tkhd / mehd の 0）をプレイリストの合計尺で埋める
+
+    fMP4 の init は尺が 0 のことが多く、そのままだと mpv が全体の長さを
+    知らないまま再生を始めてシークバーが機能しない。連結配信では
+    プレイリストの ``#EXTINF`` 合計が正確な尺なので、moov 内の尺フィールド
+    （0 のものだけ）をその値で書き換えたコピーを返す。パースできない・
+    書き換える場所が無い場合は元のデータをそのまま返す。
+    """
+    if not data or not total_seconds or total_seconds <= 0:
+        return data
+    try:
+        buf = bytearray(data)
+        moov = None
+        for box_type, off, size, header in _iter_boxes(buf, 0, len(buf)):
+            if box_type == "moov":
+                moov = (off, size, header)
+                break
+        if moov is None:
+            return data
+        off, size, header = moov
+        body, end = off + header, off + size
+
+        def read_uint(pos: int, length: int) -> int:
+            return int.from_bytes(buf[pos:pos + length], "big")
+
+        def write_duration(pos: int, length: int, timescale: int):
+            if pos + length > end or timescale <= 0:
+                return
+            if read_uint(pos, length) != 0:
+                return  # 既に尺が入っているものは触らない
+            value = int(round(total_seconds * timescale))
+            value = min(value, (1 << (8 * length)) - 1)
+            buf[pos:pos + length] = value.to_bytes(length, "big")
+
+        timescale = 0
+        trak_ranges = []
+        mvex_ranges = []
+        for box_type, o2, s2, h2 in _iter_boxes(buf, body, end):
+            if box_type == "mvhd":
+                payload = o2 + h2
+                if buf[payload] == 1:
+                    timescale = read_uint(payload + 20, 4)
+                    write_duration(payload + 24, 8, timescale)
+                else:
+                    timescale = read_uint(payload + 12, 4)
+                    write_duration(payload + 16, 4, timescale)
+            elif box_type == "trak":
+                trak_ranges.append((o2 + h2, o2 + s2))
+            elif box_type == "mvex":
+                mvex_ranges.append((o2 + h2, o2 + s2))
+        if timescale > 0:
+            for start2, end2 in trak_ranges:
+                for box_type, o3, s3, h3 in _iter_boxes(buf, start2, end2):
+                    if box_type != "tkhd":
+                        continue
+                    payload = o3 + h3
+                    if buf[payload] == 1:
+                        write_duration(payload + 28, 8, timescale)
+                    else:
+                        write_duration(payload + 20, 4, timescale)
+            for start2, end2 in mvex_ranges:
+                for box_type, o3, s3, h3 in _iter_boxes(buf, start2, end2):
+                    if box_type != "mehd":
+                        continue
+                    payload = o3 + h3
+                    if buf[payload] == 1:
+                        write_duration(payload + 4, 8, timescale)
+                    else:
+                        write_duration(payload + 4, 4, timescale)
+        return bytes(buf)
+    except Exception:
+        return data
+
+
+# ---------------------------------------------------------------------------
+# 連結配信
+# ---------------------------------------------------------------------------
+
+class _ConcatReader:
+    """1トラック分を「init + 全セグメント（復号済み）」の1本のファイルとして見せる
+
+    HLS のプレイリスト（目録）をもとに、バイト範囲の読み取りへ答える。
+    セグメントの平文は遅延取得して少数だけキャッシュする。平文サイズは、
+    実際に取得したときか、暗号文の末尾だけを復号してパディング長から
+    逆算したときに確定する（シーク時のオフセット計算用）。
+    """
+
+    #: 平文セグメントを保持する数（映像は1個 約5MB なので控えめに）
+    CACHE_SEGMENTS = 4
+
+    def __init__(self, proxy: "HlsProxy", stream: _Stream, track: str, catalog: dict):
+        self._proxy = proxy
+        self._stream = stream
+        self._track = track
+        self._init_url = catalog.get("init_url")
+        self._segments = list(catalog.get("segments") or [])
+        self.total_seconds = float(catalog.get("total") or 0.0)
+        self._lock = threading.Lock()
+        self._init_plain: Optional[bytes] = None
+        self._cipher_sizes: list = [None] * len(self._segments)
+        self._plain_sizes: list = [None] * len(self._segments)
+        self._cache: "OrderedDict[int, bytes]" = OrderedDict()
+
+    @property
+    def segment_count(self) -> int:
+        return len(self._segments)
+
+    # --- 暗号化まわり ---------------------------------------------------
+    def _key_info(self) -> Optional[dict]:
+        with self._stream.lock:
+            info = self._stream.key_info.get(self._track)
+            return dict(info) if info else None
+
+    def _encrypted(self) -> bool:
+        info = self._key_info()
+        return bool(info) and str(info.get("method", "")).upper() == "AES-128"
+
+    def _segment_iv(self, index: int) -> bytes:
+        info = self._key_info()
+        if info and info.get("iv") is not None:
+            return info["iv"]
+        return int(index).to_bytes(16, "big")
+
+    def _decrypt_segment(self, pos: int, body: bytes) -> bytes:
+        """セグメント全体の平文を返す（PKCS#7 パディングは取り除く）"""
+        if not self._encrypted():
+            return body
+        key = self._proxy._fetch_key_bytes(self._stream, self._track)
+        if key is None:
+            raise HlsProxyError("暗号鍵を取得できません", url=self._segments[pos][1])
+        index = self._segments[pos][0]
+        plain = aes128_cbc_decrypt(key, self._segment_iv(index), body)
+        if plain:
+            pad = plain[-1]
+            if 1 <= pad <= 16 and plain[-pad:] == bytes([pad]) * pad:
+                plain = plain[:-pad]
+        return plain
+
+    # --- 上流フェッチ ---------------------------------------------------
+    def _fetch_all(self, url: str, range_header: Optional[str] = None):
+        """上流から本文を全部読む（``(status, headers, body)`` を返す）"""
+        response = self._proxy._open(url, self._stream.headers,
+                                     range_header=range_header)
+        try:
+            chunks = []
+            while True:
+                chunk = response.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            status = int(getattr(response, "status", 200) or 200)
+            return status, response.headers, b"".join(chunks)
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+    # --- init -------------------------------------------------------------
+    def init_bytes(self) -> bytes:
+        with self._lock:
+            cached = self._init_plain
+        if cached is not None:
+            return cached
+        data = b""
+        if self._init_url:
+            _, _, data = self._fetch_all(self._init_url)
+        data = _patch_init_durations(data, self.total_seconds)
+        with self._lock:
+            if self._init_plain is None:
+                self._init_plain = data
+            return self._init_plain
+
+    # --- セグメントの平文とサイズ ---------------------------------------
+    def _note_plain(self, pos: int, cipher_len: int, plain: bytes) -> bytes:
+        with self._lock:
+            self._cipher_sizes[pos] = cipher_len
+            self._plain_sizes[pos] = len(plain)
+            self._cache[pos] = plain
+            self._cache.move_to_end(pos)
+            while len(self._cache) > self.CACHE_SEGMENTS:
+                self._cache.popitem(last=False)
+        return plain
+
+    def segment_plain(self, pos: int) -> bytes:
+        with self._lock:
+            cached = self._cache.get(pos)
+            if cached is not None:
+                self._cache.move_to_end(pos)
+                return cached
+        _, _, body = self._fetch_all(self._segments[pos][1])
+        return self._note_plain(pos, len(body), self._decrypt_segment(pos, body))
+
+    def cipher_size(self, pos: int) -> int:
+        with self._lock:
+            known = self._cipher_sizes[pos]
+        if known is not None:
+            return known
+        url = self._segments[pos][1]
+        status, headers, body = self._fetch_all(url, "bytes=0-0")
+        total = None
+        content_range = headers.get("Content-Range") or ""
+        if "/" in content_range:
+            tail = content_range.rsplit("/", 1)[1]
+            if tail.isdigit():
+                total = int(tail)
+        if total is None:
+            if status == 200 and body:
+                # Range が無視されて全体が返ってきた → そのまま活用する
+                self._note_plain(pos, len(body), self._decrypt_segment(pos, body))
+                return len(body)
+            raise HlsProxyError("セグメントのサイズが分かりません", url=url)
+        with self._lock:
+            self._cipher_sizes[pos] = total
+        return total
+
+    def plain_size(self, pos: int) -> int:
+        with self._lock:
+            known = self._plain_sizes[pos]
+            cached = self._cache.get(pos)
+        if known is not None:
+            return known
+        if cached is not None:
+            return len(cached)
+        if not self._encrypted():
+            size = self.cipher_size(pos)
+            with self._lock:
+                self._plain_sizes[pos] = size
+            return size
+        total = self.cipher_size(pos)
+        if total <= 32:
+            return len(self.segment_plain(pos))
+        # 暗号文の末尾2ブロックだけ復号すれば、パディング長から平文サイズが分かる
+        url = self._segments[pos][1]
+        status, _, tail = self._fetch_all(url, f"bytes={total - 32}-{total - 1}")
+        if status == 200 and tail:
+            self._note_plain(pos, len(tail), self._decrypt_segment(pos, tail))
+            with self._lock:
+                return self._plain_sizes[pos]
+        if len(tail) == 32:
+            key = self._proxy._fetch_key_bytes(self._stream, self._track)
+            if key is not None:
+                last = aes128_cbc_decrypt(key, tail[:16], tail[16:])
+                pad = last[-1] if last else 0
+                if 1 <= pad <= 16 and last[16 - pad:] == bytes([pad]) * pad:
+                    size = total - pad
+                    with self._lock:
+                        self._plain_sizes[pos] = size
+                    return size
+        # 末尾だけでは決められない場合は全体を取得して確定させる
+        return len(self.segment_plain(pos))
+
+    def total_size(self) -> int:
+        total = len(self.init_bytes())
+        for pos in range(len(self._segments)):
+            total += self.plain_size(pos)
+        return total
+
+    def sizes_complete(self) -> bool:
+        with self._lock:
+            return all(size is not None for size in self._plain_sizes)
+
+    def known_total_size(self) -> Optional[int]:
+        """サイズが全部分かっている場合だけ全体のバイト数を返す"""
+        if not self.sizes_complete():
+            return None
+        with self._lock:
+            return len(self._init_plain or b"") + sum(
+                size for size in self._plain_sizes if size is not None)
+
+    # --- 読み取り ---------------------------------------------------------
+    def read(self, start: int, end: Optional[int]):
+        """``[start, end)`` のバイト列を順に返す（``end=None`` は最後まで）"""
+        if end is None:
+            end = float("inf")
+        init = self.init_bytes()
+        if start < len(init) and end > 0:
+            stop = min(len(init), end)
+            if stop > start:
+                yield init[start:stop]
+        offset = len(init)
+        for pos in range(len(self._segments)):
+            with self._lock:
+                known = self._plain_sizes[pos]
+            if known is not None:
+                if offset + known <= start:
+                    offset += known
+                    continue
+                plain = self.segment_plain(pos)
+            elif start > offset:
+                # 読み飛ばすだけなら、平文サイズの確定（末尾プローブ）で済ませる
+                size = self.plain_size(pos)
+                if offset + size <= start:
+                    offset += size
+                    continue
+                plain = self.segment_plain(pos)
+            else:
+                plain = self.segment_plain(pos)
+            size = len(plain)
+            seg_start, seg_end = offset, offset + size
+            offset = seg_end
+            if seg_start >= end:
+                break
+            lo = max(start - seg_start, 0)
+            hi = min(size, end - seg_start)
+            if hi > lo:
+                yield plain[lo:hi]
 
 
 # ---------------------------------------------------------------------------
@@ -666,6 +1249,8 @@ class HlsProxy:
             token=token,
             video_url=f"{base}/video.m3u8",
             audio_url=f"{base}/audio.m3u8" if stream.audio_url else None,
+            video_stream_url=f"{base}/stream/video.mp4",
+            audio_stream_url=f"{base}/stream/audio.mp4" if stream.audio_url else None,
         )
 
     @property
@@ -1205,6 +1790,149 @@ class HlsProxy:
                 except Exception:
                     pass
 
+    # --- 連結配信 ---------------------------------------------------------
+    def _ensure_catalog(self, stream: _Stream, track: str) -> bool:
+        """連結配信用の目録（プレイリストの解析結果）がある状態にする
+
+        mpv が先にプレイリストを取りに来ていれば目録はできている。
+        そうでなければ、ここで上流プレイリストを取得して解析する。
+        登録 URL がマスタープレイリストの場合は、対象トラックの
+        子プレイリストをもう一段だけたどる。
+        """
+        with stream.lock:
+            if track in stream.catalogs:
+                return True
+        url = stream.video_url if track == "video" else stream.audio_url
+        for _ in range(2):
+            if not url:
+                return False
+            try:
+                response = self._open(url, stream.headers)
+                try:
+                    body = response.read()
+                    final_url = response.geturl() or url
+                finally:
+                    response.close()
+            except HlsProxyError:
+                return False
+            text = body.decode("utf-8", errors="replace")
+            if "#EXTM3U" not in text:
+                return False
+            self._log_playlist_diag(stream, url, text, track)
+            self._rewrite_playlist(stream, text, final_url, track=track)
+            with stream.lock:
+                if track in stream.catalogs:
+                    return True
+                # マスターだった場合: 対象トラックの子プレイリストを探す
+                next_url = None
+                for ref_id, ref_url in stream.refs.items():
+                    info = stream.ref_info.get(ref_id) or {}
+                    if info.get("kind") == "playlist" and info.get("track") == track:
+                        next_url = ref_url
+                        break
+            url = next_url
+        return False
+
+    def _concat_reader(self, stream: _Stream, track: str) -> Optional[_ConcatReader]:
+        with stream.lock:
+            reader = stream.concat_readers.get(track)
+            catalog = stream.catalogs.get(track)
+        if reader is not None:
+            return reader
+        if catalog is None:
+            return None
+        reader = _ConcatReader(self, stream, track, catalog)
+        created = False
+        with stream.lock:
+            existing = stream.concat_readers.get(track)
+            if existing is None:
+                stream.concat_readers[track] = reader
+                created = True
+            else:
+                reader = existing
+        if created:
+            self._log(
+                f"[hls-proxy:stream] track={track} 連結配信 "
+                f"segments={reader.segment_count} total={reader.total_seconds:.1f}s"
+            )
+        return reader
+
+    def serve_concat(self, stream: _Stream, track: str, handler: _ProxyHandler,
+                     head: bool = False):
+        """init + 全セグメント（復号済み）を1本の MP4 として返す
+
+        HLS のデマルチプレクサを経由させないための配信形式。先頭から
+        順に読む要求にはそのまま流し、``Range`` 要求には全体サイズを
+        確定させたうえで 206 で応える（mpv のシーク用）。
+        """
+        if not self._ensure_catalog(stream, track):
+            handler._send_text(502, "hls-proxy: catalog unavailable")
+            return
+        reader = self._concat_reader(stream, track)
+        if reader is None:
+            handler._send_text(502, "hls-proxy: catalog unavailable")
+            return
+        content_type = "video/mp4" if track == "video" else "audio/mp4"
+        range_header = None
+        try:
+            range_header = handler.headers.get("Range")
+        except Exception:
+            range_header = None
+        parsed = _parse_range_header(range_header) if range_header else None
+        if range_header and parsed is None:
+            range_header = None  # 解釈できない Range は無視して全体を返す
+        try:
+            if range_header:
+                total = reader.total_size()
+                start, end = parsed
+                if start is None:  # サフィックス指定（末尾から end バイト）
+                    start = max(0, total - int(end))
+                    end = total
+                else:
+                    end = total if end is None else min(end, total)
+                if start >= total or end <= start:
+                    handler.send_response(416)
+                    handler.send_header("Content-Range", f"bytes */{total}")
+                    handler.send_header("Content-Length", "0")
+                    handler.end_headers()
+                    return
+                handler.send_response(206)
+                handler.send_header("Content-Type", content_type)
+                handler.send_header(
+                    "Content-Range", f"bytes {start}-{end - 1}/{total}")
+                handler.send_header("Content-Length", str(end - start))
+                handler.send_header("Accept-Ranges", "bytes")
+                handler.send_header("Cache-Control", "no-store")
+                handler.end_headers()
+                if not head:
+                    for chunk in reader.read(start, end):
+                        handler.write_body(chunk)
+                return
+            handler.send_response(200)
+            handler.send_header("Content-Type", content_type)
+            handler.send_header("Accept-Ranges", "bytes")
+            handler.send_header("Cache-Control", "no-store")
+            if head:
+                known_total = reader.known_total_size()
+                if known_total is not None:
+                    handler.send_header("Content-Length", str(known_total))
+                handler.end_headers()
+                return
+            # 長さは未確定のまま流す（終わりで接続を閉じて区切る）
+            handler.send_header("Connection", "close")
+            handler.close_connection = True
+            handler.end_headers()
+            for chunk in reader.read(0, None):
+                handler.write_body(chunk)
+        except HlsProxyError as e:
+            self._log(f"[hls-proxy:err] {e} stream track={track}")
+            handler._send_text(502, "hls-proxy: upstream error")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
+        except Exception as e:
+            self._log(f"[hls-proxy:err] {type(e).__name__}: {e} stream track={track}")
+            handler._send_text(502, "hls-proxy: error")
+
     # --- プレイリストの診断 ---------------------------------------------
     @staticmethod
     def _playlist_summary(text: str) -> dict:
@@ -1361,6 +2089,9 @@ class HlsProxy:
         pending_duration = None
         lines = text.splitlines()
         out = []
+        # 連結配信用の目録（メディアプレイリストのときだけ集める）
+        cat_init = None
+        cat_segments = []
         for line in lines:
             stripped = line.strip()
             if not stripped:
@@ -1380,6 +2111,9 @@ class HlsProxy:
                     self._note_key_info(stream, stripped, base_url, track)
                 elif stripped.startswith("#EXT-X-MAP"):
                     kind = "map"
+                    map_match = re.search(r'URI="([^"]*)"', stripped)
+                    if map_match:
+                        cat_init = urllib.parse.urljoin(base_url, map_match.group(1))
                 elif stripped.startswith("#EXT-X-MEDIA") or stripped.startswith("#EXT-X-SESSION"):
                     kind = "media"
                 out.append(_URI_ATTR_RE.sub(
@@ -1389,6 +2123,7 @@ class HlsProxy:
             if is_media:
                 duration = pending_duration or 0.0
                 cumulative += duration
+                cat_segments.append((next_index, target))
                 out.append(self._ref_url(
                     stream, target, kind="segment",
                     index=next_index, end=cumulative, track=track))
@@ -1396,6 +2131,14 @@ class HlsProxy:
                 pending_duration = None
             else:
                 out.append(self._ref_url(stream, target, kind="playlist", track=track))
+        if is_media and track in ("video", "audio") and cat_segments:
+            with stream.lock:
+                stream.catalogs[track] = {
+                    "init_url": cat_init,
+                    "segments": cat_segments,
+                    "total": summary["total"] if summary else 0.0,
+                    "sequence": summary["media_sequence"] if summary else 0,
+                }
         body = "\n".join(out)
         if not body.endswith("\n"):
             body += "\n"

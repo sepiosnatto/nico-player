@@ -2964,10 +2964,14 @@ class NicoPlayerWindow(QMainWindow):
         except Exception as e:
             self._proxy_log(f"[hls-proxy] 中継の登録に失敗したため直接再生します: {e}")
             return None
-        # mpv にはローカル URL だけを渡す（上流のヘッダ・Cookie は中継が付ける）
+        # mpv にはローカル URL だけを渡す（上流のヘッダ・Cookie は中継が付ける）。
+        # 渡すのはプレイリストではなく、中継が init + 全セグメントを復号して
+        # 連結した1本の MP4 ストリーム（HLS デマルチプレクサ経由だと特定の
+        # セグメント境界から先が読めなくなる問題があるため）。連結 URL が
+        # 無い場合は従来のプレイリスト URL にフォールバックする。
         return nico_stream.StreamInfo(
-            video_url=local.video_url,
-            audio_url=local.audio_url,
+            video_url=getattr(local, "video_stream_url", None) or local.video_url,
+            audio_url=getattr(local, "audio_stream_url", None) or local.audio_url,
             http_headers={},
             cookies=None,
             title=getattr(stream, "title", "") or "",

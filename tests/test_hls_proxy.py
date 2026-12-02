@@ -717,6 +717,16 @@ def _fake_segment(tfdt_value: int) -> bytes:
     return _box(b"styp", b"isom") + moof + _box(b"mdat", b"\x00" * 16)
 
 
+def _fake_init(timescale: int = 90000) -> bytes:
+    """mvhd / tkhd / mehd の尺が 0 の最小 init セグメント"""
+    mvhd = _box(b"mvhd", b"\x00" * 12 + struct.pack(">II", timescale, 0)
+                + b"\x00" * 80)
+    tkhd = _box(b"tkhd", b"\x00" * 20 + struct.pack(">I", 0) + b"\x00" * 60)
+    mehd = _box(b"mehd", b"\x00" * 4 + struct.pack(">I", 0))
+    moov = _box(b"moov", mvhd + _box(b"trak", tkhd) + _box(b"mvex", mehd))
+    return _box(b"ftyp", b"isom" + struct.pack(">I", 1) + b"isomiso6") + moov
+
+
 class SegmentDumpTest(unittest.TestCase):
     """セグメント実物の保存（NICO_HLS_DUMP_SEGS 相当）と box 要約"""
 
@@ -921,6 +931,177 @@ class EncryptedDumpTest(unittest.TestCase):
         with open(os.path.join(self.dump_dir, dec_files[0]), "rb") as fh:
             # パディングを取り除いた平文セグメントそのものが保存される
             self.assertEqual(fh.read(), _fake_segment(2000))
+
+
+class AesFastTest(unittest.TestCase):
+    """高速復号（T-table 純 Python／ネイティブ backend）の検証"""
+
+    def test_fast_matches_nist_vector(self):
+        self.assertEqual(
+            nico_hls_proxy._aes128_cbc_decrypt_fast(
+                Aes128Test.KEY, Aes128Test.IV, Aes128Test.CIPHER),
+            Aes128Test.PLAIN)
+
+    def test_fast_matches_slow_on_random_data(self):
+        import random
+        rng = random.Random(1234)
+        for _ in range(20):
+            key = bytes(rng.randrange(256) for _ in range(16))
+            iv = bytes(rng.randrange(256) for _ in range(16))
+            data = bytes(rng.randrange(256)
+                         for _ in range(16 * rng.randrange(1, 30)))
+            self.assertEqual(
+                nico_hls_proxy._aes128_cbc_decrypt_fast(key, iv, data),
+                nico_hls_proxy._aes128_cbc_decrypt_slow(key, iv, data))
+
+    def test_dispatcher_matches_slow(self):
+        key = bytes(range(16))
+        iv = bytes(range(16, 32))
+        data = os.urandom(16 * 50)
+        self.assertEqual(
+            nico_hls_proxy.aes128_cbc_decrypt(key, iv, data),
+            nico_hls_proxy._aes128_cbc_decrypt_slow(key, iv, data))
+
+
+class ConcatStreamTest(unittest.TestCase):
+    """連結配信: init + 全セグメント（復号済み）を1本の MP4 として返す"""
+
+    KEY = bytes(range(16))
+
+    def _encrypt(self, index: int, plain: bytes) -> bytes:
+        pad = 16 - (len(plain) % 16)
+        padded = plain + bytes([pad]) * pad
+        iv = index.to_bytes(16, "big")
+        return nico_hls_proxy.aes128_cbc_encrypt(self.KEY, iv, padded)
+
+    def setUp(self):
+        self.upstream = FakeUpstream()
+        self.logs = []
+        self.proxy = nico_hls_proxy.HlsProxy(log=self.logs.append, backoff=0.01)
+        self.addCleanup(self.proxy.close)
+        self.addCleanup(self.upstream.close)
+        self.init = _fake_init()
+        self.plains = [
+            _fake_segment(1000) + b"A" * 100,
+            _fake_segment(2000) + b"B" * 250,
+            _fake_segment(3000) + b"C" * 40,
+        ]
+        self.upstream.route("/video.m3u8", """#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:10
+#EXT-X-KEY:METHOD=AES-128,URI="key.bin"
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:6.0,
+010.cmfv
+#EXTINF:6.0,
+011.cmfv
+#EXTINF:6.0,
+012.cmfv
+#EXT-X-ENDLIST
+""", content_type="application/vnd.apple.mpegurl")
+        self.upstream.route("/key.bin", self.KEY)
+        self.upstream.route("/init.mp4", self.init)
+        for i, plain in enumerate(self.plains):
+            self.upstream.route(f"/01{i}.cmfv", self._encrypt(10 + i, plain),
+                                support_range=True)
+        self.local = self.proxy.register_stream(self.upstream.base + "/video.m3u8")
+        self.expected = nico_hls_proxy._patch_init_durations(
+            self.init, 18.0) + b"".join(self.plains)
+
+    def _get(self, url, range_header=None):
+        request = urllib.request.Request(url)
+        if range_header:
+            request.add_header("Range", range_header)
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, dict(response.headers), response.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def test_stream_urls_are_exposed(self):
+        self.assertTrue(self.local.video_stream_url.endswith("/stream/video.mp4"))
+        self.assertIsNone(self.local.audio_stream_url)
+
+    def test_full_body_is_init_plus_decrypted_segments(self):
+        status, _, body = self._get(self.local.video_stream_url)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, self.expected)
+        # mvhd の尺がプレイリスト合計（18秒）で埋まっている
+        mvhd_at = body.find(b"mvhd")
+        (duration,) = struct.unpack_from(">I", body, mvhd_at + 4 + 16)
+        self.assertEqual(duration, 18 * 90000)
+
+    def test_range_requests(self):
+        total = len(self.expected)
+        init_len = len(self.expected) - sum(len(p) for p in self.plains)
+        boundary = init_len + len(self.plains[0])
+        cases = [
+            ("bytes=0-99", self.expected[:100]),
+            (f"bytes={init_len + 10}-{init_len + 60}",
+             self.expected[init_len + 10:init_len + 61]),
+            # セグメント境界をまたぐ範囲
+            (f"bytes={boundary - 5}-{boundary + 14}",
+             self.expected[boundary - 5:boundary + 15]),
+            (f"bytes={total - 10}-", self.expected[total - 10:]),
+            ("bytes=-25", self.expected[total - 25:]),
+        ]
+        for header, want in cases:
+            with self.subTest(header=header):
+                status, _, body = self._get(self.local.video_stream_url, header)
+                self.assertEqual(status, 206)
+                self.assertEqual(body, want)
+        status, headers, _ = self._get(self.local.video_stream_url, "bytes=0-99")
+        self.assertEqual(status, 206)
+        self.assertEqual(headers.get("Content-Range"), f"bytes 0-99/{total}")
+        self.assertEqual(headers.get("Content-Length"), "100")
+
+    def test_range_out_of_bounds_is_416(self):
+        total = len(self.expected)
+        status, _, _ = self._get(
+            self.local.video_stream_url, f"bytes={total + 100}-")
+        self.assertEqual(status, 416)
+
+    def test_head_request(self):
+        request = urllib.request.Request(
+            self.local.video_stream_url, method="HEAD")
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get("Accept-Ranges"), "bytes")
+
+
+class ConcatStreamPlainTest(unittest.TestCase):
+    """連結配信（暗号化されていないプレイリストはそのまま連結する）"""
+
+    def setUp(self):
+        self.upstream = FakeUpstream()
+        self.logs = []
+        self.proxy = nico_hls_proxy.HlsProxy(log=self.logs.append, backoff=0.01)
+        self.addCleanup(self.proxy.close)
+        self.addCleanup(self.upstream.close)
+        self.init = _fake_init(timescale=48000)
+        self.bodies = [_fake_segment(100) + b"x" * 30,
+                       _fake_segment(200) + b"y" * 70]
+        self.upstream.route("/audio.m3u8", """#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:1
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:6.0,
+001.cmfa
+#EXTINF:6.0,
+002.cmfa
+#EXT-X-ENDLIST
+""", content_type="application/vnd.apple.mpegurl")
+        self.upstream.route("/init.mp4", self.init)
+        self.upstream.route("/001.cmfa", self.bodies[0], support_range=True)
+        self.upstream.route("/002.cmfa", self.bodies[1], support_range=True)
+        self.local = self.proxy.register_stream(
+            self.upstream.base + "/audio.m3u8")
+
+    def test_plain_concat(self):
+        expected = nico_hls_proxy._patch_init_durations(
+            self.init, 12.0) + b"".join(self.bodies)
+        with urllib.request.urlopen(
+                self.local.video_stream_url, timeout=10) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(), expected)
 
 
 class FileDumpToggleTest(unittest.TestCase):
