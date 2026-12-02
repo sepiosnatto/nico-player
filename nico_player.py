@@ -14,7 +14,7 @@ if hasattr(os, "add_dll_directory"):
     os.add_dll_directory(BASE_DIR)
 
 import mpv
-import yt_dlp
+# yt_dlp は読み込みが重いので、使う関数の中で遅延 import する（起動を速くするため）
 from PySide6.QtCore import Qt, QTimer, Signal, QObject, QUrl, QEvent, QRect, QPoint, QSize
 from PySide6.QtGui import QKeySequence, QShortcut, QDesktopServices, QCursor, QFontMetrics
 from PySide6.QtWidgets import (
@@ -23,8 +23,25 @@ from PySide6.QtWidgets import (
     QDialog, QProgressDialog, QTextBrowser, QFrame, QCheckBox, QComboBox,
     QTextEdit, QPlainTextEdit, QAbstractSpinBox,
 )
-from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
-from PySide6.QtWebEngineWidgets import QWebEngineView
+# QtWebEngine（Chromium）の読み込みは起動を大きく遅くするので、
+# ログイン画面を初めて開くときまで遅延させる（_load_webengine）。
+# クラス定義時の型注釈で名前だけは参照されるため、初期値は None で置く。
+QWebEngineProfile = None
+QWebEnginePage = None
+QWebEngineView = None
+
+
+def _load_webengine():
+    """QtWebEngine を遅延 import してモジュール変数へ差し替える"""
+    global QWebEngineProfile, QWebEnginePage, QWebEngineView
+    if QWebEngineProfile is not None:
+        return
+    from PySide6.QtWebEngineCore import QWebEngineProfile as _profile
+    from PySide6.QtWebEngineCore import QWebEnginePage as _page
+    from PySide6.QtWebEngineWidgets import QWebEngineView as _view
+    QWebEngineProfile = _profile
+    QWebEnginePage = _page
+    QWebEngineView = _view
 
 import nico_api
 import nico_hls_proxy
@@ -598,6 +615,7 @@ class LoginDialog(QDialog):
 
     def __init__(self, profile: QWebEngineProfile, captured_cookies: dict, parent=None):
         super().__init__(parent)
+        _load_webengine()
         self.setWindowTitle("ニコニコ動画 ログイン（完了したら閉じてください）")
         self.resize(900, 700)
         self.captured_cookies = captured_cookies
@@ -1022,15 +1040,11 @@ class NicoPlayerWindow(QMainWindow):
         self.current_comments = []
 
         # WebEngine 永続プロファイル & Cookie キャプチャ
-        self.web_profile = QWebEngineProfile("nico_profile", self)
-        self.web_profile.setPersistentStoragePath(nico_api.PROFILE_DIR)
-        self.web_profile.setPersistentCookiesPolicy(QWebEngineProfile.ForcePersistentCookies)
+        # プロファイルの生成は初回ログイン時まで遅らせる（WebEngine の
+        # 読み込みが重く、起動を遅くするため。_ensure_web_profile 参照）
+        self.web_profile = None
         self.captured_cookies = {}
         self._login_dlg = None
-
-        store = self.web_profile.cookieStore()
-        store.cookieAdded.connect(self._on_cookie_added)
-        store.loadAllCookies()
 
         # --- UI 構築 ---
         # 左右2ペイン構成:
@@ -1843,11 +1857,32 @@ class NicoPlayerWindow(QMainWindow):
         nico_api.save_config(self.config)
         self.apply_theme(theme)
 
+    def _ensure_web_profile(self):
+        """WebEngine の永続プロファイルを遅延生成する（初回ログイン時）
+
+        WebEngine（Chromium）の読み込みとプロファイル生成は重いので、
+        ログイン画面を初めて開くときまで行わない。Cookie キャプチャの
+        開始（cookieAdded の接続と既存 Cookie の読み込み）もここで行う。
+        """
+        if self.web_profile is not None:
+            return self.web_profile
+        _load_webengine()
+        profile = QWebEngineProfile("nico_profile", self)
+        profile.setPersistentStoragePath(nico_api.PROFILE_DIR)
+        profile.setPersistentCookiesPolicy(
+            QWebEngineProfile.ForcePersistentCookies)
+        store = profile.cookieStore()
+        store.cookieAdded.connect(self._on_cookie_added)
+        store.loadAllCookies()
+        self.web_profile = profile
+        return profile
+
     def open_login_dialog(self):
         # exec() のネストイベントループと WebEngine の破棄が競合してアプリが落ちるため、
         # ダイアログは1つだけ作って使い回し、閉じるときは破棄せず隠すだけにする
         if self._login_dlg is None:
-            self._login_dlg = LoginDialog(self.web_profile, self.captured_cookies, self)
+            self._login_dlg = LoginDialog(
+                self._ensure_web_profile(), self.captured_cookies, self)
             self._login_dlg.cookies_updated.connect(self.refresh_login_status)
         self._login_dlg._closing_done = False
         self._login_dlg._saw_login_page = False
@@ -3183,6 +3218,7 @@ class NicoPlayerWindow(QMainWindow):
                 opts["ffmpeg_location"] = ffmpeg_path
                 if os.path.exists(nico_api.COOKIES_TXT_PATH):
                     opts["cookiefile"] = nico_api.COOKIES_TXT_PATH
+                import yt_dlp
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     ydl.download([url])
                 self.signals.download_done.emit(nico_api.DOWNLOAD_DIR)
@@ -3371,6 +3407,7 @@ class NicoPlayerWindow(QMainWindow):
                 opts["ffmpeg_location"] = ffmpeg_path
                 if os.path.exists(nico_api.COOKIES_TXT_PATH):
                     opts["cookiefile"] = nico_api.COOKIES_TXT_PATH
+                import yt_dlp
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(url, download=True)
                 local_path = self._cached_file_from_info(info, cache_dir, vid)
@@ -3450,6 +3487,8 @@ class NicoPlayerWindow(QMainWindow):
             self.duration_sec = float(detail.get("duration") or 0.0)
             self.current_pos = None
 
+        # ローカルファイル再生では連結シークは使わない
+        self._concat_urls = None
         # ローカルファイルなのでフリーズ監視・自動復帰は止める
         self._retry_count = 0
         self._avsync_retry_count = 0
@@ -4017,10 +4056,17 @@ class NicoPlayerWindow(QMainWindow):
         if not urls:
             return False
         video_url, audio_url = urls
-        try:
-            current = self.player.filename or ""
-        except Exception:
-            current = ""
+        # 現在の URL は path プロパティで取る（filename は末尾の
+        # ファイル名だけを返すので、URL とは一致しない）
+        current = ""
+        for prop in ("path", "stream-open-filename"):
+            try:
+                value = self.player[prop]
+            except Exception:
+                value = None
+            if value:
+                current = str(value)
+                break
         if not current.startswith(video_url.split("?")[0]):
             return False
         try:
