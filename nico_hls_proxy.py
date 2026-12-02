@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import re
 import secrets
 import socket
@@ -246,6 +247,15 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 64
+
+    def handle_error(self, request, client_address):
+        # クライアント（mpv 等）が接続を強制終了したときの traceback は
+        # 動作に影響しないので、コンソールを汚さないよう握りつぶす
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError,
+                            ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class _ProxyHandler(BaseHTTPRequestHandler):
@@ -1861,9 +1871,13 @@ class HlsProxy:
                      head: bool = False):
         """init + 全セグメント（復号済み）を1本の MP4 として返す
 
-        HLS のデマルチプレクサを経由させないための配信形式。先頭から
-        順に読む要求にはそのまま流し、``Range`` 要求には全体サイズを
-        確定させたうえで 206 で応える（mpv のシーク用）。
+        HLS のデマルチプレクサを経由させないための配信形式。基本は
+        先頭から順に流す 200 応答で、非 seekable なストリームとして
+        扱わせる。206 + ``Accept-Ranges`` で seekable に見せると、
+        mpv/FFmpeg の MP4 デマルチプレクサが再生開始前に全フラグメント
+        の moof を走査してインデックスを構築し始めてしまい、長い動画
+        では再生が始まらなくなる（実測: 233 セグメントで数分以上）。
+        明示的な途中範囲の ``Range`` 要求にだけ 206 で応える。
         """
         if not self._ensure_catalog(stream, track):
             handler._send_text(502, "hls-proxy: catalog unavailable")
@@ -1881,6 +1895,18 @@ class HlsProxy:
         parsed = _parse_range_header(range_header) if range_header else None
         if range_header and parsed is None:
             range_header = None  # 解釈できない Range は無視して全体を返す
+        if parsed is not None:
+            start, end = parsed
+            if start == 0 and end is None:
+                # 先頭からの open-ended な Range（プレイヤーの初回オープン）
+                # は通常の GET として流す。206 で応えると seekable と判断
+                # され、全フラグメント走査が始まってしまうため
+                range_header = None
+                parsed = None
+            elif start is None and not reader.sizes_complete():
+                # 末尾からの指定は、全体サイズが確定済みのときだけ受ける
+                range_header = None
+                parsed = None
         try:
             if range_header:
                 total = reader.total_size()
@@ -1910,7 +1936,6 @@ class HlsProxy:
                 return
             handler.send_response(200)
             handler.send_header("Content-Type", content_type)
-            handler.send_header("Accept-Ranges", "bytes")
             handler.send_header("Cache-Control", "no-store")
             if head:
                 known_total = reader.known_total_size()

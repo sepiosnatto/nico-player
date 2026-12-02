@@ -1065,7 +1065,19 @@ class ConcatStreamTest(unittest.TestCase):
             self.local.video_stream_url, method="HEAD")
         with urllib.request.urlopen(request, timeout=10) as response:
             self.assertEqual(response.status, 200)
-            self.assertEqual(response.headers.get("Accept-Ranges"), "bytes")
+            # 非 seekable として扱わせるため Accept-Ranges は付けない
+            self.assertIsNone(response.headers.get("Accept-Ranges"))
+
+    def test_open_ended_range_from_zero_streams_as_200(self):
+        # プレイヤーの初回オープン（Range: bytes=0-）に 206 で応えると
+        # seekable と判断されて全フラグメントの走査が始まってしまう。
+        # 200 のストリーミングとして全体を流すこと
+        status, headers, body = self._get(
+            self.local.video_stream_url, "bytes=0-")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, self.expected)
+        self.assertIsNone(headers.get("Accept-Ranges"))
+        self.assertIsNone(headers.get("Content-Range"))
 
 
 class ConcatStreamPlainTest(unittest.TestCase):
