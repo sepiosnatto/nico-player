@@ -511,6 +511,92 @@ class PlaylistDiagTest(unittest.TestCase):
         self.assertIn("end=6.0s", lines[1])
 
 
+class SegmentDiagTest(unittest.TestCase):
+    """セグメント単位の診断（到達フロンティア・構造タグの位置・トラック分離）"""
+
+    def setUp(self):
+        self.upstream = FakeUpstream()
+        self.logs = []
+        self.proxy = nico_hls_proxy.HlsProxy(log=self.logs.append, backoff=0.01)
+        self.addCleanup(self.proxy.close)
+        self.addCleanup(self.upstream.close)
+        self.upstream.route("/video.m3u8", """#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:1
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:6.0,
+001.cmfv
+#EXT-X-DISCONTINUITY
+#EXTINF:6.0,
+002.cmfv
+#EXT-X-ENDLIST
+""", content_type="application/vnd.apple.mpegurl")
+        self.upstream.route("/audio.m3u8", _AUDIO_18S,
+                            content_type="application/vnd.apple.mpegurl")
+        self.upstream.route("/init.mp4", b"INIT")
+        self.upstream.route("/001.cmfv", b"V1")
+        self.upstream.route("/002.cmfv", b"V2")
+
+    def _get(self, url):
+        return urllib.request.urlopen(url, timeout=10)
+
+    def _video_refs(self, local):
+        with self._get(local.video_url) as response:
+            body = response.read().decode("utf-8")
+        return re.findall(r"/s/" + local.token + r"/r/([0-9a-f-]+)", body)
+
+    def test_segment_frontier_is_logged_once_per_new_max(self):
+        local = self.proxy.register_stream(self.upstream.base + "/video.m3u8")
+        refs = self._video_refs(local)  # [init, 001.cmfv, 002.cmfv]
+        base = f"http://127.0.0.1:{self.proxy.port}"
+        seg_url = base + "/s/" + local.token + "/r/" + refs[1]
+        with self._get(seg_url) as response:
+            self.assertEqual(response.read(), b"V1")
+        with self._get(seg_url) as response:  # 同じセグメントの再取得では増えない
+            response.read()
+        seg_lines = [l for l in self.logs if "[hls-proxy:seg]" in l]
+        self.assertEqual(len(seg_lines), 1)
+        self.assertIn("track=video", seg_lines[0])
+        self.assertIn("seg#1", seg_lines[0])  # MEDIA-SEQUENCE=1 起点
+        self.assertIn("end=6.0s", seg_lines[0])
+        self.assertIn("001.cmfv", seg_lines[0])
+
+        with self._get(base + "/s/" + local.token + "/r/" + refs[2]) as response:
+            self.assertEqual(response.read(), b"V2")
+        seg_lines = [l for l in self.logs if "[hls-proxy:seg]" in l]
+        self.assertEqual(len(seg_lines), 2)
+        self.assertIn("seg#2", seg_lines[1])
+
+    def test_playlist_events_show_tag_positions(self):
+        local = self.proxy.register_stream(self.upstream.base + "/video.m3u8")
+        with self._get(local.video_url) as response:
+            response.read()
+        lines = [l for l in self.logs if "[hls-proxy:playlist]" in l]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("events=", lines[0])
+        self.assertIn("map@1", lines[0])
+        # DISCONTINUITY は2番目のセグメントの手前にある
+        self.assertIn("discontinuity@2", lines[0])
+
+    def test_last_requested_is_tracked_per_track(self):
+        local = self.proxy.register_stream(
+            self.upstream.base + "/video.m3u8",
+            self.upstream.base + "/audio.m3u8",
+        )
+        refs = self._video_refs(local)
+        base = f"http://127.0.0.1:{self.proxy.port}"
+        with self._get(base + "/s/" + local.token + "/r/" + refs[1]) as response:
+            response.read()
+        # 映像セグメントだけ要求した状態で音声プレイリストを取っても、
+        # 音声の行に映像の last_requested は混ざらない
+        with self._get(local.audio_url) as response:
+            response.read()
+        audio_lines = [l for l in self.logs
+                       if "[hls-proxy:playlist]" in l and "track=audio" in l]
+        self.assertEqual(len(audio_lines), 1)
+        self.assertNotIn("last_requested", audio_lines[0])
+        self.assertNotIn("cmfv", audio_lines[0])
+
+
 # ---------------------------------------------------------------------------
 # nico_player への組み込み
 # ---------------------------------------------------------------------------
