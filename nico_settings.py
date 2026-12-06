@@ -9,11 +9,13 @@ mpv や WebEngine 抜きでテストできるようにするため。
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QGroupBox, QHBoxLayout, QLabel, QPushButton,
-    QSlider, QSpinBox, QVBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGroupBox,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QPushButton, QScrollArea,
+    QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
 import nico_api
+import nico_ng
 import nico_vo
 
 
@@ -35,7 +37,27 @@ class SettingsDialog(QDialog):
         self.setMinimumWidth(440)
         self.setModal(False)
 
-        root = QVBoxLayout(self)
+        # 項目が増えても画面からはみ出さないよう、中身をスクロールできる箱に入れる。
+        # （小さい画面でも「閉じる」に届く）
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        self.scroll.setWidget(content)
+        outer.addWidget(self.scroll)
+        try:
+            screen = self.screen() or QApplication.primaryScreen()
+            if screen is not None:
+                self.scroll.setMaximumHeight(
+                    max(420, screen.availableGeometry().height() - 120))
+        except Exception:
+            pass
+
+        root = QVBoxLayout(content)
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
 
@@ -110,6 +132,88 @@ class SettingsDialog(QDialog):
         row3.addWidget(self.scale_lbl)
         s_lay.addLayout(row3)
         root.addWidget(size_box)
+
+        # --- 4. コメント NG（共有 NG + 自分の NG）---
+        # 公式のコメント非表示レベル（score のしきい値）と、自分の NG を
+        # 1 つの欄にまとめる。どの操作もすぐコメント欄・弾幕に反映される。
+        ng_box = QGroupBox("コメント NG")
+        ng_lay = QVBoxLayout(ng_box)
+        ng_lay.setSpacing(6)
+
+        level_row = QHBoxLayout()
+        level_row.addWidget(QLabel("共有 NG（コメントスコア）:"))
+        level_row.addStretch(1)
+        self.ng_level_combo = QComboBox()
+        for value, label, threshold in nico_ng.SHARED_NG_LEVELS:
+            text = label if threshold is None else f"{label}（{threshold:,} 以下）"
+            self.ng_level_combo.addItem(text, value)
+        self.ng_level_combo.setToolTip(
+            "ニコニコ動画のコメントスコア（score）による非表示レベルです。\n"
+            "オフ: スコアで隠しません\n"
+            "弱: -10000 以下のコメントを非表示\n"
+            "中: -4800 以下を非表示（既定）\n"
+            "強: -1000 以下を非表示\n"
+            "設定するとコメント欄と弾幕の両方にすぐ反映されます。"
+        )
+        self.ng_level_combo.currentIndexChanged.connect(self._on_ng_level_changed)
+        level_row.addWidget(self.ng_level_combo)
+        ng_lay.addLayout(level_row)
+
+        ng_note = QLabel(
+            "右パネルのコメント一覧で行を右クリックすると、その本文をそのまま "
+            "「NG ワード」に、その投稿者を「NG ユーザーID」に追加できます。")
+        ng_note.setWordWrap(True)
+        ng_note.setStyleSheet("color: #888888; font-size: 11px;")
+        ng_lay.addWidget(ng_note)
+
+        ng_lay.addWidget(QLabel("NG ワード（本文に含まれていたら隠す）:"))
+        self.ng_word_list = QListWidget()
+        self.ng_word_list.setFixedHeight(84)
+        self.ng_word_list.setToolTip(
+            "NG ワードの一覧。大文字小文字・全角半角の違いは無視します。\n"
+            "/キーワード/ のように / で囲むと正規表現として使えます。")
+        ng_lay.addWidget(self.ng_word_list)
+
+        word_row = QHBoxLayout()
+        self.ng_word_input = QLineEdit()
+        self.ng_word_input.setPlaceholderText("NG ワードを入力（例: 荒らし /事前/）")
+        self.ng_word_input.returnPressed.connect(self._on_ng_word_added)
+        self.ng_word_add_btn = QPushButton("追加")
+        self.ng_word_add_btn.setFixedWidth(56)
+        self.ng_word_add_btn.clicked.connect(self._on_ng_word_added)
+        self.ng_word_del_btn = QPushButton("削除")
+        self.ng_word_del_btn.setFixedWidth(56)
+        self.ng_word_del_btn.setToolTip("一覧で選んだ NG ワードを外します")
+        self.ng_word_del_btn.clicked.connect(self._on_ng_word_removed)
+        word_row.addWidget(self.ng_word_input, 1)
+        word_row.addWidget(self.ng_word_add_btn)
+        word_row.addWidget(self.ng_word_del_btn)
+        ng_lay.addLayout(word_row)
+
+        ng_lay.addWidget(QLabel("NG ユーザーID（投稿者のIDで隠す）:"))
+        self.ng_user_list = QListWidget()
+        self.ng_user_list.setFixedHeight(84)
+        self.ng_user_list.setToolTip(
+            "NG ユーザーIDの一覧。コメント一覧の右クリック「この投稿者を NG に追加」\n"
+            "や、ここに直接 ID を入力して追加できます。")
+        ng_lay.addWidget(self.ng_user_list)
+
+        user_row = QHBoxLayout()
+        self.ng_user_input = QLineEdit()
+        self.ng_user_input.setPlaceholderText("ユーザーIDを入力（例: 12345）")
+        self.ng_user_input.returnPressed.connect(self._on_ng_user_added)
+        self.ng_user_add_btn = QPushButton("追加")
+        self.ng_user_add_btn.setFixedWidth(56)
+        self.ng_user_add_btn.clicked.connect(self._on_ng_user_added)
+        self.ng_user_del_btn = QPushButton("削除")
+        self.ng_user_del_btn.setFixedWidth(56)
+        self.ng_user_del_btn.setToolTip("一覧で選んだ NG ユーザーIDを外します")
+        self.ng_user_del_btn.clicked.connect(self._on_ng_user_removed)
+        user_row.addWidget(self.ng_user_input, 1)
+        user_row.addWidget(self.ng_user_add_btn)
+        user_row.addWidget(self.ng_user_del_btn)
+        ng_lay.addLayout(user_row)
+        root.addWidget(ng_box)
 
         # --- 4. テーマ ---
         theme_box = QGroupBox("テーマ")
@@ -282,6 +386,18 @@ class SettingsDialog(QDialog):
         root.addLayout(close_row)
 
         self.sync_from_host()
+        # 中身がなるべく収まる高さで開く（画面に収まらない分はスクロール）
+        try:
+            root.activate()
+            want_w = max(460, content.sizeHint().width())
+            want_h = max(480, content.sizeHint().height())
+            screen = self.screen() or QApplication.primaryScreen()
+            limit = 800
+            if screen is not None:
+                limit = max(420, screen.availableGeometry().height() - 120)
+            self.resize(want_w, min(want_h, limit))
+        except Exception:
+            pass
         # 更新確認の進み具合は、この窓が直接受け取る（mpv 無しのテストでも動く）
         updater = getattr(host, "updater", None)
         if updater is not None:
@@ -305,6 +421,8 @@ class SettingsDialog(QDialog):
         self.ontop_chk.blockSignals(True)
         self.ontop_chk.setChecked(bool(getattr(self.host, "_on_top", False)))
         self.ontop_chk.blockSignals(False)
+        # コメント NG（共有 NG レベル・NG ワード・NG ユーザーID）
+        self.refresh_ng_lists()
         # 直近の再生のデコーダ情報（再生していなければ「未再生」）
         try:
             detail = ""
@@ -470,6 +588,93 @@ class SettingsDialog(QDialog):
     # --- 操作 ---
     def _on_font_changed(self, value: int):
         self.host.set_comment_font_size(value)
+
+    # --- コメント NG ---
+    def refresh_ng_lists(self):
+        """NG レベル・NG ワード・NG ユーザーIDの一覧を本体の設定から入れ直す"""
+        settings = None
+        getter = getattr(self.host, "ng_settings", None)
+        try:
+            if callable(getter):
+                settings = getter()
+            else:
+                settings = nico_ng.ng_settings_from_config(
+                    getattr(self.host, "config", {}))
+        except Exception:
+            settings = nico_ng.ng_settings_from_config({})
+        if not isinstance(settings, dict):
+            settings = nico_ng.ng_settings_from_config({})
+
+        try:
+            index = self.ng_level_combo.findData(settings.get("level"))
+            if index >= 0:
+                self.ng_level_combo.blockSignals(True)
+                self.ng_level_combo.setCurrentIndex(index)
+                self.ng_level_combo.blockSignals(False)
+        except Exception:
+            pass
+
+        for widget, items in ((self.ng_word_list, settings.get("words") or []),
+                              (self.ng_user_list, settings.get("user_ids") or [])):
+            try:
+                widget.clear()
+                for item in items:
+                    widget.addItem(str(item))
+            except Exception:
+                pass
+
+    def _on_ng_level_changed(self, index: int):
+        """共有 NG レベルのコンボが変わったら、本体に即時反映してもらう"""
+        try:
+            level = self.ng_level_combo.itemData(index)
+        except Exception:
+            return
+        setter = getattr(self.host, "set_shared_ng_level", None)
+        if level and callable(setter):
+            setter(level)
+
+    def _selected_text(self, widget) -> str:
+        try:
+            item = widget.currentItem()
+            return item.text() if item is not None else ""
+        except Exception:
+            return ""
+
+    def _on_ng_word_added(self):
+        word = self.ng_word_input.text().strip()
+        if not word:
+            return
+        adder = getattr(self.host, "add_ng_word", None)
+        if callable(adder) and adder(word):
+            self.ng_word_input.clear()
+        self.refresh_ng_lists()
+
+    def _on_ng_word_removed(self):
+        word = self._selected_text(self.ng_word_list)
+        if not word:
+            return
+        remover = getattr(self.host, "remove_ng_word", None)
+        if callable(remover):
+            remover(word)
+        self.refresh_ng_lists()
+
+    def _on_ng_user_added(self):
+        user_id = self.ng_user_input.text().strip()
+        if not user_id:
+            return
+        adder = getattr(self.host, "add_ng_user", None)
+        if callable(adder) and adder(user_id):
+            self.ng_user_input.clear()
+        self.refresh_ng_lists()
+
+    def _on_ng_user_removed(self):
+        user_id = self._selected_text(self.ng_user_list)
+        if not user_id:
+            return
+        remover = getattr(self.host, "remove_ng_user", None)
+        if callable(remover):
+            remover(user_id)
+        self.refresh_ng_lists()
 
     def _on_scale_changed(self, value: int):
         pct = int(value) * 10

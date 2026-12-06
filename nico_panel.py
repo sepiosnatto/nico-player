@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QLineEdit, QComboBox, QLabel,
     QSlider,
     QTextBrowser, QMainWindow, QScrollArea, QLayout, QSizePolicy,
-    QAbstractItemView, QStackedWidget, QToolTip
+    QAbstractItemView, QStackedWidget, QToolTip, QMenu, QInputDialog
 )
 from nico_update_check import UpdateNotice
 import nico_api
@@ -351,12 +351,24 @@ class CommentListWidget(QListWidget):
     # 出す側に倒したいので、小さめに見積もる）
     ITEM_PADDING = 8
 
+    # 行に持たせるデータ（UserRole はクリックでの移動位置に使っている）
+    ROLE_SEC = Qt.UserRole
+    ROLE_BODY = Qt.UserRole + 1
+    ROLE_USER_ID = Qt.UserRole + 2
+
+    # 右クリックメニューからの NG 追加（パネル本体が本体へ取り次ぐ）
+    ng_word_requested = Signal(str)
+    ng_user_requested = Signal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMouseTracking(True)
         # 再生中はコメント一覧が自動スクロールする。別の行にツールチップが
         # 残らないよう、スクロールしたら閉じる（次のホバーで再判定）。
         self.verticalScrollBar().valueChanged.connect(lambda _v: self.hide_tooltip())
+        # 行を右クリック →「このワードを NG に追加」「この投稿者を NG に追加」
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._on_context_menu)
 
     # ----------------------------------------------------------- 判定
     def _item_font(self, item: QListWidgetItem):
@@ -439,6 +451,48 @@ class CommentListWidget(QListWidget):
         # ツールチップは古い判定のままなので閉じる（次のホバーで再判定）。
         self.hide_tooltip()
         super().resizeEvent(event)
+
+    # --------------------------------------------------- NG（右クリック）
+    def comment_at(self, pos):
+        """その位置の行の (本文, 投稿者ID)。行が無ければ ("", "")"""
+        item = self.itemAt(pos)
+        if item is None:
+            return "", ""
+        body = item.data(self.ROLE_BODY) or ""
+        user_id = item.data(self.ROLE_USER_ID) or ""
+        return str(body), str(user_id)
+
+    def _on_context_menu(self, pos):
+        body, user_id = self.comment_at(pos)
+        if not body and not user_id:
+            return
+        self.hide_tooltip()
+        menu = QMenu(self)
+        word_action = menu.addAction("このワードを NG に追加…")
+        if user_id:
+            user_action = menu.addAction(f"この投稿者（{user_id}）を NG に追加")
+        else:
+            user_action = menu.addAction("この投稿者を NG に追加")
+        user_action.setEnabled(bool(user_id))
+        chosen = menu.exec(self.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen is word_action:
+            self._ask_ng_word(body)
+        elif chosen is user_action and user_id:
+            self.ng_user_requested.emit(user_id)
+
+    def _ask_ng_word(self, body: str):
+        """本文を初期値にした入力欄を出し、決まったワードを NG に追加する"""
+        text, ok = QInputDialog.getText(
+            self, "NGワードに追加",
+            "NG にするワード（本文の一部でかまいません）:",
+            QLineEdit.Normal, body)
+        if not ok:
+            return
+        word = (text or "").strip()
+        if word:
+            self.ng_word_requested.emit(word)
 
 
 class FlowLayout(QLayout):
@@ -616,6 +670,9 @@ class SidePanelWidget(QWidget):
     maximize_toggled = Signal()
     # 音量（0〜100）。メイン窓側で mpv の音量に反映する
     volume_changed = Signal(int)
+    # コメント一覧の右クリックから「NG に追加」されたとき（本体側で設定に保存する）
+    ng_word_requested = Signal(str)
+    ng_user_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -645,6 +702,8 @@ class SidePanelWidget(QWidget):
 
         self.comment_times = []
         self.last_highlighted_row = -1
+        # NG で隠している件数（コメント欄の見出しに出す）
+        self._hidden_count = 0
         self.thumb_cache = {}
         # 投稿者アイコンの小さなキャッシュ（URL → QPixmap）
         self.owner_icon_cache = {}
@@ -992,6 +1051,9 @@ class SidePanelWidget(QWidget):
 
         self.comment_list = CommentListWidget()
         self.comment_list.itemClicked.connect(self._on_comment_clicked)
+        # 右クリックの「NG に追加」はパネルの外（本体）へそのまま取り次ぐ
+        self.comment_list.ng_word_requested.connect(self.ng_word_requested)
+        self.comment_list.ng_user_requested.connect(self.ng_user_requested)
         c_lay.addWidget(self.comment_list, 1)
         self.sub_stack.addWidget(cmt_page)
 
@@ -1138,19 +1200,51 @@ class SidePanelWidget(QWidget):
         font.setPointSize(self.comment_font_size)
         return font
 
-    def set_comments(self, comments: list):
+    def set_comments(self, comments: list, hidden_count: int = 0):
+        """コメント一覧を入れ替える
+
+        comments は NG フィルタを通した後の一覧。hidden_count は NG で隠した
+        件数で、0 より大きいときだけ「NG で n 件非表示」を添える。
+        """
         self.comment_list.clear()
         self.comment_times = [c["vposMs"] / 1000.0 for c in comments]
         self.last_highlighted_row = -1
-        self.comment_count_lbl.setText(f"コメント: {len(comments):,}件（クリックで移動）")
+        self.comment_count_lbl.setText(
+            self._comment_count_text(len(comments), hidden_count))
+        try:
+            self._hidden_count = max(0, int(hidden_count or 0))
+        except (TypeError, ValueError):
+            self._hidden_count = 0
+        self.comment_count_lbl.setToolTip(
+            "コメント: {:,}件（NG で {:,}件非表示）\nクリックした行の時間へ移動します"
+            .format(len(comments), self._hidden_count))
         font = self._comment_item_font()
         for c in comments:
             sec = c["vposMs"] // 1000
             mm, ss = divmod(sec, 60)
-            item = QListWidgetItem(f"[{mm:02d}:{ss:02d}] {c['body']}")
-            item.setData(Qt.UserRole, c["vposMs"] / 1000.0)
+            body = c.get("body", "")
+            item = QListWidgetItem(f"[{mm:02d}:{ss:02d}] {body}")
+            item.setData(CommentListWidget.ROLE_SEC, c["vposMs"] / 1000.0)
+            item.setData(CommentListWidget.ROLE_BODY, body)
+            item.setData(CommentListWidget.ROLE_USER_ID,
+                         str(c.get("userId") or ""))
             item.setFont(font)
             self.comment_list.addItem(item)
+
+    @staticmethod
+    def _comment_count_text(visible: int, hidden: int = 0) -> str:
+        """コメント欄の見出し。NG で隠した件数があるときだけ添える
+
+        パネルの幅が狭いので、NG があるときは「クリックで移動」の案内を
+        省いて件数を優先する（読み切れないと意味が伝わらないため）。
+        """
+        try:
+            hidden = int(hidden or 0)
+        except (TypeError, ValueError):
+            hidden = 0
+        if hidden > 0:
+            return f"コメント: {visible:,}件・NG {hidden:,}件非表示"
+        return f"コメント: {visible:,}件（クリックで移動）"
 
     def highlight_comment_at(self, sec: float):
         """今流れたコメントが一番下になるようにスクロール追従させる"""
@@ -1568,12 +1662,20 @@ class SidePanelWidget(QWidget):
         idx = bisect.bisect_right(self.comment_times, sec)
         self.comment_times.insert(idx, sec)
         mm, ss = divmod(vpos // 1000, 60)
-        item = QListWidgetItem(f"[{mm:02d}:{ss:02d}] {comment.get('body', '')}")
-        item.setData(Qt.UserRole, sec)
+        body = comment.get("body", "")
+        item = QListWidgetItem(f"[{mm:02d}:{ss:02d}] {body}")
+        item.setData(CommentListWidget.ROLE_SEC, sec)
+        item.setData(CommentListWidget.ROLE_BODY, body)
+        item.setData(CommentListWidget.ROLE_USER_ID,
+                     str(comment.get("userId") or ""))
         item.setFont(self._comment_item_font())
         self.comment_list.insertItem(idx, item)
+        hidden = getattr(self, "_hidden_count", 0)
         self.comment_count_lbl.setText(
-            f"コメント: {len(self.comment_times):,}件（クリックで移動）")
+            self._comment_count_text(len(self.comment_times), hidden))
+        self.comment_count_lbl.setToolTip(
+            "コメント: {:,}件（NG で {:,}件非表示）\nクリックした行の時間へ移動します"
+            .format(len(self.comment_times), hidden))
         self.last_highlighted_row = -1
 
     def _on_error(self, msg: str):

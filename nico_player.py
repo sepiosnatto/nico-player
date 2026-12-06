@@ -21,7 +21,8 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLineEdit, QPushButton, QSlider, QLabel, QSplitter, QMessageBox,
     QDialog, QProgressDialog, QTextBrowser, QFrame, QCheckBox, QComboBox,
-    QTextEdit, QPlainTextEdit, QAbstractSpinBox,
+    QTextEdit, QPlainTextEdit, QAbstractSpinBox, QAbstractSlider,
+    QAbstractItemView,
 )
 # QtWebEngine（Chromium）の読み込みは起動を大きく遅くするので、
 # ログイン画面を初めて開くときまで遅延させる（_load_webengine）。
@@ -50,6 +51,7 @@ import nico_updater
 import nico_vo
 import nico_icons
 import nico_titlebar
+import nico_ng
 from nico_panel import (SidePanelWidget, DetachedPanelWindow,
                         APP_TITLE, APP_TITLE_LEFT, APP_TITLE_RIGHT,
                         window_title_for)
@@ -227,6 +229,87 @@ def space_should_toggle_playback(*, focus_widget=None, target_widget=None,
             if window is not None and window not in allowed_windows:
                 return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# 再生速度とキーボード操作（スペース以外のショートカット）
+# ---------------------------------------------------------------------------
+
+# 下操作バーの再生速度コンボに出す値（mpv の speed プロパティにそのまま入れる）
+PLAYBACK_SPEEDS = ((0.5, "0.5x"), (0.75, "0.75x"), (1.0, "1.0x"),
+                   (1.25, "1.25x"), (1.5, "1.5x"), (2.0, "2.0x"))
+DEFAULT_PLAYBACK_SPEED = 1.0
+# ← / → で動かす秒数、↑ / ↓ で変える音量の段（スライダーと同じ 0〜100）
+PLAYBACK_SEEK_STEP = 10.0
+PLAYBACK_VOLUME_STEP = 5
+
+# 再生操作として扱うキー（key → 動作の名前）
+PLAYBACK_KEYS = {
+    Qt.Key_Left: "seek_back",
+    Qt.Key_Right: "seek_forward",
+    Qt.Key_Up: "volume_up",
+    Qt.Key_Down: "volume_down",
+    Qt.Key_F: "fullscreen",
+}
+
+
+def normalize_playback_speed(value) -> float:
+    """保存値・設定の値を、コンボにある速度（1.0 など）のどれかに寄せる"""
+    try:
+        speed = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_PLAYBACK_SPEED
+    for candidate, _label in PLAYBACK_SPEEDS:
+        if abs(speed - candidate) < 0.001:
+            return candidate
+    return DEFAULT_PLAYBACK_SPEED
+
+
+def _is_native_arrow_widget(widget) -> bool:
+    """↑ / ↓ / ← / → を自分で使うウィジェットか（スライダー・一覧など）
+
+    音量・シークのスライダーや、コメント・動画の一覧（リスト）に
+    フォーカスがあるときは、矢印キーでの移動をそのまま任せる
+    （再生の 10 秒送りや音量変更と取り合いにならないように）。
+    """
+    if not isinstance(widget, QWidget):
+        return False
+    if isinstance(widget, (QAbstractSlider, QAbstractItemView)):
+        return True
+    return is_text_input_widget(widget)
+
+
+def playback_key_action(*, key, modifiers=Qt.NoModifier, focus_widget=None,
+                        target_widget=None, active_modal=None,
+                        active_popup=None, allowed_windows=()):
+    """キーを再生操作として扱うならその動作名を、扱わないなら None を返す
+
+    戻り値は ``"seek_back"`` / ``"seek_forward"`` / ``"volume_up"`` /
+    ``"volume_down"`` / ``"fullscreen"`` のどれか。
+
+    * 文字入力中・ダイアログ表示中・別ウィンドウのキーは対象外
+      （スペースキーと同じ判定を使う）
+    * スライダーにフォーカスがある矢印キーは、スライダー自身の微調整に任せる
+    * Ctrl / Shift / Alt / Meta が付いているキーは横取りしない
+    """
+    action = PLAYBACK_KEYS.get(key)
+    if action is None:
+        return None
+    try:
+        if modifiers & (Qt.ShiftModifier | Qt.ControlModifier
+                        | Qt.AltModifier | Qt.MetaModifier):
+            return None
+    except Exception:
+        return None
+    if not space_should_toggle_playback(
+            focus_widget=focus_widget, target_widget=target_widget,
+            active_modal=active_modal, active_popup=active_popup,
+            allowed_windows=allowed_windows):
+        return None
+    if action in ("seek_back", "seek_forward", "volume_up", "volume_down"):
+        if _is_native_arrow_widget(focus_widget) or _is_native_arrow_widget(target_widget):
+            return None
+    return action
 
 
 def _ffmpeg_bin_cache_dir():
@@ -1010,6 +1093,12 @@ class NicoPlayerWindow(QMainWindow):
         except (TypeError, ValueError):
             self.comment_font_size = 13
         self.comment_font_size = max(10, min(24, self.comment_font_size))
+        # コメント NG（共有 NG レベル + 自分の NGワード / NGユーザーID）。
+        # 既定値（中・空のリスト）は設定ファイルにも明示しておく
+        self._ensure_ng_config()
+        # 再生速度（設定に保存した値を次に起動したときも使う）
+        self.playback_speed = normalize_playback_speed(
+            self.config.get("playback_speed", DEFAULT_PLAYBACK_SPEED))
         # アイコンの線色は今のテーマに合わせる（apply_theme で更新される）
         self._icon_theme = "dark" if self.config.get("theme") == "dark" else "light"
         self.ass_path = os.path.join(BASE_DIR, "_danmaku_temp.ass")
@@ -1189,6 +1278,19 @@ class NicoPlayerWindow(QMainWindow):
         self.repeat_btn.setToolTip("リピート再生（オン / オフ）")
         self.repeat_btn.toggled.connect(self.toggle_repeat)
 
+        # 再生速度: 狭いので文字のコンボにまとめる（0.5x〜2.0x）。
+        # mpv の speed プロパティへそのまま入れる
+        self.speed_combo = QComboBox()
+        for _value, _label in PLAYBACK_SPEEDS:
+            self.speed_combo.addItem(_label, _value)
+        self.speed_combo.setFixedWidth(68)
+        self.speed_combo.setFixedHeight(28)
+        self.speed_combo.setToolTip(
+            "再生速度（0.5x〜2.0x）。選んだ速度は次に起動したときも使います")
+        _speed_idx = self.speed_combo.findData(self.playback_speed)
+        self.speed_combo.setCurrentIndex(_speed_idx if _speed_idx >= 0 else 2)
+        self.speed_combo.currentIndexChanged.connect(self._on_speed_combo_changed)
+
         self.seek_slider = QSlider(Qt.Horizontal)
         self.seek_slider.setRange(0, 1000)
         # ウィンドウを狭くしてもシークバーが潰れないように下限を設ける
@@ -1223,6 +1325,7 @@ class NicoPlayerWindow(QMainWindow):
         ctrl_bar.addWidget(self.back10_btn)
         ctrl_bar.addWidget(self.fwd10_btn)
         ctrl_bar.addWidget(self.repeat_btn)
+        ctrl_bar.addWidget(self.speed_combo)
         ctrl_bar.addWidget(self.seek_slider, 1)
         ctrl_bar.addWidget(self.time_label)
         ctrl_bar.addWidget(self.panel_toggle_btn)
@@ -1294,6 +1397,9 @@ class NicoPlayerWindow(QMainWindow):
         self.panel.maximize_toggled.connect(self.toggle_maximize)
         # 音量スライダーは右パネル最上段（分離中もそのまま使える）
         self.panel.volume_changed.connect(self.change_volume)
+        # コメント一覧の右クリック「NG に追加」（本体が設定に保存して再描画する）
+        self.panel.ng_word_requested.connect(self.add_ng_word)
+        self.panel.ng_user_requested.connect(self.add_ng_user)
         # パネル一番下の更新のお知らせ（新しい版のときだけ出る）
         self.panel.update_notice_btn.clicked.connect(self.on_update_notice_clicked)
 
@@ -1380,6 +1486,11 @@ class NicoPlayerWindow(QMainWindow):
             pass
         # 音量の初期値はパネルのスライダーを正とする（既定80）
         self.player.volume = self.panel.vol_slider.value()
+        # 保存してあった再生速度をもう一度入れておく（前回の速度で始まる）
+        try:
+            self.player.speed = self.playback_speed
+        except Exception:
+            pass
         self._apply_mpv_ytdl_options()
         # 詳細ログが要求されていれば、mpv のログ要求を v まで上げる
         # （--verbose で起動しただけ／設定に保存してあった場合の両方）
@@ -1813,11 +1924,21 @@ class NicoPlayerWindow(QMainWindow):
         self._regenerate_danmaku()
 
     def _regenerate_danmaku(self):
-        """今のコメントで ASS を作り直し、再生中の動画へもすぐ反映する"""
-        comments = self.current_comments or []
+        """今のコメントで ASS を作り直し、再生中の動画へもすぐ反映する
+
+        NG（共有 NG・NGワード・NGユーザーID）で隠すコメントはここで外すので、
+        NG を追加・変更したときも弾幕だけが先に消え残ることがない。
+        """
+        try:
+            comments = self.visible_comments()
+        except Exception:
+            comments = self.current_comments or []
         path = self._play_ass_path
-        if not comments or not path:
+        if not path or not self.current_comments:
+            # まだ何も読み込んでいない（弾幕を作る元がない）
             return
+        # NG で全部隠れたときは「空の ASS」を書いて更新する
+        # （ここで return すると、さっきまでの弾幕が画面に残ってしまう）
         tmp = path + ".tmp"
         try:
             nico_api.build_ass_file(comments, tmp, font_scale=self.danmaku_scale)
@@ -1849,6 +1970,123 @@ class NicoPlayerWindow(QMainWindow):
             self.player.sid = 1
         except Exception:
             pass
+
+    # --- コメント NG（共有 NG レベル + 自分の NGワード / NGユーザーID）---
+    def _ensure_ng_config(self):
+        """NG の既定値（中・空のリスト）を nico_config.json に明示しておく"""
+        settings = nico_ng.ng_settings_from_config(self.config)
+        changed = False
+        for key, value in ((nico_ng.CONFIG_LEVEL_KEY, settings["level"]),
+                           (nico_ng.CONFIG_WORDS_KEY, settings["words"]),
+                           (nico_ng.CONFIG_USER_IDS_KEY, settings["user_ids"])):
+            if self.config.get(key) != value:
+                self.config[key] = value
+                changed = True
+        if changed:
+            nico_api.save_config(self.config)
+
+    def ng_settings(self) -> dict:
+        """いまの NG 設定（レベル・NGワード・NGユーザーID）"""
+        return nico_ng.ng_settings_from_config(self.config)
+
+    def visible_comments(self, comments=None) -> list:
+        """NG を通したあとのコメント一覧（comments を渡さなければ再生中）"""
+        source = self.current_comments if comments is None else comments
+        settings = self.ng_settings()
+        return nico_ng.filter_comments(
+            source or [], level=settings["level"],
+            ng_words=settings["words"], ng_user_ids=settings["user_ids"])
+
+    def _apply_comment_filter(self):
+        """NG 設定が変わったとき、コメント欄と弾幕の両方を今の設定で描き直す"""
+        all_comments = self.current_comments or []
+        try:
+            visible = self.visible_comments(all_comments)
+        except Exception as e:
+            _log(f"[ng] コメントの絞り込みに失敗: {e}")
+            visible = list(all_comments)
+        try:
+            self.panel.set_comments(
+                visible, hidden_count=len(all_comments) - len(visible))
+        except Exception as e:
+            _log(f"[ng] コメント一覧の反映に失敗: {e}")
+        self._regenerate_danmaku()
+
+    def _refresh_settings_ng(self):
+        """設定窓が開いていたら、NG の一覧とレベルを最新にする"""
+        dlg = getattr(self, "settings_dlg", None)
+        refresh = getattr(dlg, "refresh_ng_lists", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:
+                pass
+
+    def set_shared_ng_level(self, level):
+        """共有 NG（コメントスコアのしきい値）レベルを変えて即反映する"""
+        level = nico_ng.normalize_shared_ng_level(level)
+        self.config[nico_ng.CONFIG_LEVEL_KEY] = level
+        nico_api.save_config(self.config)
+        self._apply_comment_filter()
+
+    def add_ng_word(self, word) -> bool:
+        """NG ワードを 1 つ追加する（右クリックメニュー・設定画面の両方から）"""
+        word = nico_ng.normalize_ng_word(word)
+        if not word:
+            return False
+        words = nico_ng.normalize_ng_words(self.config.get(nico_ng.CONFIG_WORDS_KEY))
+        if word.casefold() not in [w.casefold() for w in words]:
+            words.append(word)
+        self.config[nico_ng.CONFIG_WORDS_KEY] = words
+        nico_api.save_config(self.config)
+        self._apply_comment_filter()
+        self._refresh_settings_ng()
+        return True
+
+    def remove_ng_word(self, word) -> bool:
+        """NG ワードを 1 つ外す（設定画面の「削除」）"""
+        target = nico_ng.normalize_ng_word(word).casefold()
+        if not target:
+            return False
+        words = nico_ng.normalize_ng_words(self.config.get(nico_ng.CONFIG_WORDS_KEY))
+        kept = [w for w in words if w.casefold() != target]
+        if kept == words:
+            return False
+        self.config[nico_ng.CONFIG_WORDS_KEY] = kept
+        nico_api.save_config(self.config)
+        self._apply_comment_filter()
+        self._refresh_settings_ng()
+        return True
+
+    def add_ng_user(self, user_id) -> bool:
+        """NG ユーザーIDを 1 つ追加する（右クリック・設定画面の両方から）"""
+        user_id = nico_ng.normalize_ng_user_ids([user_id])
+        if not user_id:
+            return False
+        user_id = user_id[0]
+        users = nico_ng.normalize_ng_user_ids(self.config.get(nico_ng.CONFIG_USER_IDS_KEY))
+        if user_id not in users:
+            users.append(user_id)
+        self.config[nico_ng.CONFIG_USER_IDS_KEY] = users
+        nico_api.save_config(self.config)
+        self._apply_comment_filter()
+        self._refresh_settings_ng()
+        return True
+
+    def remove_ng_user(self, user_id) -> bool:
+        """NG ユーザーIDを 1 つ外す（設定画面の「削除」）"""
+        users = nico_ng.normalize_ng_user_ids(self.config.get(nico_ng.CONFIG_USER_IDS_KEY))
+        target = nico_ng._as_text(user_id)
+        if not target:
+            return False
+        kept = [u for u in users if u != target]
+        if kept == users:
+            return False
+        self.config[nico_ng.CONFIG_USER_IDS_KEY] = kept
+        nico_api.save_config(self.config)
+        self._apply_comment_filter()
+        self._refresh_settings_ng()
+        return True
 
     def set_theme(self, theme: str):
         """テーマを指定して切替（設定にも保存し、設定ウィンドウにも反映）"""
@@ -2209,7 +2447,14 @@ class NicoPlayerWindow(QMainWindow):
         def worker():
             try:
                 detail, comments = nico_api.fetch_video_detail_and_comments(url)
-                nico_api.build_ass_file(comments, self.ass_path, font_scale=self.danmaku_scale)
+                # 弾幕（ASS）は NG を通したコメントだけで作る。
+                # コメント一覧・NG の再適用で使えるよう、全件も一緒に返す
+                settings = nico_ng.ng_settings_from_config(self.config)
+                visible = nico_ng.filter_comments(
+                    comments, level=settings["level"],
+                    ng_words=settings["words"],
+                    ng_user_ids=settings["user_ids"])
+                nico_api.build_ass_file(visible, self.ass_path, font_scale=self.danmaku_scale)
                 self.signals.video_loaded.emit(detail, url, self.ass_path, comments)
             except Exception as e:
                 self.signals.error.emit(str(e))
@@ -3150,7 +3395,13 @@ class NicoPlayerWindow(QMainWindow):
         self._release_temp_cache(2.0)
 
         self.panel.set_video_detail(detail)
-        self.panel.set_comments(comments)
+        # コメント一覧は NG を通した分だけ出す（弾幕側とは別におさらい）
+        try:
+            visible = self.visible_comments(comments)
+            self.panel.set_comments(
+                visible, hidden_count=len(comments or []) - len(visible))
+        except Exception:
+            self.panel.set_comments(comments)
         self.panel.switch_to_comment_tab()
 
         self.current_pos = None
@@ -3437,7 +3688,13 @@ class NicoPlayerWindow(QMainWindow):
                     self.signals.cache_progress.emit("情報取得中...")
                     detail, comments = nico_api.fetch_video_detail_and_comments(url)
                     ass_path = os.path.join(cache_dir, f"{vid}_{int(time.time() * 1000)}.ass")
-                    nico_api.build_ass_file(comments, ass_path, font_scale=self.danmaku_scale)
+                    # 弾幕は NG を通したコメントだけで作る
+                    settings = nico_ng.ng_settings_from_config(self.config)
+                    visible = nico_ng.filter_comments(
+                        comments, level=settings["level"],
+                        ng_words=settings["words"],
+                        ng_user_ids=settings["user_ids"])
+                    nico_api.build_ass_file(visible, ass_path, font_scale=self.danmaku_scale)
                 self.signals.cache_ready.emit(
                     token, detail, url, local_path, ass_path, comments, resume_pos,
                     not same_video,
@@ -3497,7 +3754,13 @@ class NicoPlayerWindow(QMainWindow):
             self.current_url = url
             self._set_playback_title(detail.get("title", ""))
             self.panel.set_video_detail(detail)
-            self.panel.set_comments(comments or [])
+            try:
+                visible = self.visible_comments(comments)
+                self.panel.set_comments(
+                    visible,
+                    hidden_count=len(comments or []) - len(visible))
+            except Exception:
+                self.panel.set_comments(comments or [])
             self.panel.switch_to_comment_tab()
             self.duration_sec = float(detail.get("duration") or 0.0)
             self.current_pos = None
@@ -3832,7 +4095,56 @@ class NicoPlayerWindow(QMainWindow):
         # スペースキーで再生 / 一時停止（メイン・分離パネル・全画面の共通）
         if self._handle_space_key(event, obj):
             return True
+        # ← / → 10秒シーク、↑ / ↓ 音量、F 全画面
+        if self._handle_playback_key(event, obj):
+            return True
         return super().eventFilter(obj, event)
+
+    def _hotkey_windows(self) -> list:
+        """キーボード操作を受け付けるウィンドウ（メイン・分離パネル・全画面）"""
+        allowed = []
+        for win in (self, getattr(self, "detached_win", None),
+                    getattr(self, "fs_overlay", None),
+                    getattr(self, "title_overlay", None)):
+            if isinstance(win, QWidget):
+                allowed.append(win)
+        return allowed
+
+    def _handle_playback_key(self, event, obj=None) -> bool:
+        """← / → / ↑ / ↓ / F を再生操作として扱ったら True（イベントは消費する）
+
+        文字入力中・ダイアログ表示中・別ウィンドウのキーは何もしない。
+        押しっぱなしの連続入力では一度だけ動かす（スペースと同じ）。
+        """
+        if event.type() != QEvent.Type.KeyPress:
+            return False
+        app = QApplication.instance()
+        action = playback_key_action(
+            key=event.key(), modifiers=event.modifiers(),
+            focus_widget=app.focusWidget() if app is not None else None,
+            target_widget=obj,
+            active_modal=app.activeModalWidget() if app is not None else None,
+            active_popup=app.activePopupWidget() if app is not None else None,
+            allowed_windows=self._hotkey_windows())
+        if action is None:
+            return False
+        if not event.isAutoRepeat():
+            self._run_playback_key(action)
+        event.accept()
+        return True
+
+    def _run_playback_key(self, action: str):
+        """playback_key_action が返した動作を実行する"""
+        if action == "seek_back":
+            self.seek_relative(-PLAYBACK_SEEK_STEP)
+        elif action == "seek_forward":
+            self.seek_relative(PLAYBACK_SEEK_STEP)
+        elif action == "volume_up":
+            self.nudge_volume(PLAYBACK_VOLUME_STEP)
+        elif action == "volume_down":
+            self.nudge_volume(-PLAYBACK_VOLUME_STEP)
+        elif action == "fullscreen":
+            self.toggle_video_fullscreen()
 
     def _handle_space_key(self, event, obj=None) -> bool:
         """スペースキーを再生/一時停止として扱ったら True（イベントは消費する）
@@ -3896,6 +4208,45 @@ class NicoPlayerWindow(QMainWindow):
 
     def change_volume(self, val: int):
         self.player.volume = val
+
+    def nudge_volume(self, delta: int):
+        """↑ / ↓ キーで音量を少しずつ変える（表示スライダーとも同期する）
+
+        スライダーを動かすと valueChanged → change_volume で mpv にも届く。
+        表示と実際の音量がずれないよう、必ずスライダー経由で変える。
+        """
+        try:
+            current = int(self.panel.vol_slider.value())
+            delta = int(delta)
+        except (TypeError, ValueError):
+            return
+        target = max(0, min(100, current + delta))
+        self.panel.vol_slider.setValue(target)
+        if target == current:
+            # 0 / 100 の端にいるときは valueChanged が来ないので直接合わせる
+            self.change_volume(target)
+
+    def _on_speed_combo_changed(self, index: int):
+        """下操作バーの再生速度コンボが変わったとき"""
+        try:
+            value = self.speed_combo.itemData(index)
+        except Exception:
+            return
+        if value is None:
+            return
+        self.set_playback_speed(value)
+
+    def set_playback_speed(self, value, persist: bool = True):
+        """mpv の再生速度（speed）を変える。設定にも保存する"""
+        speed = normalize_playback_speed(value)
+        self.playback_speed = speed
+        try:
+            self.player.speed = speed
+        except Exception as e:
+            _log(f"[speed] 再生速度の変更に失敗: {e}")
+        if persist:
+            self.config["playback_speed"] = speed
+            nico_api.save_config(self.config)
 
     def toggle_repeat(self, checked: bool):
         """リピート再生のオン／オフ（mpv の loop-file を切り替える）
@@ -4023,11 +4374,22 @@ class NicoPlayerWindow(QMainWindow):
             self.current_comments.sort(key=lambda c: c.get("vposMs", 0))
             # 再生中の弾幕（ASS）に即時反映
             self._regenerate_danmaku()
-            # コメント一覧にも差し込む（全件作り直さない）
+            # コメント一覧にも差し込む（全件作り直さない）。
+            # 自分の NG に当たる投稿なら一覧にも出さない（弾幕と揃える）
+            hidden = False
             try:
-                self.panel.add_comment(comment)
-            except Exception as e:
-                _log(f"[comment] コメント一覧への反映に失敗: {e}")
+                settings = self.ng_settings()
+                hidden = nico_ng.should_hide_comment(
+                    comment, level=settings["level"],
+                    ng_words=settings["words"],
+                    ng_user_ids=settings["user_ids"])
+            except Exception:
+                hidden = False
+            if not hidden:
+                try:
+                    self.panel.add_comment(comment)
+                except Exception as e:
+                    _log(f"[comment] コメント一覧への反映に失敗: {e}")
 
         self.comment_input.clear()
         no = result.get("no")

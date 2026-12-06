@@ -813,7 +813,19 @@ def fetch_video_detail_and_comments(watch_url: str):
                     color = NICO_COLORS[cmd]
                 elif re.fullmatch(r"#[0-9a-fA-F]{6}", cmd):
                     color = cmd
-            comments.append({"vposMs": c.get("vposMs", 0), "body": body, "pos": pos, "color": color, "size": size})
+            # score（コメントスコア）と userId（投稿者ID）は、コメント NG の
+            # 判定（共有 NG のしきい値・NGユーザーID）に使う。API が返さない
+            # 環境でも落ちないよう、無ければ None / "" のまま持たせる。
+            comments.append({
+                "vposMs": c.get("vposMs", 0),
+                "body": body,
+                "pos": pos,
+                "color": color,
+                "size": size,
+                "no": c.get("no"),
+                "userId": str(c.get("userId") or ""),
+                "score": c.get("score"),
+            })
 
     comments.sort(key=lambda x: x["vposMs"])
     return detail, comments
