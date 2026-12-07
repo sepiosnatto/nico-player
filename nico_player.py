@@ -1662,11 +1662,12 @@ class NicoPlayerWindow(QMainWindow):
         @self.player.event_callback("end-file")
         def _obs_end_file(event):
             # 終了理由をログに残して、フリーズか停止かを切り分けられるようにする。
-            # 素の print は nico_verbose.log に残らないため、切り分け用に _log で残す
+            # nico_verbose.log にも残るよう _contplay_log（_verbose_write 経由）で出す
             reason = _end_file_reason(event)
             natural = _is_natural_end(event, self.current_pos, self.duration_sec)
-            _log(f"[mpv:end-file] reason={reason} natural={natural} "
-                 f"pos={self.current_pos} duration={self.duration_sec}")
+            self._contplay_log(
+                f"[mpv:end-file] reason={reason} natural={natural} "
+                f"pos={self.current_pos} duration={self.duration_sec}")
             # 自然な再生終了（最後まで再生し切った）のときだけ、連続再生の
             # 次送りをメインスレッドへ頼む。ここは libmpv のスレッドなので、
             # 進めるかどうかの判断と再生はメインスレッド側のスロットで行う
@@ -3317,6 +3318,20 @@ class NicoPlayerWindow(QMainWindow):
             f"詳細: {message}"
         )
 
+    def _contplay_log(self, line: str):
+        """連続再生の診断を詳細ログ（有効時）とコンソールに出す
+
+        _log は print のみで nico_verbose.log には残らないため、
+        _concat_log と同じく _verbose_write 経由で流す。
+        """
+        try:
+            if getattr(self, "mpv_verbose", False):
+                self._verbose_write(line)
+                return
+        except Exception:
+            pass
+        _log(line)
+
     def _concat_log(self, line: str):
         """連結シークの診断を詳細ログ（有効時）とコンソールに出す
 
@@ -4417,28 +4432,30 @@ class NicoPlayerWindow(QMainWindow):
         self._play_queue = ids
         self._play_queue_index = idx
         self._queue_hop = True
-        _log(f"[contplay] キューを設定しました "
-             f"({idx + 1}/{len(ids)} 件目から再生)")
+        self._contplay_log(f"[contplay] キューを設定しました "
+                           f"({idx + 1}/{len(ids)} 件目から再生)")
         self.load_video(video_id)
 
     def _on_queue_next_requested(self):
         """動画が最後まで再生されたとき（メインスレッド）: 連続再生なら次へ"""
         if not self.contplay_btn.isChecked():
-            _log("[contplay] 連続再生がオフのため、次へは進みません")
+            self._contplay_log("[contplay] 連続再生がオフのため、次へは進みません")
             return
         # リピート ON の間は次へ進まない（loop-file=inf ではそもそも
         # end-file が来ないが、途中で切り替えた場合に備えて明示する）
         if self.repeat_btn.isChecked():
-            _log("[contplay] リピートがオンのため、次へは進みません")
+            self._contplay_log("[contplay] リピートがオンのため、次へは進みません")
             return
         nxt = self._play_queue_index + 1
         if not self._play_queue or nxt >= len(self._play_queue):
-            _log(f"[contplay] キューの最後のため、次へは進みません "
-                 f"({self._play_queue_index + 1}/{len(self._play_queue)})")
+            self._contplay_log(
+                f"[contplay] キューの最後のため、次へは進みません "
+                f"({self._play_queue_index + 1}/{len(self._play_queue)})")
             return
         self._play_queue_index = nxt
         self._queue_hop = True
-        _log(f"[contplay] 次の動画へ進みます ({nxt + 1}/{len(self._play_queue)})")
+        self._contplay_log(
+            f"[contplay] 次の動画へ進みます ({nxt + 1}/{len(self._play_queue)})")
         self.load_video(self._play_queue[nxt])
 
     # --- コメント投稿（左パネル最下部の投稿バー）-------------------------
