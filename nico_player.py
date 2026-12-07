@@ -1661,12 +1661,16 @@ class NicoPlayerWindow(QMainWindow):
 
         @self.player.event_callback("end-file")
         def _obs_end_file(event):
-            # 終了理由をログに残して、フリーズか停止かを切り分けられるようにする
-            print(f"[mpv:end-file] {event}")
+            # 終了理由をログに残して、フリーズか停止かを切り分けられるようにする。
+            # 素の print は nico_verbose.log に残らないため、切り分け用に _log で残す
+            reason = _end_file_reason(event)
+            natural = _is_natural_end(event, self.current_pos, self.duration_sec)
+            _log(f"[mpv:end-file] reason={reason} natural={natural} "
+                 f"pos={self.current_pos} duration={self.duration_sec}")
             # 自然な再生終了（最後まで再生し切った）のときだけ、連続再生の
             # 次送りをメインスレッドへ頼む。ここは libmpv のスレッドなので、
             # 進めるかどうかの判断と再生はメインスレッド側のスロットで行う
-            if _is_natural_end(event, self.current_pos, self.duration_sec):
+            if natural:
                 self.signals.queue_next_requested.emit()
 
         @self.player.event_callback("file-loaded")
@@ -4413,22 +4417,28 @@ class NicoPlayerWindow(QMainWindow):
         self._play_queue = ids
         self._play_queue_index = idx
         self._queue_hop = True
+        _log(f"[contplay] キューを設定しました "
+             f"({idx + 1}/{len(ids)} 件目から再生)")
         self.load_video(video_id)
 
     def _on_queue_next_requested(self):
         """動画が最後まで再生されたとき（メインスレッド）: 連続再生なら次へ"""
         if not self.contplay_btn.isChecked():
+            _log("[contplay] 連続再生がオフのため、次へは進みません")
             return
         # リピート ON の間は次へ進まない（loop-file=inf ではそもそも
         # end-file が来ないが、途中で切り替えた場合に備えて明示する）
         if self.repeat_btn.isChecked():
+            _log("[contplay] リピートがオンのため、次へは進みません")
             return
         nxt = self._play_queue_index + 1
         if not self._play_queue or nxt >= len(self._play_queue):
+            _log(f"[contplay] キューの最後のため、次へは進みません "
+                 f"({self._play_queue_index + 1}/{len(self._play_queue)})")
             return
         self._play_queue_index = nxt
         self._queue_hop = True
-        print(f"[contplay] 次の動画へ進みます ({nxt + 1}/{len(self._play_queue)})")
+        _log(f"[contplay] 次の動画へ進みます ({nxt + 1}/{len(self._play_queue)})")
         self.load_video(self._play_queue[nxt])
 
     # --- コメント投稿（左パネル最下部の投稿バー）-------------------------
