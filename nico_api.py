@@ -1099,6 +1099,86 @@ def fetch_user_videos(user_id: str, page: int = 1):
     return total, items
 
 
+def fetch_user_series(user_id: str, page: int = 1):
+    """投稿者のシリーズ一覧を1ページ分取得する。戻り値: (total, items)
+
+    GET /v1/users/{userId}/series（niconico.py の実装で確認）。
+    items は {id, title, description, thumb, item_count} の dict のリスト。
+    """
+    sess = make_requests_session()
+    res = sess.get(
+        f"https://nvapi.nicovideo.jp/v1/users/{user_id}/series",
+        params={"pageSize": 100, "page": page},
+        headers={"X-Frontend-Id": "6", "X-Frontend-Version": "0"},
+        timeout=15,
+    )
+    res.raise_for_status()
+    data = res.json().get("data", {})
+    items = []
+    for it in (data.get("items") or []):
+        if not isinstance(it, dict) or not it.get("id"):
+            continue
+        items.append({
+            "id": str(it["id"]),
+            "title": it.get("title") or "",
+            "description": it.get("description") or "",
+            "thumb": it.get("thumbnailUrl") or "",
+            "item_count": int(it.get("itemsCount") or 0),
+        })
+    return int(data.get("totalCount") or len(items)), items
+
+
+def _essential_video(e) -> dict:
+    """essential 形式の動画 dict を、行表示用の形に正規化する"""
+    if not isinstance(e, dict):
+        return {}
+    cnt = e.get("count") if isinstance(e.get("count"), dict) else {}
+    th = e.get("thumbnail") if isinstance(e.get("thumbnail"), dict) else {}
+    owner = e.get("owner") if isinstance(e.get("owner"), dict) else {}
+    return {
+        "id": e.get("id") or "",
+        "title": e.get("title") or "",
+        "owner": owner.get("name") or "",
+        "owner_id": str(owner.get("id") or ""),
+        "owner_type": owner.get("ownerType") or owner.get("type") or "user",
+        "owner_icon_url": owner.get("iconUrl") or "",
+        "view": cnt.get("view", 0),
+        "comment": cnt.get("comment", 0),
+        "date": (e.get("registeredAt") or "")[:10],
+        "thumb": th.get("middleUrl") or th.get("url") or "",
+    }
+
+
+def fetch_series_videos(series_id: str, page: int = 1):
+    """シリーズの中身（話数順）を1ページ分取得する
+
+    戻り値: (title, total, items)
+    GET /v2/series/{seriesId}（niconico.py の実装で確認）。
+    data.items[] は {meta, video} で、video が essential 形式。
+    """
+    sess = make_requests_session()
+    res = sess.get(
+        f"https://nvapi.nicovideo.jp/v2/series/{series_id}",
+        params={"pageSize": 100, "page": page},
+        headers={"X-Frontend-Id": "6", "X-Frontend-Version": "0"},
+        timeout=15,
+    )
+    res.raise_for_status()
+    data = res.json().get("data", {})
+    detail = data.get("detail") if isinstance(data, dict) else None
+    title = ""
+    if isinstance(detail, dict):
+        title = detail.get("title") or ""
+    items = []
+    for it in (data.get("items") or []):
+        if not isinstance(it, dict):
+            continue
+        v = _essential_video(it.get("video") or it.get("essential") or {})
+        if v.get("id"):
+            items.append(v)
+    return title, int(data.get("totalCount") or len(items)), items
+
+
 def fetch_mylist_videos(mylist_id: str, page: int = 1):
     """公開マイリストの動画を 100 件ずつ取得する
 

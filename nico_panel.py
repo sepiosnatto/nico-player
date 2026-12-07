@@ -369,6 +369,54 @@ class FollowingRowWidget(QWidget):
         super().mousePressEvent(event)
 
 
+class SeriesRowWidget(QWidget):
+    """シリーズ1行（サムネイル＋タイトル＋件数）
+
+    クリックでシリーズの中身へ進む（clicked にシリーズIDを渡す）。
+    サムネイルは `_queue_thumb` の遅延読み込みから `set_thumb` で届く。
+    """
+
+    clicked = Signal(str)
+
+    ROW_HEIGHT = 71
+    THUMB_W, THUMB_H = 112, 63
+
+    def __init__(self, series: dict, theme: str = "light", parent=None):
+        super().__init__(parent)
+        self.series_id = str(series.get("id") or "")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(8)
+        self.thumb_lbl = QLabel()
+        self.thumb_lbl.setFixedSize(self.THUMB_W, self.THUMB_H)
+        self.thumb_lbl.setStyleSheet("background: #666;")
+        self.thumb_lbl.setAlignment(Qt.AlignCenter)
+        self.thumb_lbl.setText("🎞")
+        lay.addWidget(self.thumb_lbl)
+        texts = QVBoxLayout()
+        texts.setSpacing(2)
+        title = QLabel(series.get("title") or "")
+        title.setStyleSheet("font-weight: bold; font-size: 12px;")
+        title.setWordWrap(True)
+        texts.addWidget(title)
+        meta = QLabel(f"全{series.get('item_count', 0)}件")
+        meta.setStyleSheet("color: #888; font-size: 11px;")
+        texts.addWidget(meta)
+        texts.addStretch(1)
+        lay.addLayout(texts, 1)
+
+    def set_thumb(self, pix: QPixmap):
+        scaled = pix.scaled(self.THUMB_W, self.THUMB_H,
+                            Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        self.thumb_lbl.setPixmap(scaled)
+        self.thumb_lbl.setText("")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.series_id:
+            self.clicked.emit(self.series_id)
+        super().mousePressEvent(event)
+
+
 class PanelSignals(QObject):
     home_loaded = Signal(list)
     # (履歴の項目, 取得元)
@@ -380,6 +428,10 @@ class PanelSignals(QObject):
     my_mylist_contents_loaded = Signal(str, list)
     # マイページ: フォロー中ユーザー（1ページ分, 次ページ有無, 総件数）
     my_followings_loaded = Signal(list, bool, int)
+    # 投稿者ビュー: 投稿者の動画（総件数, 動画）/ シリーズ一覧 / シリーズの中身
+    owner_videos_loaded = Signal(int, list)
+    owner_series_loaded = Signal(int, list)
+    series_videos_loaded = Signal(str, int, list)
     # マイリスト追加などの結果（画面に出す短い文言）
     mylist_notice = Signal(str)
     thumb_ready = Signal(object, str, bytes)
@@ -754,6 +806,9 @@ class SidePanelWidget(QWidget):
         self.signals.my_mylists_loaded.connect(self._on_my_mylists_loaded)
         self.signals.my_mylist_contents_loaded.connect(self._on_my_mylist_contents_loaded)
         self.signals.my_followings_loaded.connect(self._on_my_followings_loaded)
+        self.signals.owner_videos_loaded.connect(self._on_owner_videos_loaded)
+        self.signals.owner_series_loaded.connect(self._on_owner_series_loaded)
+        self.signals.series_videos_loaded.connect(self._on_series_videos_loaded)
         self.signals.mylist_notice.connect(self._on_mylist_notice)
         self.signals.thumb_ready.connect(self._on_thumb_ready)
         self.signals.owner_icon_ready.connect(self._on_owner_icon_ready)
@@ -783,6 +838,19 @@ class SidePanelWidget(QWidget):
         self.followings_page = 1
         self.followings_has_next = False
         self.followings_loaded_once = False
+        # 投稿者ビュー（ドリルダウン）の状態
+        # ※ current_owner_id は「再生中の動画の投稿者」（コメントタブ用）なので別名にする
+        self.view_owner_id = ""
+        self.view_owner_name = ""
+        self.owner_videos_page = 1
+        self.owner_videos_total = 0
+        self._owner_page_ids = []
+        self.owner_series_loaded_once = False
+        self.current_series_id = ""
+        self.current_series_title = ""
+        self.series_page = 1
+        self.series_total = 0
+        self._series_page_ids = []
         self._last_desc_html = ""
         self._current_theme = "light"
 
@@ -859,16 +927,19 @@ class SidePanelWidget(QWidget):
         s_bar.addWidget(self.search_btn)
         root.addLayout(s_bar)
 
-        # 4タブ
+        # タブと投稿者ビュー（ドリルダウン詳細ページ）を切り替えるスタック
+        self.pane_stack = QStackedWidget()
+        root.addWidget(self.pane_stack, 1)
         self.tabs = QTabWidget()
         self.tabs.currentChanged.connect(self._on_tab_changed)
-        root.addWidget(self.tabs, 1)
+        self.pane_stack.addWidget(self.tabs)
 
         self._build_home_tab()
         self._build_comment_info_tab()
         self._build_history_tab()
         self._build_search_tab()
         self._build_mypage_tab()
+        self._build_owner_view()
 
         # パネルの一番下: アップデートのお知らせ。
         # 新しいバージョンが見つかったときだけ小さく出し、通常時は行ごと
@@ -1531,7 +1602,7 @@ class SidePanelWidget(QWidget):
         self.open_owner_videos(self.current_owner_id, name, "user")
 
     def open_owner_videos(self, owner_id: str, owner_name: str = "", owner_type: str = "user"):
-        """投稿者の動画一覧を検索タブで開く（投稿者名リンクの遷移先）
+        """投稿者ビューを開く（投稿者名リンクの遷移先）
 
         チャンネル動画の投稿者はニコニコのチャンネルなので、アプリ内の
         ユーザー動画APIでは引けない。その場合はブラウザでチャンネルページを開く。
@@ -1541,12 +1612,285 @@ class SidePanelWidget(QWidget):
         if owner_type == "channel":
             webbrowser.open(f"https://www.nicovideo.jp/channel/{owner_id}")
             return
-        self.search_mode = "user"
-        self.search_query = owner_id
-        self.search_owner_name = owner_name
-        self.search_page = 1
-        self.tabs.setCurrentIndex(3)
-        self._execute_search()
+        self.open_owner_view(owner_id, owner_name)
+
+    # --- 投稿者ビュー（ドリルダウン詳細ページ） -------------------------
+
+    def _build_owner_view(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+
+        head = QHBoxLayout()
+        back_btn = QPushButton("← 戻る")
+        back_btn.clicked.connect(self.close_owner_view)
+        self.owner_name_lbl = QLabel("")
+        self.owner_name_lbl.setStyleSheet("font-weight: bold; font-size: 13px;")
+        head.addWidget(back_btn)
+        head.addWidget(self.owner_name_lbl, 1)
+        lay.addLayout(head)
+
+        switch = QHBoxLayout()
+        self.owner_videos_btn = QPushButton("動画")
+        self.owner_series_btn = QPushButton("シリーズ")
+        for b in (self.owner_videos_btn, self.owner_series_btn):
+            b.setCheckable(True)
+        self.owner_videos_btn.setChecked(True)
+        self.owner_videos_btn.clicked.connect(
+            lambda: self._set_owner_subview("videos"))
+        self.owner_series_btn.clicked.connect(
+            lambda: self._set_owner_subview("series"))
+        switch.addWidget(self.owner_videos_btn)
+        switch.addWidget(self.owner_series_btn)
+        switch.addStretch(1)
+        lay.addLayout(switch)
+
+        self.owner_stack = QStackedWidget()
+        lay.addWidget(self.owner_stack, 1)
+
+        # 動画サブページ
+        videos_page = QWidget()
+        vp = QVBoxLayout(videos_page)
+        vp.setContentsMargins(0, 0, 0, 0)
+        self.owner_videos_status = QLabel("")
+        self.owner_videos_status.setStyleSheet("color: #888; font-size: 11px;")
+        vp.addWidget(self.owner_videos_status)
+        self.owner_videos_list = QListWidget()
+        self.owner_videos_list.setSpacing(3)
+        vp.addWidget(self.owner_videos_list, 1)
+        vpager = QHBoxLayout()
+        self.owner_videos_prev_btn = QPushButton("前へ")
+        self.owner_videos_page_lbl = QLabel("1ページ")
+        self.owner_videos_page_lbl.setAlignment(Qt.AlignCenter)
+        self.owner_videos_next_btn = QPushButton("次へ")
+        self.owner_videos_prev_btn.clicked.connect(
+            lambda: self._change_owner_videos_page(-1))
+        self.owner_videos_next_btn.clicked.connect(
+            lambda: self._change_owner_videos_page(1))
+        vpager.addWidget(self.owner_videos_prev_btn)
+        vpager.addWidget(self.owner_videos_page_lbl, 1)
+        vpager.addWidget(self.owner_videos_next_btn)
+        vp.addLayout(vpager)
+        self.owner_stack.addWidget(videos_page)
+
+        # シリーズ一覧サブページ
+        series_page = QWidget()
+        sp = QVBoxLayout(series_page)
+        sp.setContentsMargins(0, 0, 0, 0)
+        self.owner_series_status = QLabel("")
+        self.owner_series_status.setStyleSheet("color: #888; font-size: 11px;")
+        sp.addWidget(self.owner_series_status)
+        self.owner_series_list = QListWidget()
+        self.owner_series_list.setSpacing(3)
+        sp.addWidget(self.owner_series_list, 1)
+        self.owner_stack.addWidget(series_page)
+
+        # シリーズ詳細サブページ（話数順の一覧＋連続再生）
+        detail_page = QWidget()
+        dp = QVBoxLayout(detail_page)
+        dp.setContentsMargins(0, 0, 0, 0)
+        dhead = QHBoxLayout()
+        sback_btn = QPushButton("← 一覧へ")
+        sback_btn.clicked.connect(lambda: self._set_owner_subview("series"))
+        self.series_title_lbl = QLabel("")
+        self.series_title_lbl.setStyleSheet("font-weight: bold; font-size: 12px;")
+        self.series_top_btn = QPushButton("先頭から")
+        self.series_top_btn.clicked.connect(lambda: self._play_series_at(0))
+        dhead.addWidget(sback_btn)
+        dhead.addWidget(self.series_title_lbl, 1)
+        dhead.addWidget(self.series_top_btn)
+        dp.addLayout(dhead)
+        self.series_videos_status = QLabel("")
+        self.series_videos_status.setStyleSheet("color: #888; font-size: 11px;")
+        dp.addWidget(self.series_videos_status)
+        self.series_videos_list = QListWidget()
+        self.series_videos_list.setSpacing(3)
+        dp.addWidget(self.series_videos_list, 1)
+        spager = QHBoxLayout()
+        self.series_prev_btn = QPushButton("前へ")
+        self.series_page_lbl = QLabel("1ページ")
+        self.series_page_lbl.setAlignment(Qt.AlignCenter)
+        self.series_next_btn = QPushButton("次へ")
+        self.series_prev_btn.clicked.connect(lambda: self._change_series_page(-1))
+        self.series_next_btn.clicked.connect(lambda: self._change_series_page(1))
+        spager.addWidget(self.series_prev_btn)
+        spager.addWidget(self.series_page_lbl, 1)
+        spager.addWidget(self.series_next_btn)
+        dp.addLayout(spager)
+        self.owner_stack.addWidget(detail_page)
+
+        self.pane_stack.addWidget(page)
+
+    def open_owner_view(self, owner_id: str, owner_name: str = ""):
+        self.view_owner_id = str(owner_id)
+        self.view_owner_name = owner_name or ""
+        self.owner_name_lbl.setText(owner_name or f"ユーザー {owner_id}")
+        self.owner_series_loaded_once = False
+        self.owner_stack.setCurrentIndex(0)
+        self.owner_videos_btn.setChecked(True)
+        self.owner_series_btn.setChecked(False)
+        self.pane_stack.setCurrentIndex(1)
+        self.load_owner_videos(1)
+
+    def close_owner_view(self):
+        self.pane_stack.setCurrentIndex(0)
+
+    def _set_owner_subview(self, view: str):
+        self.owner_videos_btn.setChecked(view == "videos")
+        self.owner_series_btn.setChecked(view == "series")
+        if view == "series":
+            self.owner_stack.setCurrentIndex(1)
+            if not self.owner_series_loaded_once:
+                self.load_owner_series()
+        else:
+            self.owner_stack.setCurrentIndex(0)
+
+    def load_owner_videos(self, page: int):
+        if not self.view_owner_id:
+            return
+        try:
+            self.owner_videos_page = max(1, int(page))
+        except (TypeError, ValueError):
+            self.owner_videos_page = 1
+        self.owner_videos_status.setText("読み込み中...")
+        self.owner_videos_list.clear()
+        uid, pg = self.view_owner_id, self.owner_videos_page
+
+        def worker():
+            try:
+                total, items = nico_api.fetch_user_videos(uid, pg)
+                self.signals.owner_videos_loaded.emit(total, items)
+            except Exception as e:
+                self.signals.error.emit(f"投稿動画の取得エラー: {e}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_owner_videos_loaded(self, total: int, items: list):
+        self.owner_videos_total = int(total or 0)
+        has_next = self.owner_videos_page * 50 < self.owner_videos_total
+        self.owner_videos_page_lbl.setText(f"{self.owner_videos_page}ページ")
+        self.owner_videos_prev_btn.setEnabled(self.owner_videos_page > 1)
+        self.owner_videos_next_btn.setEnabled(has_next)
+        valid = [v for v in items if isinstance(v, dict) and v.get("id")]
+        self._owner_page_ids = [v["id"] for v in valid]
+        self.owner_videos_status.setText(
+            f"全{self.owner_videos_total}件（クリックで再生。連続再生オンなら順番に進みます）")
+        self.owner_videos_list.clear()
+        for i, v in enumerate(valid):
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, v["id"])
+            item.setSizeHint(QSize(0, VideoRowWidget.ROW_HEIGHT))
+            self.owner_videos_list.addItem(item)
+            row = self._make_video_row(
+                v, play_handler=lambda _vid, i=i: self._play_owner_at(i))
+            self.owner_videos_list.setItemWidget(item, row)
+
+    def _play_owner_at(self, index: int):
+        ids = self._owner_page_ids
+        if 0 <= index < len(ids):
+            self.play_queue_requested.emit(ids[index], list(ids), index)
+
+    def _change_owner_videos_page(self, delta: int):
+        page = self.owner_videos_page + delta
+        if page < 1 or (delta > 0
+                        and self.owner_videos_page * 50 >= self.owner_videos_total):
+            return
+        self.load_owner_videos(page)
+
+    def load_owner_series(self):
+        if not self.view_owner_id:
+            return
+        self.owner_series_loaded_once = True
+        self.owner_series_status.setText("読み込み中...")
+        self.owner_series_list.clear()
+        uid = self.view_owner_id
+
+        def worker():
+            try:
+                total, items = nico_api.fetch_user_series(uid, 1)
+                self.signals.owner_series_loaded.emit(total, items)
+            except Exception as e:
+                self.signals.error.emit(f"シリーズの取得エラー: {e}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_owner_series_loaded(self, total: int, items: list):
+        valid = [s for s in items if isinstance(s, dict) and s.get("id")]
+        note = f"全{total}件"
+        if total > len(valid):
+            note += f"（先頭{len(valid)}件を表示）"
+        if not valid:
+            note = "シリーズはありません"
+        self.owner_series_status.setText(note)
+        self.owner_series_list.clear()
+        for s in valid:
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, s["id"])
+            item.setSizeHint(QSize(0, SeriesRowWidget.ROW_HEIGHT))
+            self.owner_series_list.addItem(item)
+            row = SeriesRowWidget(s, self._current_theme)
+            row.clicked.connect(self.open_series)
+            self._queue_thumb(row, s.get("thumb", ""))
+            self.owner_series_list.setItemWidget(item, row)
+
+    def open_series(self, series_id: str):
+        self.current_series_id = str(series_id)
+        self.owner_stack.setCurrentIndex(2)
+        self.load_series_videos(1)
+
+    def load_series_videos(self, page: int):
+        if not self.current_series_id:
+            return
+        try:
+            self.series_page = max(1, int(page))
+        except (TypeError, ValueError):
+            self.series_page = 1
+        self.series_videos_status.setText("読み込み中...")
+        self.series_videos_list.clear()
+        sid, pg = self.current_series_id, self.series_page
+
+        def worker():
+            try:
+                title, total, items = nico_api.fetch_series_videos(sid, pg)
+                self.signals.series_videos_loaded.emit(title, total, items)
+            except Exception as e:
+                self.signals.error.emit(f"シリーズ取得エラー: {e}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_series_videos_loaded(self, title: str, total: int, items: list):
+        if title:
+            self.current_series_title = title
+            self.series_title_lbl.setText(title)
+        self.series_total = int(total or 0)
+        has_next = self.series_page * 100 < self.series_total
+        self.series_page_lbl.setText(f"{self.series_page}ページ")
+        self.series_prev_btn.setEnabled(self.series_page > 1)
+        self.series_next_btn.setEnabled(has_next)
+        valid = [v for v in items if isinstance(v, dict) and v.get("id")]
+        self._series_page_ids = [v["id"] for v in valid]
+        self.series_videos_status.setText(
+            f"全{self.series_total}件・話数順（クリックで再生。連続再生オンなら順番に進みます）")
+        self.series_videos_list.clear()
+        for i, v in enumerate(valid):
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, v["id"])
+            item.setSizeHint(QSize(0, VideoRowWidget.ROW_HEIGHT))
+            self.series_videos_list.addItem(item)
+            row = self._make_video_row(
+                v, play_handler=lambda _vid, i=i: self._play_series_at(i))
+            self.series_videos_list.setItemWidget(item, row)
+
+    def _play_series_at(self, index: int):
+        ids = self._series_page_ids
+        if 0 <= index < len(ids):
+            self.play_queue_requested.emit(ids[index], list(ids), index)
+
+    def _change_series_page(self, delta: int):
+        page = self.series_page + delta
+        if page < 1 or (delta > 0 and self.series_page * 100 >= self.series_total):
+            return
+        self.load_series_videos(page)
 
     def _open_owner_profile(self):
         if self.current_owner_id:
@@ -2112,4 +2456,8 @@ class SidePanelWidget(QWidget):
             self.mylist_videos_status.setText(msg)
         if hasattr(self, "followings_status"):
             self.followings_status.setText(msg)
+        for attr in ("owner_videos_status", "owner_series_status",
+                     "series_videos_status"):
+            if hasattr(self, attr):
+                getattr(self, attr).setText(msg)
         print(msg)

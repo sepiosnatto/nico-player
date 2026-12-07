@@ -203,6 +203,65 @@ class FetchMyFollowingsTest(unittest.TestCase):
                 nico_api.fetch_my_followings(1)
 
 
+class FetchUserSeriesTest(unittest.TestCase):
+    def test_parses_series_list(self):
+        payload = {"data": {"totalCount": 2, "items": [
+            {"id": 123, "title": "実況シリーズ", "description": "説明",
+             "thumbnailUrl": "https://example.com/s.jpg", "itemsCount": 12,
+             "isListed": True},
+            {"id": 456, "title": "歌ってみた", "itemsCount": 3},
+        ]}}
+        sess = _UrlRecordingSession(get_res=_FakeResponse(payload))
+        with mock.patch.object(nico_api, "make_requests_session", return_value=sess):
+            total, items = nico_api.fetch_user_series("999")
+        self.assertEqual(total, 2)
+        self.assertEqual(items[0]["id"], "123")
+        self.assertEqual(items[0]["title"], "実況シリーズ")
+        self.assertEqual(items[0]["item_count"], 12)
+        self.assertEqual(items[0]["thumb"], "https://example.com/s.jpg")
+        self.assertIn("/v1/users/999/series", sess.get_urls[0])
+
+
+class FetchSeriesVideosTest(unittest.TestCase):
+    def test_parses_episodes_in_order(self):
+        payload = {"data": {
+            "detail": {"id": 123, "title": "実況シリーズ"},
+            "totalCount": 2,
+            "items": [
+                {"meta": {}, "video": {
+                    "id": "sm1", "title": "第1話",
+                    "count": {"view": 5, "comment": 1},
+                    "thumbnail": {"middleUrl": "https://example.com/1.jpg"},
+                    "owner": {"id": 999, "name": "投稿者", "ownerType": "user"},
+                    "registeredAt": "2026-01-01T00:00:00+09:00"}},
+                {"meta": {}, "video": {"id": "sm2", "title": "第2話"}},
+            ]}}
+        sess = _UrlRecordingSession(get_res=_FakeResponse(payload))
+        with mock.patch.object(nico_api, "make_requests_session", return_value=sess):
+            title, total, items = nico_api.fetch_series_videos("123")
+        self.assertEqual(title, "実況シリーズ")
+        self.assertEqual(total, 2)
+        self.assertEqual([v["id"] for v in items], ["sm1", "sm2"])
+        self.assertEqual(items[0]["owner"], "投稿者")
+        self.assertIn("/v2/series/123", sess.get_urls[0])
+
+
+class OwnerViewStaticTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.src = _src("nico_panel.py")
+
+    def test_owner_links_open_drilldown(self):
+        self.assertIn("self.pane_stack = QStackedWidget()", self.src)
+        self.assertIn("self.open_owner_view(owner_id, owner_name)", self.src)
+        self.assertIn("def close_owner_view(self):", self.src)
+
+    def test_series_flow_uses_queue_play(self):
+        self.assertIn("nico_api.fetch_user_series(uid, 1)", self.src)
+        self.assertIn("nico_api.fetch_series_videos(sid, pg)", self.src)
+        self.assertIn("def _play_series_at(self, index", self.src)
+
+
 class FollowingsTabStaticTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
