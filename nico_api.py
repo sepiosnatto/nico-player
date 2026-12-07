@@ -1151,6 +1151,115 @@ def fetch_mylist_videos(mylist_id: str, page: int = 1):
 
 
 # ---------------------------------------------------------------------------
+# 自分のマイリスト（マイページ用: 一覧の取得と動画の追加）
+# ---------------------------------------------------------------------------
+
+class MylistError(Exception):
+    """マイリストの取得・追加に失敗した理由（画面にそのまま出せる日本語付き）"""
+
+    def __init__(self, message: str, status_code=None):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+MYLIST_LOGIN_MSG = (
+    "マイリストにはログインが必要です。"
+    "右上の ⚙ 設定 →「ログイン」からニコニコ動画にログインしてください。"
+)
+
+
+def _mylist_count(ml: dict) -> int:
+    """マイリストの件数を取り出す（API のキー名の揺れに備えて複数を試す）"""
+    for key in ("itemCount", "itemsCount", "totalItemCount"):
+        v = ml.get(key)
+        if v is not None:
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                pass
+    return 0
+
+
+def fetch_my_mylists() -> list:
+    """自分のマイリスト一覧を返す（「とりあえずマイリスト」を含む）
+
+    戻り値: [{"id": str, "name": str, "description": str, "item_count": int}]
+    未ログイン・失敗時は MylistError（画面に出せる日本語メッセージ付き）。
+    """
+    sess = make_requests_session()
+    if not any("user_session" in c.name for c in sess.cookies):
+        raise MylistError(MYLIST_LOGIN_MSG, 401)
+    res = sess.get(
+        "https://nvapi.nicovideo.jp/v1/users/me/mylists",
+        headers={"X-Frontend-Id": "6", "X-Frontend-Version": "0"},
+        timeout=15,
+    )
+    if res.status_code in (401, 403):
+        raise MylistError(MYLIST_LOGIN_MSG, res.status_code)
+    res.raise_for_status()
+    data = res.json().get("data", {})
+    raw = data.get("mylists")
+    if raw is None and isinstance(data, list):
+        raw = data
+    mylists = []
+    for ml in raw or []:
+        if not isinstance(ml, dict):
+            continue
+        mid = ml.get("id")
+        if mid is None:
+            continue
+        mylists.append({
+            "id": str(mid),
+            "name": ml.get("name") or "（無題のマイリスト）",
+            "description": ml.get("description") or "",
+            "item_count": _mylist_count(ml),
+        })
+    return mylists
+
+
+def add_video_to_mylist(mylist_id: str, video_id: str) -> str:
+    """自分のマイリストに動画を1件追加する。成功したら表示用の文言を返す
+
+    失敗時は MylistError（画面に出せる日本語メッセージ付き）。
+    """
+    sess = make_requests_session()
+    if not any("user_session" in c.name for c in sess.cookies):
+        raise MylistError(MYLIST_LOGIN_MSG, 401)
+    res = sess.post(
+        f"https://nvapi.nicovideo.jp/v1/users/me/mylists/{mylist_id}/items",
+        headers={
+            "X-Frontend-Id": "6",
+            "X-Frontend-Version": "0",
+            "Content-Type": "application/json",
+        },
+        json={"itemId": video_id},
+        timeout=15,
+    )
+    if res.status_code in (200, 201, 204):
+        return "マイリストに追加しました"
+    if res.status_code in (401, 403):
+        raise MylistError(MYLIST_LOGIN_MSG, res.status_code)
+    # 二重追加などはエラーコード／本文から拾って、利用者に伝わる文言にする
+    error_code = ""
+    try:
+        body = res.json()
+        meta = body.get("meta") if isinstance(body, dict) else None
+        if isinstance(meta, dict):
+            error_code = str(meta.get("errorCode") or "")
+    except Exception:
+        body = None
+    text = (res.text or "")
+    if ("EXIST" in error_code.upper() or "DUPLICATE" in error_code.upper()
+            or "already" in text.lower()):
+        raise MylistError("この動画はすでにマイリストに入っています",
+                          res.status_code)
+    raise MylistError(
+        f"マイリストに追加できませんでした（HTTP {res.status_code}）",
+        res.status_code)
+
+
+# ---------------------------------------------------------------------------
 # コメント投稿（nvcomment API）
 # ---------------------------------------------------------------------------
 # 流れ（2022 年以降の現行 API。2026年時点も public.nvcomment.nicovideo.jp）:

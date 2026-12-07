@@ -24,7 +24,7 @@ ICON_COLORS = {"dark": "#F0F0F0", "light": "#222222"}
 # ON 状態（リピートなど）を示す落ち着いたアクセント色
 ACCENT_COLORS = {"dark": "#7FA8E8", "light": "#1A66CC"}
 
-ICON_NAMES = ("play", "pause", "repeat", "back10", "forward10", "url_play")
+ICON_NAMES = ("play", "pause", "repeat", "contplay", "back10", "forward10", "url_play")
 
 
 def icon_color(theme: str, accent: bool = False) -> str:
@@ -149,6 +149,16 @@ def _draw_glyph(p: QPainter, name: str, color: str):
         path2.lineTo(4.6, 13.4)
         p.drawPath(path2)
         _draw_arrow_head(p, QPointF(4.6, 9.8), "up", qc, length=3.2, width=4.6)
+
+    elif name == "contplay":
+        # 「次へ進む」: 再生三角＋縦棒（連続再生用）。リピートの回る矢印と
+        # 並んでも見分けがつくよう、こちらは直線的な形にする
+        p.setPen(Qt.NoPen)
+        p.setBrush(qc)
+        p.drawPolygon(QPolygonF([
+            QPointF(5.4, 5.2), QPointF(15.4, 12.0), QPointF(5.4, 18.8),
+        ]))
+        p.drawRoundedRect(QRectF(16.9, 5.2, 2.8, 13.6), 1.2, 1.2)
 
     elif name in ("back10", "forward10"):
         # 円弧の矢印を外周ぎりぎりまで大きく描き、その内側の空いた円に

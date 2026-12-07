@@ -576,6 +576,45 @@ class VideoTitleOverlay(QWidget):
             self.raise_()
 
 
+def _end_file_reason(event):
+    """mpv の end-file イベントから終了理由を取り出す（取れなければ None）
+
+    python-mpv の表現の差（辞書形式／属性形式）を吸収する。
+    理由の数値は libmpv の定義: 0=EOF（自然終了）, 2=STOP, 3=QUIT,
+    4=ERROR, 5=REDIRECT。
+    """
+    data = getattr(event, "data", None)
+    if data is None:
+        return None
+    if isinstance(data, dict):
+        reason = data.get("reason")
+    else:
+        reason = getattr(data, "reason", None)
+    if reason is None:
+        return None
+    try:
+        return int(reason)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_natural_end(event, pos, duration) -> bool:
+    """end-file が「最後まで再生し切った」終了かどうか
+
+    理由が取れた場合は EOF(=0) のときだけ真。理由が取れない環境では、
+    再生位置が終端近くまで進んでいることで代用する（途中で別の動画へ
+    切り替えた場合は位置が進んでいないので誤判定しない）。
+    """
+    reason = _end_file_reason(event)
+    if reason is not None:
+        return reason == 0
+    try:
+        return bool(duration and duration > 15 and pos is not None
+                    and pos >= duration - 2.0)
+    except TypeError:
+        return False
+
+
 class MainSignals(QObject):
     video_loaded = Signal(dict, str, str, list)
     login_checked = Signal(str)
@@ -588,6 +627,8 @@ class MainSignals(QObject):
     # mpv の property_observer は libmpv の別スレッドから呼ばれるため、
     # そこから Qt のタイマーを直接張らず、メインスレッドへシグナルで渡す
     resume_requested = Signal(float)
+    # 動画が最後まで再生された（end-file の自然終了）。連続再生の次送り用
+    queue_next_requested = Signal()
     # 動画ファイルの読み込み完了（file-loaded）。GPU 診断ログのきっかけ
     playback_started = Signal()
     # アプリ内アップデートのダウンロード: 進捗 / 準備完了 / 失敗
@@ -1060,6 +1101,7 @@ class NicoPlayerWindow(QMainWindow):
         self.signals.error.connect(self.on_error)
         self.signals.download_done.connect(self.on_download_done)
         self.signals.resume_requested.connect(self._on_resume_requested)
+        self.signals.queue_next_requested.connect(self._on_queue_next_requested)
         self.signals.cache_progress.connect(self.on_cache_progress)
         self.signals.cache_ready.connect(self.on_cache_ready)
         self.signals.cache_failed.connect(self.on_cache_failed)
@@ -1119,6 +1161,11 @@ class NicoPlayerWindow(QMainWindow):
         self._video_eof_retry_count = 0
         self._video_eof_resume_at = 0.0
         self._video_eof_resume_pos = None
+        # 連続再生のキュー（マイリスト等の一覧から再生したときにパネルが渡す）。
+        # キュー経由でない通常の load_video ではクリアされる
+        self._play_queue = []
+        self._play_queue_index = -1
+        self._queue_hop = False
         # HLS のローカル中継（nico_hls_proxy）。初回の通常再生で起動する
         self._hls_proxy = None
         # GPU（hwdec）診断の結果。再生開始ごとに1回だけ更新する
@@ -1332,6 +1379,18 @@ class NicoPlayerWindow(QMainWindow):
         self.repeat_btn.setToolTip("リピート再生（オン / オフ）")
         self.repeat_btn.toggled.connect(self.toggle_repeat)
 
+        # 連続再生: 一覧（マイリスト等）から再生したとき、動画が終わったら
+        # 次の動画へ自動で進むトグル。リピートと同じく操作バーに置き、
+        # 設定には保存しない（その場のトグル）。リピート ON の間はこちらは効かない
+        self.contplay_btn = QPushButton()
+        self.contplay_btn.setCheckable(True)
+        self.contplay_btn.setChecked(False)
+        self.contplay_btn.setFixedWidth(35)
+        self.contplay_btn.setIconSize(QSize(20, 20))
+        self.contplay_btn.setToolTip(
+            "連続再生（オン / オフ）: 一覧から再生した動画が終わったら次の動画へ進みます")
+        self.contplay_btn.toggled.connect(self.toggle_contplay)
+
         # 再生速度: 狭いので文字のコンボにまとめる（0.5x〜2.0x）。
         # mpv の speed プロパティへそのまま入れる
         self.speed_combo = QComboBox()
@@ -1379,6 +1438,7 @@ class NicoPlayerWindow(QMainWindow):
         ctrl_bar.addWidget(self.back10_btn)
         ctrl_bar.addWidget(self.fwd10_btn)
         ctrl_bar.addWidget(self.repeat_btn)
+        ctrl_bar.addWidget(self.contplay_btn)
         ctrl_bar.addWidget(self.speed_combo)
         ctrl_bar.addWidget(self.seek_slider, 1)
         ctrl_bar.addWidget(self.time_label)
@@ -1445,6 +1505,8 @@ class NicoPlayerWindow(QMainWindow):
         self.panel = SidePanelWidget()
         self.panel.setMinimumWidth(300)
         self.panel.play_requested.connect(self.load_video)
+        # 一覧からの再生は連続再生用のキュー付きで受ける
+        self.panel.play_queue_requested.connect(self.play_from_queue)
         self.panel.seek_requested.connect(self.seek_to)
         self.panel.detach_toggled.connect(self.set_panel_detached)
         self.panel.magnet_toggled.connect(self._on_magnet_toggled)
@@ -1601,6 +1663,11 @@ class NicoPlayerWindow(QMainWindow):
         def _obs_end_file(event):
             # 終了理由をログに残して、フリーズか停止かを切り分けられるようにする
             print(f"[mpv:end-file] {event}")
+            # 自然な再生終了（最後まで再生し切った）のときだけ、連続再生の
+            # 次送りをメインスレッドへ頼む。ここは libmpv のスレッドなので、
+            # 進めるかどうかの判断と再生はメインスレッド側のスロットで行う
+            if _is_natural_end(event, self.current_pos, self.duration_sec):
+                self.signals.queue_next_requested.emit()
 
         @self.player.event_callback("file-loaded")
         def _obs_file_loaded(event):
@@ -2267,6 +2334,8 @@ class NicoPlayerWindow(QMainWindow):
         self.fwd10_btn.setIcon(nico_icons.make_icon("forward10", base, 22))
         self.repeat_btn.setIcon(nico_icons.make_icon(
             "repeat", accent if self.repeat_btn.isChecked() else base, 20))
+        self.contplay_btn.setIcon(nico_icons.make_icon(
+            "contplay", accent if self.contplay_btn.isChecked() else base, 20))
         self._sync_pause_button()
 
     def _apply_title_bar_theme(self):
@@ -2459,6 +2528,12 @@ class NicoPlayerWindow(QMainWindow):
         url = nico_api.normalize_url(target)
         if not url:
             return
+        # キュー経由（連続再生の次送り／一覧からの再生）でない読み込みでは
+        # 前のキューを破棄する（関係ない動画が終わっても次送りしないため）
+        if not self._queue_hop:
+            self._play_queue = []
+            self._play_queue_index = -1
+        self._queue_hop = False
         self.url_input.setText(url)
         self.current_url = url
         # 前の動画で低 fps 用に付けた vf=fps=N を外す
@@ -4316,6 +4391,45 @@ class NicoPlayerWindow(QMainWindow):
             self.repeat_btn.setIcon(nico_icons.make_icon("repeat", color, 20))
         except Exception:
             pass
+
+    def toggle_contplay(self, checked: bool):
+        """連続再生のオン／オフ（アイコンの色だけ切り替える。その場のトグル）"""
+        try:
+            color = nico_icons.icon_color(self._icon_theme, accent=bool(checked))
+            self.contplay_btn.setIcon(nico_icons.make_icon("contplay", color, 20))
+        except Exception:
+            pass
+
+    def play_from_queue(self, video_id: str, queue_ids, index: int):
+        """一覧からの再生: 連続再生用のキューを受け取ってから再生する"""
+        try:
+            ids = [str(v) for v in (queue_ids or []) if v]
+            idx = int(index)
+        except (TypeError, ValueError):
+            ids, idx = [], -1
+        if video_id not in ids:
+            ids = [video_id]
+            idx = 0
+        self._play_queue = ids
+        self._play_queue_index = idx
+        self._queue_hop = True
+        self.load_video(video_id)
+
+    def _on_queue_next_requested(self):
+        """動画が最後まで再生されたとき（メインスレッド）: 連続再生なら次へ"""
+        if not self.contplay_btn.isChecked():
+            return
+        # リピート ON の間は次へ進まない（loop-file=inf ではそもそも
+        # end-file が来ないが、途中で切り替えた場合に備えて明示する）
+        if self.repeat_btn.isChecked():
+            return
+        nxt = self._play_queue_index + 1
+        if not self._play_queue or nxt >= len(self._play_queue):
+            return
+        self._play_queue_index = nxt
+        self._queue_hop = True
+        print(f"[contplay] 次の動画へ進みます ({nxt + 1}/{len(self._play_queue)})")
+        self.load_video(self._play_queue[nxt])
 
     # --- コメント投稿（左パネル最下部の投稿バー）-------------------------
     def toggle_command_panel(self):

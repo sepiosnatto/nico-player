@@ -1,0 +1,254 @@
+"""マイページ（マイリスト／フォロー）・マイリスト追加・連続再生のテスト
+
+実行:
+    python -m unittest discover -s tests -t . -v
+
+mpv / GUI を実際に起動しない（Qt が使えない環境でも検査できる）ように、
+ソースの静的検査と、偽セッションを差し込んだ API 単体の検査、
+純粋関数（自然終了の判定）の検査で確かめる。
+"""
+
+import os
+import sys
+import types
+import unittest
+from unittest import mock
+
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO_DIR)
+
+import nico_api  # noqa: E402
+
+
+def _src(filename):
+    with open(os.path.join(REPO_DIR, filename), encoding="utf-8") as f:
+        return f.read()
+
+
+# ---------------------------------------------------------------- API 側
+class _FakeCookie:
+    def __init__(self, name):
+        self.name = name
+
+
+class _FakeResponse:
+    def __init__(self, payload=None, status_code=200, text=""):
+        self._payload = payload if payload is not None else {}
+        self.status_code = status_code
+        self.text = text
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class _FakeSession:
+    def __init__(self, get_res=None, post_res=None, logged_in=True):
+        self.cookies = [_FakeCookie("user_session_dummy")] if logged_in else []
+        self._get_res = get_res
+        self._post_res = post_res
+        self.post_calls = []
+
+    def get(self, url, headers=None, timeout=None):
+        return self._get_res
+
+    def post(self, url, headers=None, json=None, timeout=None):
+        self.post_calls.append((url, json))
+        return self._post_res
+
+
+class FetchMyMylistsTest(unittest.TestCase):
+    def test_parses_mylists(self):
+        payload = {"data": {"mylists": [
+            {"id": 123, "name": "あとで見る", "itemCount": 42},
+            {"id": "999", "name": "お気に入り", "itemsCount": 3},
+        ]}}
+        sess = _FakeSession(get_res=_FakeResponse(payload))
+        with mock.patch.object(nico_api, "make_requests_session", return_value=sess):
+            mylists = nico_api.fetch_my_mylists()
+        self.assertEqual([m["id"] for m in mylists], ["123", "999"])
+        self.assertEqual(mylists[0]["name"], "あとで見る")
+        self.assertEqual(mylists[0]["item_count"], 42)
+        self.assertEqual(mylists[1]["item_count"], 3)
+
+    def test_requires_login_cookie(self):
+        sess = _FakeSession(get_res=_FakeResponse({}), logged_in=False)
+        with mock.patch.object(nico_api, "make_requests_session", return_value=sess):
+            with self.assertRaises(nico_api.MylistError):
+                nico_api.fetch_my_mylists()
+
+    def test_401_is_login_error(self):
+        sess = _FakeSession(get_res=_FakeResponse({}, status_code=401))
+        with mock.patch.object(nico_api, "make_requests_session", return_value=sess):
+            with self.assertRaises(nico_api.MylistError) as ctx:
+                nico_api.fetch_my_mylists()
+        self.assertIn("ログイン", ctx.exception.message)
+
+
+class AddToMylistTest(unittest.TestCase):
+    def test_posts_item_id(self):
+        sess = _FakeSession(post_res=_FakeResponse({}, status_code=201))
+        with mock.patch.object(nico_api, "make_requests_session", return_value=sess):
+            msg = nico_api.add_video_to_mylist("55", "sm9")
+        self.assertIn("追加しました", msg)
+        url, body = sess.post_calls[0]
+        self.assertTrue(url.endswith("/v1/users/me/mylists/55/items"))
+        self.assertEqual(body, {"itemId": "sm9"})
+
+    def test_duplicate_is_reported(self):
+        payload = {"meta": {"status": 400, "errorCode": "MYLIST_ALREADY_EXISTS"}}
+        sess = _FakeSession(post_res=_FakeResponse(payload, status_code=400))
+        with mock.patch.object(nico_api, "make_requests_session", return_value=sess):
+            with self.assertRaises(nico_api.MylistError) as ctx:
+                nico_api.add_video_to_mylist("55", "sm9")
+        self.assertIn("すでに", ctx.exception.message)
+
+    def test_401_is_login_error(self):
+        sess = _FakeSession(post_res=_FakeResponse({}, status_code=401))
+        with mock.patch.object(nico_api, "make_requests_session", return_value=sess):
+            with self.assertRaises(nico_api.MylistError) as ctx:
+                nico_api.add_video_to_mylist("55", "sm9")
+        self.assertIn("ログイン", ctx.exception.message)
+
+
+# ---------------------------------------------------------------- パネル側
+class MypageTabStaticTest(unittest.TestCase):
+    def setUp(self):
+        self.src = _src("nico_panel.py")
+
+    def test_mypage_tab_is_built_last(self):
+        # 既存タブの番号（検索=3）を変えないよう、マイページは最後に追加する
+        self.assertIn("self._build_mypage_tab()", self.src)
+        self.assertIn('addTab(w, "👤 マイページ")', self.src)
+        self.assertLess(self.src.index("self._build_search_tab()"),
+                        self.src.index("self._build_mypage_tab()"))
+
+    def test_mypage_has_mylist_follow_switch(self):
+        self.assertIn('QPushButton("マイリスト")', self.src)
+        self.assertIn('QPushButton("フォロー")', self.src)
+        self.assertIn("def _set_mypage_view", self.src)
+
+    def test_mypage_loads_on_first_open(self):
+        self.assertIn("if idx == 4 and not self.mypage_loaded_once:", self.src)
+        self.assertIn("nico_api.fetch_my_mylists()", self.src)
+        self.assertIn("nico_api.fetch_mylist_videos(mid, pg)", self.src)
+
+    def test_mylist_videos_play_with_queue(self):
+        self.assertIn("play_queue_requested = Signal(str, list, int)", self.src)
+        self.assertIn("self.play_queue_requested.emit(ids[index], list(ids), index)",
+                      self.src)
+
+    def test_row_context_menu_adds_to_mylist(self):
+        self.assertIn("mylist_menu_requested = Signal(str, object)", self.src)
+        self.assertIn('sub = menu.addMenu("マイリストに追加")', self.src)
+        self.assertIn("nico_api.add_video_to_mylist(mylist_id, video_id)", self.src)
+
+
+# ---------------------------------------------------------------- 本体側
+def _import_player_module():
+    """mpv / yt_dlp をダミーに差し替えて nico_player を読み込む（GUI は作らない）"""
+    for name in ("mpv", "yt_dlp"):
+        if name in sys.modules:
+            continue
+        try:
+            __import__(name)
+        except Exception:
+            stub = types.ModuleType(name)
+
+            class _MPV(dict):
+                def __init__(self, **kwargs):
+                    super().__init__(kwargs)
+
+                def __getattr__(self, attr):
+                    return mock.Mock()
+
+            stub.MPV = _MPV
+            stub.YoutubeDL = mock.Mock
+            stub.utils = mock.Mock()
+            sys.modules[name] = stub
+    try:
+        import nico_player
+    except Exception:
+        return None
+    return nico_player
+
+
+class ContplayStaticTest(unittest.TestCase):
+    def setUp(self):
+        self.src = _src("nico_player.py")
+
+    def test_contplay_button_next_to_repeat(self):
+        self.assertIn("self.contplay_btn = QPushButton()", self.src)
+        self.assertIn("self.contplay_btn.setCheckable(True)", self.src)
+        bar = self.src.index("ctrl_bar.addWidget(self.repeat_btn)")
+        self.assertIn("ctrl_bar.addWidget(self.contplay_btn)",
+                      self.src[bar:bar + 200])
+
+    def test_panel_queue_signal_is_connected(self):
+        self.assertIn("self.panel.play_queue_requested.connect(self.play_from_queue)",
+                      self.src)
+
+    def test_end_file_emits_queue_next(self):
+        self.assertIn("queue_next_requested = Signal()", self.src)
+        self.assertIn("self.signals.queue_next_requested.emit()", self.src)
+        self.assertIn("_is_natural_end(event, self.current_pos, self.duration_sec)",
+                      self.src)
+
+    def test_plain_load_clears_queue(self):
+        block = self.src[self.src.index("def load_video"):]
+        block = block[:block.index("def worker")]
+        self.assertIn("if not self._queue_hop:", block)
+        self.assertIn("self._play_queue = []", block)
+
+    def test_next_respects_toggles(self):
+        block = self.src[self.src.index("def _on_queue_next_requested"):]
+        block = block[:block.index("self.load_video(self._play_queue[nxt])")]
+        self.assertIn("self.contplay_btn.isChecked()", block)
+        self.assertIn("self.repeat_btn.isChecked()", block)
+
+
+class NaturalEndTest(unittest.TestCase):
+    """_is_natural_end: 理由が取れればそれを、取れなければ位置で判定する"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = _import_player_module()
+
+    def setUp(self):
+        if self.mod is None:
+            self.skipTest("nico_player を読み込めない環境")
+
+    def test_reason_eof_is_natural(self):
+        ev = types.SimpleNamespace(data={"reason": 0})
+        self.assertTrue(self.mod._is_natural_end(ev, 12.0, 600.0))
+
+    def test_reason_stop_is_not_natural(self):
+        ev = types.SimpleNamespace(data={"reason": 2})
+        self.assertFalse(self.mod._is_natural_end(ev, 599.0, 600.0))
+
+    def test_reason_attribute_style(self):
+        ev = types.SimpleNamespace(data=types.SimpleNamespace(reason=0))
+        self.assertTrue(self.mod._is_natural_end(ev, 0.0, 600.0))
+
+    def test_no_reason_uses_position(self):
+        ev = types.SimpleNamespace(data=None)
+        self.assertTrue(self.mod._is_natural_end(ev, 599.0, 600.0))
+        self.assertFalse(self.mod._is_natural_end(ev, 300.0, 600.0))
+
+    def test_no_reason_short_video_is_not_natural(self):
+        ev = types.SimpleNamespace(data=None)
+        self.assertFalse(self.mod._is_natural_end(ev, 9.5, 10.0))
+
+
+class ContplayIconTest(unittest.TestCase):
+    def test_icon_registered(self):
+        src = _src("nico_icons.py")
+        self.assertIn('"contplay"', src)
+        self.assertIn('elif name == "contplay":', src)
+
+
+if __name__ == "__main__":
+    unittest.main()

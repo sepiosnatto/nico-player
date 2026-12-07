@@ -7,7 +7,7 @@ import threading
 import requests
 from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtCore import Qt, Signal, QObject, QSize, QEvent, QRect, QPoint, QTimer
-from PySide6.QtGui import QPixmap, QIcon, QFontMetrics
+from PySide6.QtGui import QPixmap, QIcon, QFontMetrics, QCursor
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QPushButton,
     QListWidget, QListWidgetItem, QLineEdit, QComboBox, QLabel,
@@ -84,6 +84,8 @@ class VideoRowWidget(QWidget):
     play_requested = Signal(str)
     owner_requested = Signal(str, str, str)  # owner_id, owner_name, owner_type
     profile_requested = Signal(str)          # ブラウザで開くURL
+    # 右クリックメニュー（マイリストに追加）の組み立てはパネル側が行う
+    mylist_menu_requested = Signal(str, object)  # video_id, 画面上の位置(QPoint)
 
     ROW_HEIGHT = 82
     THUMB_W, THUMB_H = 112, 63
@@ -104,6 +106,11 @@ class VideoRowWidget(QWidget):
         # しておかないと、行ごとに黒い箱が乗ったように見えてしまう。
         self.setStyleSheet("background: transparent;")
         self.setFixedHeight(self.ROW_HEIGHT)
+        # 右クリックメニューはパネル側（マイリスト一覧の持ち主）が組み立てる
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(
+            lambda pos: self.mylist_menu_requested.emit(
+                self.video_id, self.mapToGlobal(pos)))
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(4, 2, 6, 2)
@@ -317,6 +324,11 @@ class PanelSignals(QObject):
     # 取得元は "account"（ニコ動のアカウント履歴）か "local"（このアプリで観た履歴）
     history_loaded = Signal(list, str)
     search_loaded = Signal(int, list, str, bool)
+    # マイページ: 自分のマイリスト一覧 / マイリストの中身（名前, 動画, 総件数, 次ページ有無）
+    my_mylists_loaded = Signal(list)
+    my_mylist_videos_loaded = Signal(str, list, int, bool)
+    # マイリスト追加などの結果（画面に出す短い文言）
+    mylist_notice = Signal(str)
     thumb_ready = Signal(object, str, bytes)
     owner_icon_ready = Signal(object, str, bytes)
     error = Signal(str)
@@ -664,6 +676,8 @@ class TagButton(QPushButton):
 
 class SidePanelWidget(QWidget):
     play_requested = Signal(str)
+    # リスト内再生（連続再生用）: (動画ID, キュー全体の動画ID列, キュー内の位置)
+    play_queue_requested = Signal(str, list, int)
     seek_requested = Signal(float)
     detach_toggled = Signal(bool)
     magnet_toggled = Signal(bool)
@@ -684,6 +698,9 @@ class SidePanelWidget(QWidget):
         self.signals.home_loaded.connect(self._on_home_loaded)
         self.signals.history_loaded.connect(self._on_history_loaded)
         self.signals.search_loaded.connect(self._on_search_loaded)
+        self.signals.my_mylists_loaded.connect(self._on_my_mylists_loaded)
+        self.signals.my_mylist_videos_loaded.connect(self._on_my_mylist_videos_loaded)
+        self.signals.mylist_notice.connect(self._on_mylist_notice)
         self.signals.thumb_ready.connect(self._on_thumb_ready)
         self.signals.owner_icon_ready.connect(self._on_owner_icon_ready)
         self.signals.error.connect(self._on_error)
@@ -697,6 +714,15 @@ class SidePanelWidget(QWidget):
         self.search_total = 0
         self.search_owner_name = ""
         self.current_owner_id = ""
+        # マイページタブの状態
+        self.mypage_loaded_once = False
+        self.mypage_view = "mylist"
+        self.my_mylists = []
+        self.current_mylist_id = ""
+        self.current_mylist_name = ""
+        self.mylist_page = 1
+        self.mylist_has_next = False
+        self._mylist_page_ids = []
         self._last_desc_html = ""
         self._current_theme = "light"
 
@@ -782,6 +808,7 @@ class SidePanelWidget(QWidget):
         self._build_comment_info_tab()
         self._build_history_tab()
         self._build_search_tab()
+        self._build_mypage_tab()
 
         # パネルの一番下: アップデートのお知らせ。
         # 新しいバージョンが見つかったときだけ小さく出し、通常時は行ごと
@@ -846,6 +873,8 @@ class SidePanelWidget(QWidget):
     def _on_tab_changed(self, idx: int):
         if idx == 2 and not self.history_loaded_once:
             self.load_history()
+        if idx == 4 and not self.mypage_loaded_once:
+            self.load_my_mylists()
 
     def switch_to_comment_tab(self):
         self.tabs.setCurrentIndex(1)
@@ -938,12 +967,20 @@ class SidePanelWidget(QWidget):
         self.owner_icon_cache[url] = pix
         self._apply_owner_icon(target, pix)
 
-    def _make_video_row(self, video: dict) -> "VideoRowWidget":
-        """動画1件分の行（再生・投稿者リンク・サムネ・アイコン）を作って繋ぐ"""
+    def _make_video_row(self, video: dict, play_handler=None) -> "VideoRowWidget":
+        """動画1件分の行（再生・投稿者リンク・サムネ・アイコン）を作って繋ぐ
+
+        play_handler を渡すと、行の再生シグナルはそちらへ繋ぐ
+        （マイリストの中身など、連続再生のキュー付きで再生したい一覧用）。
+        """
         row = VideoRowWidget(video, self._current_theme)
-        row.play_requested.connect(self.play_requested.emit)
+        if play_handler is None:
+            row.play_requested.connect(self.play_requested.emit)
+        else:
+            row.play_requested.connect(play_handler)
         row.owner_requested.connect(self.open_owner_videos)
         row.profile_requested.connect(webbrowser.open)
+        row.mylist_menu_requested.connect(self._show_mylist_menu)
         self._queue_thumb(row, video.get("thumb", ""), video.get("id", ""))
         self._queue_owner_icon(row, video.get("owner_icon_url", ""))
         return row
@@ -1651,6 +1688,256 @@ class SidePanelWidget(QWidget):
             row = self._make_video_row(v)
             self.search_list.setItemWidget(item, row)
 
+    # --- 5. マイページタブ（マイリスト／フォロー） ---
+    def _build_mypage_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(4)
+
+        top = QHBoxLayout()
+        self.btn_mypage_mylist = QPushButton("マイリスト")
+        self.btn_mypage_follow = QPushButton("フォロー")
+        self.btn_mypage_ref = QPushButton("🔄")
+        self.btn_mypage_ref.setFixedWidth(36)
+        self.btn_mypage_mylist.clicked.connect(lambda: self._set_mypage_view("mylist"))
+        self.btn_mypage_follow.clicked.connect(lambda: self._set_mypage_view("follow"))
+        self.btn_mypage_ref.clicked.connect(self._refresh_mypage)
+        top.addWidget(self.btn_mypage_mylist)
+        top.addWidget(self.btn_mypage_follow)
+        top.addWidget(self.btn_mypage_ref)
+        lay.addLayout(top)
+
+        self.mypage_stack = QStackedWidget()
+        lay.addWidget(self.mypage_stack, 1)
+
+        # マイリスト側: 「一覧」ページと「中身」ページの2段構え
+        self.mylist_stack = QStackedWidget()
+        self.mypage_stack.addWidget(self.mylist_stack)
+
+        list_page = QWidget()
+        lp = QVBoxLayout(list_page)
+        lp.setContentsMargins(0, 0, 0, 0)
+        self.mypage_status = QLabel("自分のマイリスト（ログインが必要です）")
+        self.mypage_status.setStyleSheet("color: #888; font-size: 11px;")
+        lp.addWidget(self.mypage_status)
+        self.mylist_list = QListWidget()
+        self.mylist_list.setWordWrap(True)
+        self.mylist_list.setSpacing(3)
+        self.mylist_list.itemClicked.connect(self._on_mylist_list_clicked)
+        lp.addWidget(self.mylist_list, 1)
+        self.mylist_stack.addWidget(list_page)
+
+        videos_page = QWidget()
+        vp = QVBoxLayout(videos_page)
+        vp.setContentsMargins(0, 0, 0, 0)
+        vp.setSpacing(4)
+        head = QHBoxLayout()
+        self.mylist_back_btn = QPushButton("← 一覧へ")
+        self.mylist_back_btn.clicked.connect(
+            lambda: self.mylist_stack.setCurrentIndex(0))
+        self.mylist_title_lbl = QLabel("")
+        self.mylist_title_lbl.setStyleSheet("font-size: 12px; font-weight: bold;")
+        self.mylist_play_top_btn = QPushButton("先頭から")
+        self.mylist_play_top_btn.setToolTip(
+            "先頭の動画から再生します（連続再生がオンなら、そのまま順番に進みます）")
+        self.mylist_play_top_btn.clicked.connect(self._play_mylist_from_top)
+        head.addWidget(self.mylist_back_btn)
+        head.addWidget(self.mylist_title_lbl, 1)
+        head.addWidget(self.mylist_play_top_btn)
+        vp.addLayout(head)
+        self.mylist_videos_status = QLabel("")
+        self.mylist_videos_status.setStyleSheet("color: #888; font-size: 11px;")
+        vp.addWidget(self.mylist_videos_status)
+        self.mylist_videos = QListWidget()
+        self.mylist_videos.setIconSize(QSize(112, 63))
+        self.mylist_videos.setWordWrap(True)
+        self.mylist_videos.setSpacing(3)
+        vp.addWidget(self.mylist_videos, 1)
+        pager = QHBoxLayout()
+        self.mylist_prev_btn = QPushButton("前へ")
+        self.mylist_page_lbl = QLabel("1ページ")
+        self.mylist_page_lbl.setAlignment(Qt.AlignCenter)
+        self.mylist_next_btn = QPushButton("次へ")
+        self.mylist_prev_btn.clicked.connect(lambda: self._change_mylist_page(-1))
+        self.mylist_next_btn.clicked.connect(lambda: self._change_mylist_page(1))
+        pager.addWidget(self.mylist_prev_btn)
+        pager.addWidget(self.mylist_page_lbl, 1)
+        pager.addWidget(self.mylist_next_btn)
+        vp.addLayout(pager)
+        self.mylist_stack.addWidget(videos_page)
+
+        # フォロー側: 中身（フォロー中リスト→投稿者ビュー）は次のステップで実装する
+        follow_page = QWidget()
+        fp = QVBoxLayout(follow_page)
+        fp.setContentsMargins(0, 0, 0, 0)
+        follow_lbl = QLabel(
+            "フォロー中リストは次のステップで実装します。\n"
+            "（フォロー中の投稿者一覧 → 投稿者ビュー → シリーズ、の順で追加予定です）")
+        follow_lbl.setStyleSheet("color: #888; font-size: 11px;")
+        follow_lbl.setWordWrap(True)
+        fp.addWidget(follow_lbl)
+        fp.addStretch(1)
+        self.mypage_stack.addWidget(follow_page)
+
+        self.tabs.addTab(w, "👤 マイページ")
+
+    def _set_mypage_view(self, view: str):
+        self.mypage_view = view
+        self.mypage_stack.setCurrentIndex(0 if view == "mylist" else 1)
+
+    def _refresh_mypage(self):
+        if self.mypage_view != "mylist":
+            return
+        if self.mylist_stack.currentIndex() == 1 and self.current_mylist_id:
+            self.load_mylist_videos(self.mylist_page)
+        else:
+            self.load_my_mylists()
+
+    def load_my_mylists(self):
+        self.mypage_loaded_once = True
+        self.mypage_status.setText("マイリストを読み込み中...")
+
+        def worker():
+            try:
+                mylists = nico_api.fetch_my_mylists()
+                self.signals.my_mylists_loaded.emit(mylists)
+            except Exception as e:
+                msg = getattr(e, "message", "") or f"マイリスト取得エラー: {e}"
+                self.signals.error.emit(msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_my_mylists_loaded(self, mylists: list):
+        self.my_mylists = [
+            m for m in mylists if isinstance(m, dict) and m.get("id")]
+        self.mylist_list.clear()
+        if not self.my_mylists:
+            self.mypage_status.setText("マイリストがありません")
+            return
+        self.mypage_status.setText(
+            f"マイリスト {len(self.my_mylists)}件（クリックで中身を表示）")
+        for m in self.my_mylists:
+            item = QListWidgetItem(
+                f"{m.get('name', '')}（{m.get('item_count', 0)}件）")
+            item.setData(Qt.UserRole, m["id"])
+            self.mylist_list.addItem(item)
+
+    def _on_mylist_list_clicked(self, item):
+        mid = item.data(Qt.UserRole)
+        if not mid:
+            return
+        name = next(
+            (m.get("name", "") for m in self.my_mylists
+             if m.get("id") == str(mid)), "")
+        self.open_mylist(str(mid), name)
+
+    def open_mylist(self, mylist_id: str, name: str = ""):
+        self.current_mylist_id = mylist_id
+        self.current_mylist_name = name
+        self.mylist_title_lbl.setText(name or "マイリスト")
+        self.mylist_stack.setCurrentIndex(1)
+        self.load_mylist_videos(1)
+
+    def load_mylist_videos(self, page: int):
+        if not self.current_mylist_id:
+            return
+        try:
+            self.mylist_page = max(1, int(page))
+        except (TypeError, ValueError):
+            self.mylist_page = 1
+        self.mylist_videos_status.setText("読み込み中...")
+        self.mylist_videos.clear()
+        mid = self.current_mylist_id
+        pg = self.mylist_page
+
+        def worker():
+            try:
+                name, total, has_next, items = nico_api.fetch_mylist_videos(mid, pg)
+                self.signals.my_mylist_videos_loaded.emit(name, items, total, has_next)
+            except Exception as e:
+                self.signals.error.emit(f"マイリスト取得エラー: {e}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_my_mylist_videos_loaded(self, name: str, items: list,
+                                   total: int, has_next: bool):
+        if name:
+            self.current_mylist_name = name
+            self.mylist_title_lbl.setText(name)
+        self.mylist_has_next = bool(has_next)
+        self.mylist_page_lbl.setText(f"{self.mylist_page}ページ")
+        self.mylist_prev_btn.setEnabled(self.mylist_page > 1)
+        self.mylist_next_btn.setEnabled(bool(has_next))
+        valid = [v for v in items if isinstance(v, dict) and v.get("id")]
+        self._mylist_page_ids = [v["id"] for v in valid]
+        self.mylist_videos_status.setText(
+            f"全{total}件（クリックで再生。連続再生オンなら順番に進みます）")
+        self.mylist_videos.clear()
+        for i, v in enumerate(valid):
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, v["id"])
+            item.setSizeHint(QSize(0, VideoRowWidget.ROW_HEIGHT))
+            self.mylist_videos.addItem(item)
+            # 再生はキュー付き（このページの一覧と位置を本体へ渡す）
+            row = self._make_video_row(
+                v, play_handler=lambda _vid, i=i: self._play_mylist_at(i))
+            self.mylist_videos.setItemWidget(item, row)
+
+    def _play_mylist_at(self, index: int):
+        ids = self._mylist_page_ids
+        if 0 <= index < len(ids):
+            self.play_queue_requested.emit(ids[index], list(ids), index)
+
+    def _play_mylist_from_top(self):
+        self._play_mylist_at(0)
+
+    def _change_mylist_page(self, delta: int):
+        page = self.mylist_page + delta
+        if page < 1 or (delta > 0 and not self.mylist_has_next):
+            return
+        self.load_mylist_videos(page)
+
+    # --- マイリストへの追加（動画行の右クリック） ---
+    def _show_mylist_menu(self, video_id: str, global_pos):
+        if not video_id:
+            return
+        menu = QMenu(self)
+        sub = menu.addMenu("マイリストに追加")
+        if self.my_mylists:
+            for m in self.my_mylists:
+                act = sub.addAction(m.get("name", ""))
+                act.triggered.connect(
+                    lambda _checked=False, mid=m["id"], name=m.get("name", ""):
+                        self._add_to_mylist(mid, name, video_id))
+        elif not self.mypage_loaded_once:
+            act = sub.addAction("（マイリストを読み込み中…）")
+            act.setEnabled(False)
+            # 次に開いたときには一覧が出るよう、先に読み込んでおく
+            self.load_my_mylists()
+        else:
+            act = sub.addAction("（マイリストがありません）")
+            act.setEnabled(False)
+        menu.exec(global_pos)
+
+    def _add_to_mylist(self, mylist_id: str, mylist_name: str, video_id: str):
+        def worker():
+            try:
+                nico_api.add_video_to_mylist(mylist_id, video_id)
+                self.signals.mylist_notice.emit(f"「{mylist_name}」に追加しました")
+            except Exception as e:
+                msg = getattr(e, "message", "") or f"追加できませんでした: {e}"
+                self.signals.mylist_notice.emit(msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_mylist_notice(self, text: str):
+        if not text:
+            return
+        QToolTip.showText(QCursor.pos(), text, self)
+        if hasattr(self, "mypage_status"):
+            self.mypage_status.setText(text)
+
     def _on_video_item_activated(self, item: QListWidgetItem):
         """（予備）リスト項目から直接再生する。今は itemClicked に繋いでいない"""
         vid = item.data(Qt.UserRole)
@@ -1687,4 +1974,8 @@ class SidePanelWidget(QWidget):
         self.home_status.setText(msg)
         self.history_status.setText(msg)
         self.search_status.setText(msg)
+        if hasattr(self, "mypage_status"):
+            self.mypage_status.setText(msg)
+        if hasattr(self, "mylist_videos_status"):
+            self.mylist_videos_status.setText(msg)
         print(msg)
