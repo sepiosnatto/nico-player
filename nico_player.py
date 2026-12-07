@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QPushButton, QSlider, QLabel, QSplitter, QMessageBox,
     QDialog, QProgressDialog, QTextBrowser, QFrame, QCheckBox, QComboBox,
     QTextEdit, QPlainTextEdit, QAbstractSpinBox, QAbstractSlider,
-    QAbstractItemView,
+    QAbstractItemView, QStyle, QStyleOptionSlider,
 )
 # QtWebEngine（Chromium）の読み込みは起動を大きく遅くするので、
 # ログイン画面を初めて開くときまで遅延させる（_load_webengine）。
@@ -403,6 +403,60 @@ class YtdlLogger:
 
     def error(self, msg):
         _log(f"[yt-dlp:err] {msg}")
+
+
+class ClickSeekSlider(QSlider):
+    """クリックした位置へ直接ジャンプするシークバー
+
+    標準の QSlider は溝をクリックしてもページステップ分しか動かない。
+    ここでは押した位置から値を計算してその場でセットし、確定は既存の
+    sliderPressed / sliderReleased（on_seek_start / on_seek_end）に委ねる。
+    そのため on_seek_end 経由のシークは従来通り seek_to → _concat_seek に
+    乗り、連結配信の遠距離シーク（?start= で連結し直し）も効く。
+    ドラッグ中はマウス移動に追随して値を更新する（シーク自体は離した時点）。
+    """
+
+    def _set_value_from_pos(self, x: float):
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        style = self.style()
+        groove = style.subControlRect(
+            QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        handle = style.subControlRect(
+            QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+        track = groove.width() - handle.width()
+        if track <= 0:
+            return
+        pos = x - groove.x() - handle.width() / 2.0
+        ratio = min(1.0, max(0.0, pos / track))
+        if self.invertedAppearance():
+            ratio = 1.0 - ratio
+        span = self.maximum() - self.minimum()
+        self.setValue(self.minimum() + round(ratio * span))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._set_value_from_pos(event.position().x())
+            self.setSliderDown(True)
+            self.sliderPressed.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.isSliderDown() and (event.buttons() & Qt.LeftButton):
+            self._set_value_from_pos(event.position().x())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.isSliderDown():
+            self.setSliderDown(False)
+            self.sliderReleased.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class ExitFsOverlay(QWidget):
@@ -1291,7 +1345,7 @@ class NicoPlayerWindow(QMainWindow):
         self.speed_combo.setCurrentIndex(_speed_idx if _speed_idx >= 0 else 2)
         self.speed_combo.currentIndexChanged.connect(self._on_speed_combo_changed)
 
-        self.seek_slider = QSlider(Qt.Horizontal)
+        self.seek_slider = ClickSeekSlider(Qt.Horizontal)
         self.seek_slider.setRange(0, 1000)
         # ウィンドウを狭くしてもシークバーが潰れないように下限を設ける
         # （これ以上はウィンドウ自体が縮まない）

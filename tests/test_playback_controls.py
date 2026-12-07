@@ -65,7 +65,7 @@ class RepeatButtonTest(unittest.TestCase):
         )
 
     def test_button_is_icon_only_and_toggle(self):
-        block = _block(self.ctrl, "self.repeat_btn = QPushButton", "self.seek_slider = QSlider")
+        block = _block(self.ctrl, "self.repeat_btn = QPushButton", "self.seek_slider = ClickSeekSlider")
         self.assertIn("QPushButton()", block)
         self.assertIn("setCheckable(True)", block)
         self.assertIn("setChecked(False)", block)
@@ -309,6 +309,25 @@ def _import_window():
     except Exception:
         return None
     return nico_player.NicoPlayerWindow
+
+
+class ClickSeekSliderTest(unittest.TestCase):
+    """シークバーはクリックした位置へ直接ジャンプする（ClickSeekSlider）"""
+
+    def setUp(self):
+        self.src = _src()
+
+    def test_seek_slider_is_click_seek(self):
+        self.assertIn("class ClickSeekSlider(QSlider)", self.src)
+        self.assertIn("self.seek_slider = ClickSeekSlider(Qt.Horizontal)", self.src)
+
+    def test_click_seek_rides_existing_seek_path(self):
+        """確定は従来の sliderPressed/sliderReleased → on_seek_end に委ねる"""
+        self.assertIn("self.seek_slider.sliderPressed.connect(self.on_seek_start)", self.src)
+        self.assertIn("self.seek_slider.sliderReleased.connect(self.on_seek_end)", self.src)
+        block = _block(self.src, "def on_seek_end", "def closeEvent")
+        self.assertIn("self.seek_slider.value()", block)
+        self.assertIn("self.seek_to(target)", block)
 
 
 if __name__ == "__main__":

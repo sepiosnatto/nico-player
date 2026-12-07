@@ -977,7 +977,8 @@ class SidePanelWidget(QWidget):
         self.home_list.setIconSize(QSize(112, 63))
         self.home_list.setWordWrap(True)
         self.home_list.setSpacing(3)
-        self.home_list.itemClicked.connect(self._on_video_item_activated)
+        # 行は VideoRowWidget がクリックを受ける（itemClicked は使わない）。
+        # 投稿者名・アイコンのクリックで親の再生シグナルが発火しないようにする。
         lay.addWidget(self.home_list, 1)
         self.tabs.addTab(w, "🏠 ホーム")
 
@@ -999,13 +1000,17 @@ class SidePanelWidget(QWidget):
         self.home_list.clear()
         self.home_status.setText(f"{len(items)}件表示中（クリックで再生）")
         for v in items:
-            meta = f"{v['owner']}  {v['date']}" if v["owner"] else v["date"]
-            if v["view"]:
-                meta += f"  ▶{v['view']:,} 💬{v['comment']:,}"
-            item = QListWidgetItem(f"{v['title']}\n{meta}")
-            item.setData(Qt.UserRole, v["id"])
+            if not isinstance(v, dict) or not v.get("id"):
+                continue
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, v.get("id", ""))
+            item.setSizeHint(QSize(0, VideoRowWidget.ROW_HEIGHT))
             self.home_list.addItem(item)
-            self._queue_thumb(item, v.get("thumb", ""), v.get("id", ""))
+            # 検索・履歴と同じ行ウィジェットを使う: タイトルやサムネイルで
+            # 再生、投稿者名・アイコンでその投稿者の動画一覧へ飛べる。
+            # サムネイルと投稿者アイコンは _make_video_row 側で遅延読み込みする。
+            row = self._make_video_row(v)
+            self.home_list.setItemWidget(item, row)
 
     # --- 2. コメント＆概要・タグ統合タブ ---
     def _build_comment_info_tab(self):

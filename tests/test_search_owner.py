@@ -422,5 +422,18 @@ class HistoryRowTest(unittest.TestCase):
         self.assertEqual([v["id"] for v in captured.get("items", [])], ["sm3"])
 
 
+class HomeListSourceTest(unittest.TestCase):
+    """ホーム（おすすめ／フォロー新着）も検索・履歴と同じ投稿者リンク付きの行を使う"""
+
+    def test_home_rows_use_row_widgets(self):
+        src = _src()
+        self.assertIn("self.home_list.setItemWidget(item, row)", src)
+
+    def test_home_does_not_use_item_clicked_for_playback(self):
+        """行ウィジェット化に合わせて itemClicked は外す（二重再生の防止）"""
+        src = _src()
+        self.assertNotIn("self.home_list.itemClicked", src)
+
+
 if __name__ == "__main__":
     unittest.main()
