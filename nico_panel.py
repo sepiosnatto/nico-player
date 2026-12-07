@@ -324,9 +324,9 @@ class PanelSignals(QObject):
     # 取得元は "account"（ニコ動のアカウント履歴）か "local"（このアプリで観た履歴）
     history_loaded = Signal(list, str)
     search_loaded = Signal(int, list, str, bool)
-    # マイページ: 自分のマイリスト一覧 / マイリストの中身（名前, 動画, 総件数, 次ページ有無）
+    # マイページ: 自分のマイリスト一覧 / マイリストの中身（名前, 全件の動画）
     my_mylists_loaded = Signal(list)
-    my_mylist_videos_loaded = Signal(str, list, int, bool)
+    my_mylist_contents_loaded = Signal(str, list)
     # マイリスト追加などの結果（画面に出す短い文言）
     mylist_notice = Signal(str)
     thumb_ready = Signal(object, str, bytes)
@@ -699,7 +699,7 @@ class SidePanelWidget(QWidget):
         self.signals.history_loaded.connect(self._on_history_loaded)
         self.signals.search_loaded.connect(self._on_search_loaded)
         self.signals.my_mylists_loaded.connect(self._on_my_mylists_loaded)
-        self.signals.my_mylist_videos_loaded.connect(self._on_my_mylist_videos_loaded)
+        self.signals.my_mylist_contents_loaded.connect(self._on_my_mylist_contents_loaded)
         self.signals.mylist_notice.connect(self._on_mylist_notice)
         self.signals.thumb_ready.connect(self._on_thumb_ready)
         self.signals.owner_icon_ready.connect(self._on_owner_icon_ready)
@@ -723,6 +723,8 @@ class SidePanelWidget(QWidget):
         self.mylist_page = 1
         self.mylist_has_next = False
         self._mylist_page_ids = []
+        # 開いているマイリストの中身（全件。ページ送りはこの場で切り出す）
+        self._mylist_all_items = []
         self._last_desc_html = ""
         self._current_theme = "light"
 
@@ -1790,7 +1792,7 @@ class SidePanelWidget(QWidget):
         if self.mypage_view != "mylist":
             return
         if self.mylist_stack.currentIndex() == 1 and self.current_mylist_id:
-            self.load_mylist_videos(self.mylist_page)
+            self.load_mylist_contents()
         else:
             self.load_my_mylists()
 
@@ -1837,44 +1839,54 @@ class SidePanelWidget(QWidget):
         self.current_mylist_name = name
         self.mylist_title_lbl.setText(name or "マイリスト")
         self.mylist_stack.setCurrentIndex(1)
-        self.load_mylist_videos(1)
+        self.mylist_page = 1
+        self.load_mylist_contents()
 
-    def load_mylist_videos(self, page: int):
+    def load_mylist_contents(self):
         if not self.current_mylist_id:
             return
-        try:
-            self.mylist_page = max(1, int(page))
-        except (TypeError, ValueError):
-            self.mylist_page = 1
         self.mylist_videos_status.setText("読み込み中...")
         self.mylist_videos.clear()
         mid = self.current_mylist_id
-        pg = self.mylist_page
+        entry = next(
+            (m for m in self.my_mylists if m.get("id") == mid), {})
 
         def worker():
             try:
-                name, total, has_next, items = nico_api.fetch_mylist_videos(mid, pg)
-                self.signals.my_mylist_videos_loaded.emit(name, items, total, has_next)
+                name, items = nico_api.fetch_my_mylist_contents(
+                    mid, entry.get("sort_key", ""), entry.get("sort_order", ""))
+                self.signals.my_mylist_contents_loaded.emit(name, items)
             except Exception as e:
-                self.signals.error.emit(f"マイリスト取得エラー: {e}")
+                msg = getattr(e, "message", "") or f"マイリスト取得エラー: {e}"
+                self.signals.error.emit(msg)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_my_mylist_videos_loaded(self, name: str, items: list,
-                                   total: int, has_next: bool):
+    def _on_my_mylist_contents_loaded(self, name: str, items: list):
         if name:
             self.current_mylist_name = name
             self.mylist_title_lbl.setText(name)
-        self.mylist_has_next = bool(has_next)
+        self._mylist_all_items = [
+            v for v in items if isinstance(v, dict) and v.get("id")]
+        # 更新などで件数が減っていたら、ページ位置を範囲内に収める
+        last_page = max(1, -(-len(self._mylist_all_items) // 100))
+        if self.mylist_page > last_page:
+            self.mylist_page = last_page
+        self._render_mylist_page()
+
+    def _render_mylist_page(self):
+        total = len(self._mylist_all_items)
+        start = (self.mylist_page - 1) * 100
+        page_items = self._mylist_all_items[start:start + 100]
+        self.mylist_has_next = start + 100 < total
         self.mylist_page_lbl.setText(f"{self.mylist_page}ページ")
         self.mylist_prev_btn.setEnabled(self.mylist_page > 1)
-        self.mylist_next_btn.setEnabled(bool(has_next))
-        valid = [v for v in items if isinstance(v, dict) and v.get("id")]
-        self._mylist_page_ids = [v["id"] for v in valid]
+        self.mylist_next_btn.setEnabled(self.mylist_has_next)
+        self._mylist_page_ids = [v["id"] for v in page_items]
         self.mylist_videos_status.setText(
             f"全{total}件（クリックで再生。連続再生オンなら順番に進みます）")
         self.mylist_videos.clear()
-        for i, v in enumerate(valid):
+        for i, v in enumerate(page_items):
             item = QListWidgetItem()
             item.setData(Qt.UserRole, v["id"])
             item.setSizeHint(QSize(0, VideoRowWidget.ROW_HEIGHT))
@@ -1896,7 +1908,8 @@ class SidePanelWidget(QWidget):
         page = self.mylist_page + delta
         if page < 1 or (delta > 0 and not self.mylist_has_next):
             return
-        self.load_mylist_videos(page)
+        self.mylist_page = page
+        self._render_mylist_page()
 
     # --- マイリストへの追加（動画行の右クリック） ---
     def _show_mylist_menu(self, video_id: str, global_pos):

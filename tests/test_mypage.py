@@ -90,13 +90,14 @@ class FetchMyMylistsTest(unittest.TestCase):
 
 class AddToMylistTest(unittest.TestCase):
     def test_posts_item_id(self):
+        # 本式は JSON ボディではなくクエリパラメータで itemId を渡す
         sess = _FakeSession(post_res=_FakeResponse({}, status_code=201))
         with mock.patch.object(nico_api, "make_requests_session", return_value=sess):
             msg = nico_api.add_video_to_mylist("55", "sm9")
         self.assertIn("追加しました", msg)
         url, body = sess.post_calls[0]
-        self.assertTrue(url.endswith("/v1/users/me/mylists/55/items"))
-        self.assertEqual(body, {"itemId": "sm9"})
+        self.assertTrue(url.endswith("/v1/users/me/mylists/55/items?itemId=sm9"))
+        self.assertIsNone(body)
 
     def test_duplicate_is_reported(self):
         payload = {"meta": {"status": 400, "errorCode": "MYLIST_ALREADY_EXISTS"}}
@@ -112,6 +113,61 @@ class AddToMylistTest(unittest.TestCase):
             with self.assertRaises(nico_api.MylistError) as ctx:
                 nico_api.add_video_to_mylist("55", "sm9")
         self.assertIn("ログイン", ctx.exception.message)
+
+
+class _UrlRecordingSession(_FakeSession):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.get_urls = []
+
+    def get(self, url, headers=None, timeout=None):
+        self.get_urls.append(url)
+        return self._get_res
+
+
+class FetchMyMylistContentsTest(unittest.TestCase):
+    def test_parses_playlist_items(self):
+        payload = {"data": {
+            "playlist": {"title": "テスト用"},
+            "items": [
+                {"video": {
+                    "id": "sm9", "title": "動画A",
+                    "count": {"view": 10, "comment": 2},
+                    "thumbnail": {"middleUrl": "https://example.com/a.jpg"},
+                    "owner": {"id": 123, "name": "投稿者", "ownerType": "user"},
+                    "registeredAt": "2026-01-02T00:00:00+09:00",
+                }},
+                {"content": {"id": "sm10", "title": "動画B"}},
+                {"id": "sm11", "title": "動画C"},
+            ],
+        }}
+        sess = _UrlRecordingSession(get_res=_FakeResponse(payload))
+        with mock.patch.object(nico_api, "make_requests_session", return_value=sess):
+            name, items = nico_api.fetch_my_mylist_contents("777")
+        self.assertEqual(name, "テスト用")
+        self.assertEqual([v["id"] for v in items], ["sm9", "sm10", "sm11"])
+        self.assertEqual(items[0]["owner"], "投稿者")
+        self.assertEqual(items[0]["owner_id"], "123")
+        self.assertEqual(items[0]["view"], 10)
+        self.assertEqual(items[0]["date"], "2026-01-02")
+        self.assertIn("/v1/playlist/mylist/777", sess.get_urls[0])
+
+    def test_deflist_uses_watch_later(self):
+        sess = _UrlRecordingSession(
+            get_res=_FakeResponse({"data": {"items": []}}))
+        with mock.patch.object(nico_api, "make_requests_session", return_value=sess):
+            nico_api.fetch_my_mylist_contents("deflist")
+        self.assertIn("/v1/playlist/watch-later", sess.get_urls[0])
+
+    def test_403_falls_back_to_public_endpoint(self):
+        sess = _UrlRecordingSession(get_res=_FakeResponse({}, status_code=403))
+        fallback = mock.Mock(return_value=("予備", [{"id": "sm1"}]))
+        with mock.patch.object(nico_api, "make_requests_session", return_value=sess), \
+                mock.patch.object(nico_api, "_fetch_mylist_contents_fallback", fallback):
+            name, items = nico_api.fetch_my_mylist_contents("777")
+        self.assertEqual(name, "予備")
+        self.assertEqual(len(items), 1)
+        fallback.assert_called_once()
 
 
 # ---------------------------------------------------------------- パネル側
@@ -134,7 +190,7 @@ class MypageTabStaticTest(unittest.TestCase):
     def test_mypage_loads_on_first_open(self):
         self.assertIn("if idx == 4 and not self.mypage_loaded_once:", self.src)
         self.assertIn("nico_api.fetch_my_mylists()", self.src)
-        self.assertIn("nico_api.fetch_mylist_videos(mid, pg)", self.src)
+        self.assertIn("nico_api.fetch_my_mylist_contents(", self.src)
 
     def test_mylist_videos_play_with_queue(self):
         self.assertIn("play_queue_requested = Signal(str, list, int)", self.src)

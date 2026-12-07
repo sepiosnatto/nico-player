@@ -1214,8 +1214,107 @@ def fetch_my_mylists() -> list:
             "name": ml.get("name") or "（無題のマイリスト）",
             "description": ml.get("description") or "",
             "item_count": _mylist_count(ml),
+            # そのマイリストの既定の並び順（中身取得時に本家へ合わせる）
+            "sort_key": ml.get("defaultSortKey") or "",
+            "sort_order": ml.get("defaultSortOrder") or "",
         })
     return mylists
+
+
+def _playlist_video(item) -> dict:
+    """プレイリスト API の1件を、行表示用の動画辞書に正規化する
+
+    項目の入れ物は {video: {...}} / {content: {...}} / 動画そのもの、と
+    揺れがあるため、ありそうな順に試して最初に dict が取れたものを使う。
+    """
+    if not isinstance(item, dict):
+        return {}
+    v = item.get("video")
+    if not isinstance(v, dict):
+        v = item.get("content")
+    if not isinstance(v, dict):
+        v = item
+    cnt = v.get("count") if isinstance(v.get("count"), dict) else {}
+    th = v.get("thumbnail")
+    owner = v.get("owner") if isinstance(v.get("owner"), dict) else {}
+    thumb = ""
+    if isinstance(th, dict):
+        thumb = th.get("middleUrl") or th.get("url") or ""
+    elif isinstance(th, str):
+        thumb = th
+    if not thumb:
+        thumb = v.get("thumbnailUrl") or ""
+    return {
+        "id": str(v.get("id") or item.get("id") or ""),
+        "title": v.get("title") or "",
+        "owner": owner.get("name") or "",
+        "owner_id": str(owner.get("id") or ""),
+        "owner_type": owner.get("ownerType") or owner.get("type") or "user",
+        "owner_icon_url": owner.get("iconUrl") or "",
+        "view": cnt.get("view", 0),
+        "comment": cnt.get("comment", 0),
+        "date": (v.get("registeredAt") or "")[:10],
+        "thumb": thumb,
+    }
+
+
+def fetch_my_mylist_contents(mylist_id: str, sort_key: str = "",
+                             sort_order: str = ""):
+    """自分のマイリストの中身を全件取得する。戻り値: (name, items)
+
+    自分のマイリストは、公開用エンドポイント（/v2/mylists/）では
+    非公開分などが 403 になることがあるため、本家の再生で使われる
+    プレイリスト API（/v1/playlist/mylist/）を使う。そちらが使えない
+    ときは公開用エンドポイントへフォールバックする。
+    とりあえずマイリスト（id が "deflist"）は専用の watch-later を使う。
+    """
+    sess = make_requests_session()
+    if not any("user_session" in c.name for c in sess.cookies):
+        raise MylistError(MYLIST_LOGIN_MSG, 401)
+    headers = {"X-Frontend-Id": "6", "X-Frontend-Version": "0"}
+    sk = sort_key or "registeredAt"
+    so = sort_order or "desc"
+    is_deflist = str(mylist_id) == "deflist"
+    if is_deflist:
+        url = ("https://nvapi.nicovideo.jp/v1/playlist/watch-later"
+               f"?sortKey={sk}&sortOrder={so}")
+    else:
+        url = (f"https://nvapi.nicovideo.jp/v1/playlist/mylist/{mylist_id}"
+               f"?sortKey={sk}&sortOrder={so}")
+    res = sess.get(url, headers=headers, timeout=20)
+    if res.status_code in (401, 403):
+        if is_deflist:
+            raise MylistError(MYLIST_LOGIN_MSG, res.status_code)
+        return _fetch_mylist_contents_fallback(mylist_id)
+    res.raise_for_status()
+    data = res.json().get("data", {})
+    playlist = data.get("playlist") if isinstance(data, dict) else None
+    name = ""
+    if isinstance(playlist, dict):
+        name = playlist.get("title") or playlist.get("name") or ""
+    items = []
+    for it in (data.get("items") or []):
+        v = _playlist_video(it)
+        if v.get("id"):
+            items.append(v)
+    if not items and not is_deflist:
+        return _fetch_mylist_contents_fallback(mylist_id, name)
+    return name, items
+
+
+def _fetch_mylist_contents_fallback(mylist_id: str, name: str = ""):
+    """公開用エンドポイント（/v2/mylists/）で中身を全ページたどる予備経路"""
+    items = []
+    page = 1
+    while page <= 10:
+        n, _total, has_next, page_items = fetch_mylist_videos(mylist_id, page)
+        if not name:
+            name = n
+        items.extend(page_items)
+        if not has_next:
+            break
+        page += 1
+    return name, items
 
 
 def add_video_to_mylist(mylist_id: str, video_id: str) -> str:
@@ -1226,14 +1325,17 @@ def add_video_to_mylist(mylist_id: str, video_id: str) -> str:
     sess = make_requests_session()
     if not any("user_session" in c.name for c in sess.cookies):
         raise MylistError(MYLIST_LOGIN_MSG, 401)
+    # 追加は JSON ボディではなくクエリパラメータで itemId を渡すのが本式
+    # （PepperMint+ / ZenzaWatch の実装で確認）。X-Request-With には
+    # 追加元の動画ページを入れる
     res = sess.post(
-        f"https://nvapi.nicovideo.jp/v1/users/me/mylists/{mylist_id}/items",
+        f"https://nvapi.nicovideo.jp/v1/users/me/mylists/{mylist_id}/items"
+        f"?itemId={video_id}",
         headers={
             "X-Frontend-Id": "6",
             "X-Frontend-Version": "0",
-            "Content-Type": "application/json",
+            "X-Request-With": f"https://www.nicovideo.jp/watch/{video_id}",
         },
-        json={"itemId": video_id},
         timeout=15,
     )
     if res.status_code in (200, 201, 204):
