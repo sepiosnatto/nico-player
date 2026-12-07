@@ -265,6 +265,12 @@ class ContplayStaticTest(unittest.TestCase):
         self.assertIn("self.contplay_btn.isChecked()", block)
         self.assertIn("self.repeat_btn.isChecked()", block)
 
+    def test_eof_reached_also_requests_next(self):
+        # keep-open=yes では自然終了で end-file（EOF）が来ないため、
+        # eof-reached 側からも次送りを頼む。二重発火ガードも要る
+        self.assertGreaterEqual(self.src.count("queue_next_requested.emit()"), 2)
+        self.assertIn("再生中の動画がキュー位置と違うため", self.src)
+
 
 class NaturalEndTest(unittest.TestCase):
     """_is_natural_end: 理由が取れればそれを、取れなければ位置で判定する"""

@@ -1651,13 +1651,20 @@ class NicoPlayerWindow(QMainWindow):
             # このコールバックは libmpv のスレッドから来る。
             # QTimer.singleShot をここで張ってもイベントループが無く発火しないので、
             # メインスレッド側のスロットへシグナルで渡す。
-            if (val and self.current_url and self.duration_sec > 15
-                    and not self._playing_local):
+            if val and self.current_url and not self._playing_local:
                 pos = self.current_pos or 0.0
-                if 3.0 < pos < self.duration_sec - 5.0 and self._retry_count < 3:
+                if (self.duration_sec > 15
+                        and 3.0 < pos < self.duration_sec - 5.0
+                        and self._retry_count < 3):
                     self._retry_count += 1
                     print(f"[auto-resume] {pos:.1f}s で途中停止したため再接続するよ ({self._retry_count}/3)")
                     self.signals.resume_requested.emit(pos)
+                elif (self._play_queue and self.duration_sec > 0 and pos > 0
+                        and pos >= self.duration_sec - 5.0):
+                    # 最後まで再生し切った。keep-open=yes のため自然終了では
+                    # end-file（EOF）が来ないので、連続再生の次送りはこちらから
+                    # 頼む（end-file 側と二重になってもスロット側で弾く）
+                    self.signals.queue_next_requested.emit()
 
         @self.player.event_callback("end-file")
         def _obs_end_file(event):
@@ -4451,6 +4458,13 @@ class NicoPlayerWindow(QMainWindow):
             self._contplay_log(
                 f"[contplay] キューの最後のため、次へは進みません "
                 f"({self._play_queue_index + 1}/{len(self._play_queue)})")
+            return
+        # 二重発火ガード: 終わった動画がキューの現在位置と一致するときだけ
+        # 進める。eof-reached と end-file の両方から合図が来ても、1回進めた
+        # あとは現在位置が次の動画を指すため、同じ終了で2回は進まない
+        if getattr(self, "current_video_id", "") != self._play_queue[self._play_queue_index]:
+            self._contplay_log(
+                "[contplay] 再生中の動画がキュー位置と違うため、次へは進みません")
             return
         self._play_queue_index = nxt
         self._queue_hop = True
