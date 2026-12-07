@@ -4462,9 +4462,12 @@ class NicoPlayerWindow(QMainWindow):
         # 二重発火ガード: 終わった動画がキューの現在位置と一致するときだけ
         # 進める。eof-reached と end-file の両方から合図が来ても、1回進めた
         # あとは現在位置が次の動画を指すため、同じ終了で2回は進まない
-        if getattr(self, "current_video_id", "") != self._play_queue[self._play_queue_index]:
+        current = str((self.current_detail or {}).get("id") or "")
+        if current != self._play_queue[self._play_queue_index]:
             self._contplay_log(
-                "[contplay] 再生中の動画がキュー位置と違うため、次へは進みません")
+                f"[contplay] 再生中の動画がキュー位置と違うため、次へは進みません "
+                f"(再生中: {current} / キュー位置: "
+                f"{self._play_queue[self._play_queue_index]})")
             return
         self._play_queue_index = nxt
         self._queue_hop = True
