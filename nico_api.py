@@ -1317,6 +1317,47 @@ def _fetch_mylist_contents_fallback(mylist_id: str, name: str = ""):
     return name, items
 
 
+def fetch_my_followings(page: int = 1):
+    """自分がフォローしているユーザーの一覧を1ページ分取得する
+
+    戻り値: (items, has_next, total)
+    items は {id, name, icon_url, description} の dict のリスト。
+    エンドポイントとレスポンス形は niconico.py（niconicolibs）の実装で確認:
+    GET /v1/users/me/following/users?pageSize=100&page=N
+    data.items[] が RelationshipUser、data.summary に hasNext / followees。
+    """
+    sess = make_requests_session()
+    if not any("user_session" in c.name for c in sess.cookies):
+        raise MylistError(MYLIST_LOGIN_MSG, 401)
+    res = sess.get(
+        "https://nvapi.nicovideo.jp/v1/users/me/following/users",
+        params={"pageSize": 100, "page": page},
+        headers={"X-Frontend-Id": "6", "X-Frontend-Version": "0"},
+        timeout=15,
+    )
+    if res.status_code in (401, 403):
+        raise MylistError(MYLIST_LOGIN_MSG, res.status_code)
+    res.raise_for_status()
+    data = res.json().get("data", {})
+    summary = data.get("summary") if isinstance(data, dict) else None
+    if not isinstance(summary, dict):
+        summary = {}
+    items = []
+    for it in (data.get("items") or []):
+        if not isinstance(it, dict) or not it.get("id"):
+            continue
+        icons = it.get("icons") if isinstance(it.get("icons"), dict) else {}
+        items.append({
+            "id": str(it["id"]),
+            "name": it.get("nickname") or "",
+            "icon_url": icons.get("small") or icons.get("large") or "",
+            "description": (it.get("shortDescription")
+                            or it.get("strippedDescription") or ""),
+        })
+    total = summary.get("followees")
+    return items, bool(summary.get("hasNext")), int(total or 0)
+
+
 def add_video_to_mylist(mylist_id: str, video_id: str) -> str:
     """自分のマイリストに動画を1件追加する。成功したら表示用の文言を返す
 

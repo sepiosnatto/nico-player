@@ -120,7 +120,7 @@ class _UrlRecordingSession(_FakeSession):
         super().__init__(**kwargs)
         self.get_urls = []
 
-    def get(self, url, headers=None, timeout=None):
+    def get(self, url, headers=None, timeout=None, **kwargs):
         self.get_urls.append(url)
         return self._get_res
 
@@ -168,6 +168,55 @@ class FetchMyMylistContentsTest(unittest.TestCase):
         self.assertEqual(name, "予備")
         self.assertEqual(len(items), 1)
         fallback.assert_called_once()
+
+
+class FetchMyFollowingsTest(unittest.TestCase):
+    def test_parses_relationship_users(self):
+        payload = {"data": {
+            "summary": {"followees": 42, "followers": 3, "hasNext": True,
+                        "cursor": "x"},
+            "items": [
+                {"type": "relationship", "id": 12345, "nickname": "投稿者A",
+                 "icons": {"small": "https://example.com/s.jpg",
+                           "large": "https://example.com/l.jpg"},
+                 "shortDescription": "よろしく", "isPremium": True},
+                {"type": "relationship", "id": 678, "nickname": "投稿者B",
+                 "icons": {}, "strippedDescription": "説明B"},
+            ],
+        }}
+        sess = _UrlRecordingSession(get_res=_FakeResponse(payload))
+        with mock.patch.object(nico_api, "make_requests_session", return_value=sess):
+            items, has_next, total = nico_api.fetch_my_followings(2)
+        self.assertEqual(total, 42)
+        self.assertTrue(has_next)
+        self.assertEqual([u["name"] for u in items], ["投稿者A", "投稿者B"])
+        self.assertEqual(items[0]["id"], "12345")
+        self.assertEqual(items[0]["icon_url"], "https://example.com/s.jpg")
+        self.assertEqual(items[0]["description"], "よろしく")
+        self.assertEqual(items[1]["description"], "説明B")
+        self.assertIn("/v1/users/me/following/users", sess.get_urls[0])
+
+    def test_requires_login(self):
+        sess = _UrlRecordingSession(get_res=_FakeResponse({}), logged_in=False)
+        with mock.patch.object(nico_api, "make_requests_session", return_value=sess):
+            with self.assertRaises(nico_api.MylistError):
+                nico_api.fetch_my_followings(1)
+
+
+class FollowingsTabStaticTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.src = _src("nico_panel.py")
+
+    def test_follow_page_is_real_list(self):
+        self.assertIn("self.followings_list = QListWidget()", self.src)
+        self.assertNotIn("フォロー中リストは次のステップで実装します", self.src)
+
+    def test_follow_loads_lazily_and_paginates(self):
+        self.assertIn('if view == "follow" and not self.followings_loaded_once:',
+                      self.src)
+        self.assertIn("nico_api.fetch_my_followings(pg)", self.src)
+        self.assertIn("row.clicked.connect(self.open_owner_videos)", self.src)
 
 
 # ---------------------------------------------------------------- パネル側

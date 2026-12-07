@@ -318,6 +318,57 @@ class VideoRowWidget(QWidget):
         super().mousePressEvent(event)
 
 
+class FollowingRowWidget(QWidget):
+    """フォロー中ユーザー1行（アイコン＋名前＋自己紹介）
+
+    クリックでその投稿者の動画一覧へ進む（clicked にユーザーIDを渡す）。
+    アイコンは `_queue_owner_icon` の遅延読み込みから `set_owner_icon` で届く。
+    """
+
+    clicked = Signal(str)
+
+    ROW_HEIGHT = 56
+    ICON_SIZE = 40
+
+    def __init__(self, user: dict, theme: str = "light", parent=None):
+        super().__init__(parent)
+        self.user_id = str(user.get("id") or "")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(8)
+        self.icon_lbl = QLabel()
+        self.icon_lbl.setFixedSize(self.ICON_SIZE, self.ICON_SIZE)
+        self.icon_lbl.setStyleSheet(
+            "background: #999; border-radius: 20px; color: #fff;")
+        self.icon_lbl.setAlignment(Qt.AlignCenter)
+        self.icon_lbl.setText("👤")
+        lay.addWidget(self.icon_lbl)
+        texts = QVBoxLayout()
+        texts.setSpacing(1)
+        name = QLabel(user.get("name") or "")
+        name.setStyleSheet("font-weight: bold; font-size: 12px;")
+        texts.addWidget(name)
+        desc = user.get("description") or ""
+        if desc:
+            d = QLabel(desc)
+            d.setStyleSheet("color: #888; font-size: 11px;")
+            d.setWordWrap(True)
+            texts.addWidget(d)
+        texts.addStretch(1)
+        lay.addLayout(texts, 1)
+
+    def set_owner_icon(self, pix: QPixmap):
+        scaled = pix.scaled(self.ICON_SIZE, self.ICON_SIZE,
+                            Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        self.icon_lbl.setPixmap(scaled)
+        self.icon_lbl.setText("")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.user_id:
+            self.clicked.emit(self.user_id)
+        super().mousePressEvent(event)
+
+
 class PanelSignals(QObject):
     home_loaded = Signal(list)
     # (履歴の項目, 取得元)
@@ -327,6 +378,8 @@ class PanelSignals(QObject):
     # マイページ: 自分のマイリスト一覧 / マイリストの中身（名前, 全件の動画）
     my_mylists_loaded = Signal(list)
     my_mylist_contents_loaded = Signal(str, list)
+    # マイページ: フォロー中ユーザー（1ページ分, 次ページ有無, 総件数）
+    my_followings_loaded = Signal(list, bool, int)
     # マイリスト追加などの結果（画面に出す短い文言）
     mylist_notice = Signal(str)
     thumb_ready = Signal(object, str, bytes)
@@ -700,6 +753,7 @@ class SidePanelWidget(QWidget):
         self.signals.search_loaded.connect(self._on_search_loaded)
         self.signals.my_mylists_loaded.connect(self._on_my_mylists_loaded)
         self.signals.my_mylist_contents_loaded.connect(self._on_my_mylist_contents_loaded)
+        self.signals.my_followings_loaded.connect(self._on_my_followings_loaded)
         self.signals.mylist_notice.connect(self._on_mylist_notice)
         self.signals.thumb_ready.connect(self._on_thumb_ready)
         self.signals.owner_icon_ready.connect(self._on_owner_icon_ready)
@@ -725,6 +779,10 @@ class SidePanelWidget(QWidget):
         self._mylist_page_ids = []
         # 開いているマイリストの中身（全件。ページ送りはこの場で切り出す）
         self._mylist_all_items = []
+        # フォロー中リスト（API のページ単位で読み込む）
+        self.followings_page = 1
+        self.followings_has_next = False
+        self.followings_loaded_once = False
         self._last_desc_html = ""
         self._current_theme = "light"
 
@@ -1769,17 +1827,29 @@ class SidePanelWidget(QWidget):
         vp.addLayout(pager)
         self.mylist_stack.addWidget(videos_page)
 
-        # フォロー側: 中身（フォロー中リスト→投稿者ビュー）は次のステップで実装する
+        # フォロー側: フォロー中ユーザーの一覧（クリックで投稿者の動画へ）
         follow_page = QWidget()
         fp = QVBoxLayout(follow_page)
         fp.setContentsMargins(0, 0, 0, 0)
-        follow_lbl = QLabel(
-            "フォロー中リストは次のステップで実装します。\n"
-            "（フォロー中の投稿者一覧 → 投稿者ビュー → シリーズ、の順で追加予定です）")
-        follow_lbl.setStyleSheet("color: #888; font-size: 11px;")
-        follow_lbl.setWordWrap(True)
-        fp.addWidget(follow_lbl)
-        fp.addStretch(1)
+        self.followings_status = QLabel("")
+        self.followings_status.setStyleSheet("color: #888; font-size: 11px;")
+        fp.addWidget(self.followings_status)
+        self.followings_list = QListWidget()
+        self.followings_list.setSpacing(3)
+        fp.addWidget(self.followings_list, 1)
+        fpager = QHBoxLayout()
+        self.followings_prev_btn = QPushButton("前へ")
+        self.followings_page_lbl = QLabel("1ページ")
+        self.followings_page_lbl.setAlignment(Qt.AlignCenter)
+        self.followings_next_btn = QPushButton("次へ")
+        self.followings_prev_btn.clicked.connect(
+            lambda: self._change_followings_page(-1))
+        self.followings_next_btn.clicked.connect(
+            lambda: self._change_followings_page(1))
+        fpager.addWidget(self.followings_prev_btn)
+        fpager.addWidget(self.followings_page_lbl, 1)
+        fpager.addWidget(self.followings_next_btn)
+        fp.addLayout(fpager)
         self.mypage_stack.addWidget(follow_page)
 
         self.tabs.addTab(w, "👤 マイページ")
@@ -1787,14 +1857,63 @@ class SidePanelWidget(QWidget):
     def _set_mypage_view(self, view: str):
         self.mypage_view = view
         self.mypage_stack.setCurrentIndex(0 if view == "mylist" else 1)
+        if view == "follow" and not self.followings_loaded_once:
+            self.load_followings(1)
 
     def _refresh_mypage(self):
-        if self.mypage_view != "mylist":
+        if self.mypage_view == "follow":
+            self.load_followings(self.followings_page)
             return
         if self.mylist_stack.currentIndex() == 1 and self.current_mylist_id:
             self.load_mylist_contents()
         else:
             self.load_my_mylists()
+
+    def load_followings(self, page: int):
+        try:
+            self.followings_page = max(1, int(page))
+        except (TypeError, ValueError):
+            self.followings_page = 1
+        self.followings_loaded_once = True
+        self.followings_status.setText("読み込み中...")
+        self.followings_list.clear()
+        pg = self.followings_page
+
+        def worker():
+            try:
+                items, has_next, total = nico_api.fetch_my_followings(pg)
+                self.signals.my_followings_loaded.emit(items, has_next, total)
+            except Exception as e:
+                msg = getattr(e, "message", "") or f"フォロー中リスト取得エラー: {e}"
+                self.signals.error.emit(msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_my_followings_loaded(self, items: list, has_next: bool, total: int):
+        self.followings_has_next = bool(has_next)
+        self.followings_page_lbl.setText(f"{self.followings_page}ページ")
+        self.followings_prev_btn.setEnabled(self.followings_page > 1)
+        self.followings_next_btn.setEnabled(bool(has_next))
+        self.followings_status.setText(
+            f"フォロー中 {total}件（クリックでその投稿者の動画一覧へ）")
+        self.followings_list.clear()
+        for u in items:
+            if not isinstance(u, dict) or not u.get("id"):
+                continue
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, u["id"])
+            item.setSizeHint(QSize(0, FollowingRowWidget.ROW_HEIGHT))
+            self.followings_list.addItem(item)
+            row = FollowingRowWidget(u, self._current_theme)
+            row.clicked.connect(self.open_owner_videos)
+            self._queue_owner_icon(row, u.get("icon_url", ""))
+            self.followings_list.setItemWidget(item, row)
+
+    def _change_followings_page(self, delta: int):
+        page = self.followings_page + delta
+        if page < 1 or (delta > 0 and not self.followings_has_next):
+            return
+        self.load_followings(page)
 
     def load_my_mylists(self):
         self.mypage_loaded_once = True
@@ -1991,4 +2110,6 @@ class SidePanelWidget(QWidget):
             self.mypage_status.setText(msg)
         if hasattr(self, "mylist_videos_status"):
             self.mylist_videos_status.setText(msg)
+        if hasattr(self, "followings_status"):
+            self.followings_status.setText(msg)
         print(msg)
