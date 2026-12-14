@@ -328,13 +328,24 @@ class SearchListTest(unittest.TestCase):
         self.assertIn("2", panel.search_status.text())
 
     def test_owner_videos_navigation_uses_user_id(self):
+        """投稿者名のリンクは検索ではなく投稿者ビュー（ドリルダウン）を開く
+
+        v1.3.0 で open_owner_videos が open_owner_view へ委譲する形になったため、
+        検索タブの状態（search_mode など）は書き換えず、ユーザーIDで
+        投稿者ビューの1ページ目を読みに行くことを確かめる。
+        """
         panel = self._panel()
         panel._execute_search = mock.Mock()
-        panel.open_owner_videos("449061", "黒うさ", "user")
-        self.assertEqual(panel.search_mode, "user")
-        self.assertEqual(panel.search_query, "449061")
-        self.assertEqual(panel.search_owner_name, "黒うさ")
-        self.assertTrue(panel._execute_search.called)
+        with mock.patch.object(panel, "load_owner_videos") as load:
+            panel.open_owner_videos("449061", "黒うさ", "user")
+        self.assertEqual(panel.view_owner_id, "449061")
+        self.assertEqual(panel.view_owner_name, "黒うさ")
+        self.assertEqual(panel.owner_name_lbl.text(), "黒うさ")
+        self.assertEqual(panel.pane_stack.currentIndex(), 1)
+        load.assert_called_once_with(1)
+        # 検索結果タブはそのまま（URL検索の open_owner_videos とは別経路）
+        self.assertEqual(panel.search_mode, "keyword")
+        self.assertFalse(panel._execute_search.called)
 
     def test_channel_owner_opens_browser(self):
         panel = self._panel()

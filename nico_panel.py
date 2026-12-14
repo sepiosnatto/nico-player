@@ -1631,17 +1631,19 @@ class SidePanelWidget(QWidget):
         lay.addLayout(head)
 
         switch = QHBoxLayout()
-        self.owner_videos_btn = QPushButton("動画")
-        self.owner_series_btn = QPushButton("シリーズ")
-        for b in (self.owner_videos_btn, self.owner_series_btn):
+        # 概要タブの「投稿動画」ボタン（self.owner_videos_btn）と同名にすると
+        # こちらが上書きして概要タブ側が無効のままになるので、別名にする
+        self.owner_view_videos_btn = QPushButton("動画")
+        self.owner_view_series_btn = QPushButton("シリーズ")
+        for b in (self.owner_view_videos_btn, self.owner_view_series_btn):
             b.setCheckable(True)
-        self.owner_videos_btn.setChecked(True)
-        self.owner_videos_btn.clicked.connect(
+        self.owner_view_videos_btn.setChecked(True)
+        self.owner_view_videos_btn.clicked.connect(
             lambda: self._set_owner_subview("videos"))
-        self.owner_series_btn.clicked.connect(
+        self.owner_view_series_btn.clicked.connect(
             lambda: self._set_owner_subview("series"))
-        switch.addWidget(self.owner_videos_btn)
-        switch.addWidget(self.owner_series_btn)
+        switch.addWidget(self.owner_view_videos_btn)
+        switch.addWidget(self.owner_view_series_btn)
         switch.addStretch(1)
         lay.addLayout(switch)
 
@@ -1692,12 +1694,14 @@ class SidePanelWidget(QWidget):
         dhead = QHBoxLayout()
         sback_btn = QPushButton("← 一覧へ")
         sback_btn.clicked.connect(lambda: self._set_owner_subview("series"))
-        self.series_title_lbl = QLabel("")
-        self.series_title_lbl.setStyleSheet("font-weight: bold; font-size: 12px;")
+        # 概要タブのシリーズ見出し（self.series_title_lbl）と同名にすると
+        # こちらが上書きして概要タブ側にタイトルが出なくなるので、別名にする
+        self.series_detail_title_lbl = QLabel("")
+        self.series_detail_title_lbl.setStyleSheet("font-weight: bold; font-size: 12px;")
         self.series_top_btn = QPushButton("先頭から")
         self.series_top_btn.clicked.connect(lambda: self._play_series_at(0))
         dhead.addWidget(sback_btn)
-        dhead.addWidget(self.series_title_lbl, 1)
+        dhead.addWidget(self.series_detail_title_lbl, 1)
         dhead.addWidget(self.series_top_btn)
         dp.addLayout(dhead)
         self.series_videos_status = QLabel("")
@@ -1707,15 +1711,18 @@ class SidePanelWidget(QWidget):
         self.series_videos_list.setSpacing(3)
         dp.addWidget(self.series_videos_list, 1)
         spager = QHBoxLayout()
-        self.series_prev_btn = QPushButton("前へ")
+        # 概要タブの「前の動画／次の動画」ボタン（self.series_prev_btn /
+        # self.series_next_btn）と同名にすると、こちらが上書きして概要タブ側が
+        # ページ送りに化けるので、ページャ側は別名にする
+        self.series_page_prev_btn = QPushButton("前へ")
         self.series_page_lbl = QLabel("1ページ")
         self.series_page_lbl.setAlignment(Qt.AlignCenter)
-        self.series_next_btn = QPushButton("次へ")
-        self.series_prev_btn.clicked.connect(lambda: self._change_series_page(-1))
-        self.series_next_btn.clicked.connect(lambda: self._change_series_page(1))
-        spager.addWidget(self.series_prev_btn)
+        self.series_page_next_btn = QPushButton("次へ")
+        self.series_page_prev_btn.clicked.connect(lambda: self._change_series_page(-1))
+        self.series_page_next_btn.clicked.connect(lambda: self._change_series_page(1))
+        spager.addWidget(self.series_page_prev_btn)
         spager.addWidget(self.series_page_lbl, 1)
-        spager.addWidget(self.series_next_btn)
+        spager.addWidget(self.series_page_next_btn)
         dp.addLayout(spager)
         self.owner_stack.addWidget(detail_page)
 
@@ -1727,8 +1734,8 @@ class SidePanelWidget(QWidget):
         self.owner_name_lbl.setText(owner_name or f"ユーザー {owner_id}")
         self.owner_series_loaded_once = False
         self.owner_stack.setCurrentIndex(0)
-        self.owner_videos_btn.setChecked(True)
-        self.owner_series_btn.setChecked(False)
+        self.owner_view_videos_btn.setChecked(True)
+        self.owner_view_series_btn.setChecked(False)
         self.pane_stack.setCurrentIndex(1)
         self.load_owner_videos(1)
 
@@ -1736,8 +1743,8 @@ class SidePanelWidget(QWidget):
         self.pane_stack.setCurrentIndex(0)
 
     def _set_owner_subview(self, view: str):
-        self.owner_videos_btn.setChecked(view == "videos")
-        self.owner_series_btn.setChecked(view == "series")
+        self.owner_view_videos_btn.setChecked(view == "videos")
+        self.owner_view_series_btn.setChecked(view == "series")
         if view == "series":
             self.owner_stack.setCurrentIndex(1)
             if not self.owner_series_loaded_once:
@@ -1861,12 +1868,12 @@ class SidePanelWidget(QWidget):
     def _on_series_videos_loaded(self, title: str, total: int, items: list):
         if title:
             self.current_series_title = title
-            self.series_title_lbl.setText(title)
+            self.series_detail_title_lbl.setText(title)
         self.series_total = int(total or 0)
         has_next = self.series_page * 100 < self.series_total
         self.series_page_lbl.setText(f"{self.series_page}ページ")
-        self.series_prev_btn.setEnabled(self.series_page > 1)
-        self.series_next_btn.setEnabled(has_next)
+        self.series_page_prev_btn.setEnabled(self.series_page > 1)
+        self.series_page_next_btn.setEnabled(has_next)
         valid = [v for v in items if isinstance(v, dict) and v.get("id")]
         self._series_page_ids = [v["id"] for v in valid]
         self.series_videos_status.setText(

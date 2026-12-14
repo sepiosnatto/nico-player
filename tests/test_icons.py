@@ -8,6 +8,7 @@ Windows のカラー絵文字（▶ / 🔁）を使わず、QPainter でテー�
 """
 
 import os
+import re
 import sys
 import unittest
 
@@ -55,7 +56,20 @@ class IconRenderTest(unittest.TestCase):
     def test_all_icon_names_are_defined(self):
         self.assertEqual(
             set(nico_icons.ICON_NAMES),
-            {"play", "pause", "repeat", "back10", "forward10", "url_play"})
+            {"play", "pause", "repeat", "contplay", "back10", "forward10", "url_play"})
+
+    def test_every_icon_name_has_a_drawing(self):
+        """ICON_NAMES の全アイコンに _draw_glyph の描画定義があること
+
+        名前だけ ICON_NAMES に足して描画を忘れると「?」の代替に化けるので、
+        一覧と描画定義の食い違いをここで止める（contplay で実際に起きた）。
+        """
+        src = _src("nico_icons.py")
+        body = src[src.index("def _draw_glyph"):src.index("def _draw_count")]
+        drawn = set(re.findall(r'name == "([a-z0-9_]+)"', body))
+        for group in re.findall(r"name in \(([^)]*)\)", body):
+            drawn.update(re.findall(r'"([a-z0-9_]+)"', group))
+        self.assertEqual(set(nico_icons.ICON_NAMES) - drawn, set())
 
     def test_every_icon_draws_visible_pixels(self):
         for name in nico_icons.ICON_NAMES:
