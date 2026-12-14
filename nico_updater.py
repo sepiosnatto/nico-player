@@ -184,6 +184,42 @@ def select_update_asset(release_info, local_runtime_compat) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# 起動時の確認で、どう振る舞うかを決める
+# ---------------------------------------------------------------------------
+
+# 手動で「アップデートを確認」したとき（従来どおり確認ダイアログを出す）
+STARTUP_ACTION_DIALOG = "dialog"
+# exe 版で自動更新がオン: 確認ダイアログを出さず、そのまま更新して再起動する
+STARTUP_ACTION_AUTO = "auto"
+# ソース版・設定オフ・配布 zip なし: 右パネルの通知だけ出す
+STARTUP_ACTION_NOTICE = "notice"
+
+
+def startup_update_action(manual: bool, frozen: bool, auto_enabled: bool,
+                          asset=None) -> str:
+    """起動後（または手動の確認）で新しい版が見つかったときの振る舞いを決める
+
+    - manual=True（手動の「アップデートを確認」）… 常に確認ダイアログ
+    - exe 版（frozen）+ 設定「起動時に自動でアップデートする」オン +
+      配布 zip の URL がある … 確認ダイアログなしで自動更新
+    - ソース版 / 設定オフ / zip なし … 右パネルの通知だけ
+
+    戻り値は STARTUP_ACTION_DIALOG / STARTUP_ACTION_AUTO / STARTUP_ACTION_NOTICE。
+    GUI も Qt も使わないので、そのまま単体テストできる。
+    """
+    if manual:
+        return STARTUP_ACTION_DIALOG
+    if not frozen:
+        return STARTUP_ACTION_NOTICE
+    if not auto_enabled:
+        return STARTUP_ACTION_NOTICE
+    info = asset if isinstance(asset, dict) else {}
+    if not str(info.get("url") or "").strip():
+        return STARTUP_ACTION_NOTICE
+    return STARTUP_ACTION_AUTO
+
+
 def installed_runtime_compat() -> str:
     """手元のアプリの土台世代（nico_api があればそちらに任せる）"""
     try:

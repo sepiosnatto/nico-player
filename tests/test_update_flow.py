@@ -209,7 +209,8 @@ class FakeHost(FakeHostBase):
 
     def __init__(self, updater):
         super().__init__()
-        self.config = {"theme": "light", "check_updates_on_startup": True}
+        self.config = {"theme": "light", "check_updates_on_startup": True,
+                       "auto_update_on_startup": True}
         self.comment_font_size = 13
         self.danmaku_scale = 1.0
         self._login_status = "normal"
@@ -233,6 +234,9 @@ class FakeHost(FakeHostBase):
 
     def set_check_updates_on_startup(self, enabled):
         self.config["check_updates_on_startup"] = bool(enabled)
+
+    def set_auto_update_on_startup(self, enabled):
+        self.config["auto_update_on_startup"] = bool(enabled)
 
     def check_for_updates(self, manual=True):
         self.updater.check(manual=manual)

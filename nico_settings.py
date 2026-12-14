@@ -356,11 +356,31 @@ class SettingsDialog(QDialog):
         self.auto_update_chk = QCheckBox("起動時にアップデートを確認する")
         self.auto_update_chk.setToolTip(
             "起動時に1回だけ、新しいバージョンが出ていないかを確認します。\n"
-            "見つかっても自動では更新しません。更新するかどうかは確認してから選べます。"
+            "下の「起動時に自動でアップデートする」がオンなら、見つかったときに\n"
+            "確認なしで更新して再起動します（exe 版で起動しているときだけ）。"
         )
         self.auto_update_chk.setChecked(bool(host.config.get("check_updates_on_startup", True)))
         self.auto_update_chk.toggled.connect(self.host.set_check_updates_on_startup)
         info_lay.addWidget(self.auto_update_chk)
+
+        self.auto_download_chk = QCheckBox("起動時に自動でアップデートする")
+        self.auto_download_chk.setToolTip(
+            "起動時の確認で新しいバージョンが見つかったとき、確認ダイアログを出さずに\n"
+            "そのままダウンロードして入れ替え、アプリを自動で起動し直します。\n"
+            "exe 版で起動しているときだけ働きます（Python のソース版では通知だけ）。\n"
+            "上の「起動時にアップデートを確認する」をオフにすると、確認自体が\n"
+            "進まないので自動更新も行われません。"
+        )
+        self.auto_download_chk.setChecked(
+            bool(host.config.get("auto_update_on_startup", True)))
+        # 本体側に保存用のメソッドがあればつなぐ（無い差し替え用の本体でも落ちない）
+        save_auto = getattr(self.host, "set_auto_update_on_startup", None)
+        if callable(save_auto):
+            self.auto_download_chk.toggled.connect(save_auto)
+        info_lay.addWidget(self.auto_download_chk)
+        # 確認自体がオフなら自動更新は働かないので、チェックを触れないようにする
+        self._sync_auto_download_state()
+        self.auto_update_chk.toggled.connect(self._on_check_updates_toggled)
 
         up_row = QHBoxLayout()
         self.update_btn = QPushButton("アップデートを確認")
@@ -476,6 +496,12 @@ class SettingsDialog(QDialog):
                 bool(self.host.config.get("check_updates_on_startup", True))
             )
             self.auto_update_chk.blockSignals(False)
+            self.auto_download_chk.blockSignals(True)
+            self.auto_download_chk.setChecked(
+                bool(self.host.config.get("auto_update_on_startup", True))
+            )
+            self.auto_download_chk.blockSignals(False)
+            self._sync_auto_download_state()
         except Exception:
             pass
         # 開く前に確認が終わっていても、最新の状態をそのまま出す
@@ -485,6 +511,25 @@ class SettingsDialog(QDialog):
             self.set_update_status(updater.status_text)
 
     # --- アップデート表示 ---
+    def _on_check_updates_toggled(self, _enabled: bool):
+        self._sync_auto_download_state()
+
+    def _sync_auto_download_state(self):
+        """「起動時にアップデートを確認する」がオフなら、自動更新は働かない
+
+        チェックは残したまま（設定は消さない）触れないようにして、
+        なぜ働かないかをツールチップで分かるようにする。
+        """
+        enabled = False
+        try:
+            enabled = bool(self.auto_update_chk.isChecked())
+        except Exception:
+            enabled = True
+        try:
+            self.auto_download_chk.setEnabled(enabled)
+        except Exception:
+            pass
+
     def set_update_checking(self, checking: bool):
         """確認中はボタンを押せなくする（状態ラベルの文言は status_changed が持つ）"""
         try:

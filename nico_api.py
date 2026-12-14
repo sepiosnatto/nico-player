@@ -14,18 +14,40 @@ DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
 CONFIG_PATH = os.path.join(BASE_DIR, "nico_config.json")
 
 
+# 設定ファイル（nico_config.json）の既定値。
+# ファイルに無いキーはこの値で補うので、古い設定ファイルのままでも
+# 新しい項目（起動時の自動アップデートなど）が既定値で動く。
+#   check_updates_on_startup … 起動時に新しい版を確認するか
+#   auto_update_on_startup   … 見つかったときに確認なしで自動更新するか
+#                              （exe 版で起動しているときだけ働く）
+DEFAULT_CONFIG = {
+    "theme": "light",
+    "check_updates_on_startup": True,
+    "auto_update_on_startup": True,
+}
+
+
 def load_config() -> dict:
+    cfg = {}
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
+                cfg = json.load(f)
         except Exception:
-            pass
-    return {"theme": "light"}
+            cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    merged = dict(DEFAULT_CONFIG)
+    merged.update(cfg)
+    return merged
 
 
 def save_config(cfg: dict):
     try:
+        # 既定値のキーが抜けていても、ファイルには全部書いておく
+        if isinstance(cfg, dict):
+            for key, value in DEFAULT_CONFIG.items():
+                cfg.setdefault(key, value)
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
     except Exception:
