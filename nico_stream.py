@@ -20,6 +20,7 @@ HTTP ヘッダ / Cookie）を取り出す。mpv 側は URL をそのまま再生
 このモジュールは Qt / mpv に依存しないので、テストからそのまま呼べる。
 """
 
+import html as _html
 import itertools
 import json
 import os
@@ -397,6 +398,31 @@ def parse_domand_master_playlist(text, videos, audios):
     return video_url, audio_url
 
 
+def _domand_from_watch_page(sess, video_id, headers):
+    """視聴ページの server-response から domand 情報を取り出す（予備経路）
+
+    api/watch/v3 で media が返らない購入者限定動画でも、ブラウザで見られる
+    なら視聴ページ側には再生データが入っていることがある。
+    戻り値は (data, domand) または (None, None)。
+    """
+    try:
+        res = sess.get(f"https://www.nicovideo.jp/watch/{video_id}",
+                       headers=headers, timeout=15)
+        m = re.search(r'<meta name="server-response" content="([^"]+)"',
+                      res.text or "")
+        if not m:
+            return None, None
+        payload = json.loads(_html.unescape(m.group(1)))
+        resp = ((payload.get("data") or {}).get("response") or {})
+        data = resp.get("dataSet") or ((resp.get("$watchV4") or {}).get("data")) or {}
+        domand = ((data.get("media") or {}).get("domand") or {})
+        if domand.get("accessRightKey"):
+            return data, domand
+    except Exception:
+        pass
+    return None, None
+
+
 def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
                           session_factory=None) -> StreamInfo:
     """domand のアクセス権を自前で取得して再生 URL を解決する
@@ -443,11 +469,25 @@ def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
     access_key = domand.get("accessRightKey") or ""
     track_id = ((data.get("client") or {}).get("watchTrackId") or "")
     if not (videos and audios and access_key and track_id):
+        # api/watch で駄目なら視聴ページ側の埋め込みデータを試す
+        page_data, page_domand = _domand_from_watch_page(sess, video_id, headers)
+        if page_domand:
+            data, domand = page_data, page_domand
+            videos = domand.get("videos") or []
+            audios = domand.get("audios") or []
+            access_key = domand.get("accessRightKey") or ""
+            track_id = ((data.get("client") or {}).get("watchTrackId") or "")
+    if not (videos and audios and access_key and track_id):
         meta = payload.get("meta") or {}
         reason = data.get("reasonCode") or meta.get("errorCode") or ""
+        viewer = data.get("viewer") or {}
+        diag = (f"status={meta.get('status')} logged_in={logged_in} "
+                f"viewer={'あり' if viewer else 'なし'} "
+                f"media={'あり' if data.get('media') else 'なし'}")
         raise StreamResolveError(
             "domand: 再生データが返りませんでした"
             + (f"（{reason}）" if reason else "")
+            + f" [{diag}]"
             + "。視聴権のあるアカウントでログインしているか確認してください"
         )
 
