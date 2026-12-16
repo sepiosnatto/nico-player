@@ -438,6 +438,26 @@ def _find_video_ids(obj, found=None):
     return found
 
 
+def _find_danime_linked_video(sess, video_id, headers):
+    """購入者限定動画に対応する dアニメ支店会員版の動画IDを探す
+
+    公式視聴ページが叩く channelVideoDAnimeLinks API を使う。
+    入会済み（isChannelMember）で linkedVideoId があればそれを返す。
+    """
+    try:
+        res = sess.get(
+            "https://public-api.ch.nicovideo.jp/v1/user/channelVideoDAnimeLinks",
+            headers=headers, params={"videoId": video_id}, timeout=15)
+        items = ((res.json().get("data") or {}).get("items") or [])
+        for item in items:
+            linked = item.get("linkedVideoId") or ""
+            if linked and linked != video_id and item.get("isChannelMember"):
+                return linked
+    except Exception:
+        pass
+    return ""
+
+
 def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
                           session_factory=None) -> StreamInfo:
     """domand のアクセス権を自前で取得して再生 URL を解決する
@@ -493,6 +513,12 @@ def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
             access_key = domand.get("accessRightKey") or ""
             track_id = ((data.get("client") or {}).get("watchTrackId") or "")
     if not (videos and audios and access_key and track_id):
+        # dアニメ支店入会済みなら会員版動画へ自動切り替え（コメントは元IDのまま）
+        linked = _find_danime_linked_video(sess, video_id, headers)
+        if linked:
+            return resolve_stream_domand(
+                f"https://www.nicovideo.jp/watch/{linked}",
+                cookiefile=cookiefile, session_factory=lambda: sess)
         meta = payload.get("meta") or {}
         reason = data.get("reasonCode") or meta.get("errorCode") or ""
         viewer = data.get("viewer") or {}
