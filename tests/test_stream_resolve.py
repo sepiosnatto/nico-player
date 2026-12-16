@@ -763,3 +763,41 @@ class DomandDirectResolveTest(unittest.TestCase):
             nico_stream.resolve_stream_domand(
                 "https://www.nicovideo.jp/watch/so1",
                 session_factory=FakeSession)
+
+
+class DanimeLinkedVideoTest(unittest.TestCase):
+    def test_find_linked_video_when_member(self):
+        class FakeRes:
+            def json(self):
+                return {"meta": {"status": 200}, "data": {"items": [{
+                    "channel": {"id": 2632720, "screenName": "danime"},
+                    "isChannelMember": True,
+                    "linkedVideoId": "so47055601",
+                }]}}
+
+        class FakeSession:
+            def get(self, url, headers=None, params=None, timeout=None):
+                assert "channelVideoDAnimeLinks" in url
+                assert params == {"videoId": "so47059463"}
+                return FakeRes()
+
+        self.assertEqual(
+            nico_stream._find_danime_linked_video(
+                FakeSession(), "so47059463", {}),
+            "so47055601")
+
+    def test_find_linked_video_when_not_member(self):
+        class FakeRes:
+            def json(self):
+                return {"data": {"items": [{
+                    "isChannelMember": False,
+                    "linkedVideoId": "so47055601",
+                }]}}
+
+        class FakeSession:
+            def get(self, url, headers=None, params=None, timeout=None):
+                return FakeRes()
+
+        self.assertEqual(
+            nico_stream._find_danime_linked_video(
+                FakeSession(), "so47059463", {}), "")
