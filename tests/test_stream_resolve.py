@@ -308,78 +308,6 @@ class ResolveStreamTest(unittest.TestCase):
             nico_stream.resolve_stream("", ydl_factory=mock.Mock)
 
 
-class FormatStreamErrorMessageTest(unittest.TestCase):
-    """ストリーム解決エラーの生文字列を、分かりやすい日本語に整形する"""
-
-    def test_no_video_formats_found_shows_drm_guidance(self):
-        raw = (
-            "ERROR: [niconico] so47059463: No video formats found!; "
-            "please report this issue on https://github.com/yt-dlp/yt-dlp/issues?"
-        )
-        msg = nico_stream.format_stream_error_message(raw)
-        self.assertIn("この動画は再生できませんでした。", msg)
-        self.assertIn("DRM", msg)
-        self.assertIn("著作権保護", msg)
-        self.assertIn("視聴権限", msg)
-        self.assertIn("公式チャンネル動画", msg)
-        self.assertIn("ブラウザでニコニコ動画を開いて再生してください。", msg)
-        # 英語の生エラーや issue 投稿リンクはそのまま見せない
-        self.assertNotIn("No video formats found", msg)
-        self.assertNotIn("github.com/yt-dlp", msg)
-
-    def test_no_video_formats_found_is_case_insensitive(self):
-        msg = nico_stream.format_stream_error_message("ERROR: no VIDEO formats FOUND!")
-        self.assertIn("DRM", msg)
-        self.assertIn("再生できませんでした", msg)
-
-    def test_no_video_formats_found_inside_combined_error(self):
-        # yt_dlp → 外部 yt-dlp.exe の再試行で連結されたエラーでも判定できる
-        raw = (
-            "ERROR: [niconico] so47059463: No video formats found! / "
-            "yt-dlp での取得に失敗しました: ERROR: [niconico] so47059463: No video formats found!"
-        )
-        msg = nico_stream.format_stream_error_message(raw)
-        self.assertIn("DRM", msg)
-        self.assertNotIn("yt-dlp での取得に失敗しました", msg)
-
-    def test_channel_members_only(self):
-        msg = nico_stream.format_stream_error_message(
-            "ERROR: [niconico] so123: Channel members only")
-        self.assertIn("チャンネル会員限定", msg)
-        self.assertIn("チャンネルに加入しているアカウント", msg)
-        self.assertNotIn("Channel members only", msg)
-
-    def test_ppv_video(self):
-        msg = nico_stream.format_stream_error_message(
-            "ERROR: [niconico] so123: PPV video, payment information required")
-        self.assertIn("有料（PPV）動画", msg)
-        self.assertNotIn("payment information", msg)
-
-    def test_premium_members_only(self):
-        msg = nico_stream.format_stream_error_message(
-            "ERROR: [niconico] so123: Premium members only")
-        self.assertIn("プレミアム会員限定", msg)
-        self.assertNotIn("Premium members only", msg)
-
-    def test_geo_restriction(self):
-        msg = nico_stream.format_stream_error_message(
-            "ERROR: [niconico] so123: This video is not available from your location due to geo restriction")
-        self.assertIn("地域制限", msg)
-        self.assertNotIn("geo restriction", msg)
-
-    def test_unknown_error_keeps_generic_guidance_and_detail(self):
-        msg = nico_stream.format_stream_error_message("ERROR: 削除されました")
-        self.assertIn("動画の読み込みに失敗しました。", msg)
-        self.assertIn("ログイン状態やネットワークを確認して", msg)
-        self.assertIn("詳細: ERROR: 削除されました", msg)
-
-    def test_empty_message_is_handled(self):
-        for raw in ("", None):
-            msg = nico_stream.format_stream_error_message(raw)
-            self.assertIn("動画の読み込みに失敗しました。", msg)
-            self.assertIn("詳細:", msg)
-
-
 class ExternalYtdlpTest(unittest.TestCase):
     def test_find_uses_which_first(self):
         path = nico_stream.find_external_ytdlp(
@@ -624,22 +552,6 @@ class StreamHandlerRuntimeTest(unittest.TestCase):
         host.signals.error.emit.assert_called_once()
         self.assertIn("削除されました", host.signals.error.emit.call_args[0][0])
 
-    def test_failure_shows_japanese_message_for_no_formats(self):
-        host = self._host(token=2)
-        host._pending_stream_start = 0.0
-        host._set_stream_status = mock.Mock()
-        raw = (
-            "ERROR: [niconico] so47059463: No video formats found!; "
-            "please report this issue on https://github.com/yt-dlp/yt-dlp/issues?"
-        )
-        self.window_cls.on_stream_failed(host, 2, raw)
-        host.signals.error.emit.assert_called_once()
-        emitted = host.signals.error.emit.call_args[0][0]
-        self.assertIn("この動画は再生できませんでした。", emitted)
-        self.assertIn("DRM", emitted)
-        self.assertNotIn("No video formats found", emitted)
-        self.assertNotIn("github.com/yt-dlp", emitted)
-
     def test_request_stream_emits_ready_with_token(self):
         host = self._host(token=0)
         host._set_stream_status = mock.Mock()
@@ -655,3 +567,111 @@ class StreamHandlerRuntimeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DomandDirectResolveTest(unittest.TestCase):
+    """会員限定・購入者限定動画向け domand 直接解決のテスト"""
+
+    MASTER = (
+        "#EXTM3U\n"
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-aac-128kbps",NAME="Main Audio",'
+        'URI="https://delivery.example/audio-aac-128kbps.m3u8?sig=a"\n'
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-aac-64kbps",NAME="Main Audio",'
+        'URI="https://delivery.example/audio-aac-64kbps.m3u8?sig=b"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=900000,AUDIO="audio-aac-128kbps"\n'
+        "https://delivery.example/playlists/media/video-h264-720p.m3u8?sig=c\n"
+        '#EXT-X-STREAM-INF:BANDWIDTH=400000,AUDIO="audio-aac-128kbps"\n'
+        "https://delivery.example/playlists/media/video-h264-360p.m3u8?sig=d\n"
+    )
+    VIDEOS = [
+        {"id": "video-h264-360p", "isAvailable": True, "qualityLevel": 1},
+        {"id": "video-h264-720p", "isAvailable": True, "qualityLevel": 3},
+        {"id": "video-h264-1080p", "isAvailable": False, "qualityLevel": 5},
+    ]
+    AUDIOS = [
+        {"id": "audio-aac-64kbps", "isAvailable": True, "qualityLevel": 0},
+        {"id": "audio-aac-128kbps", "isAvailable": True, "qualityLevel": 1},
+    ]
+
+    def test_parse_master_picks_best_available(self):
+        v, a = nico_stream.parse_domand_master_playlist(
+            self.MASTER, self.VIDEOS, self.AUDIOS)
+        self.assertIn("video-h264-720p", v)
+        self.assertIn("audio-aac-128kbps", a)
+
+    def test_resolve_domand_with_fake_session(self):
+        import tempfile
+
+        class FakeCookies(list):
+            def set(self, name, value, domain=None, path="/"):
+                self.append(types.SimpleNamespace(name=name, value=value))
+
+        class FakeRes:
+            def __init__(self, payload=None, text="", status_code=200):
+                self._payload = payload or {}
+                self.text = text
+                self.status_code = status_code
+
+            def json(self):
+                return self._payload
+
+            def raise_for_status(self):
+                pass
+
+        class FakeSession:
+            def __init__(self):
+                self.cookies = FakeCookies()
+                self.calls = []
+
+            def get(self, url, headers=None, params=None, timeout=None):
+                self.calls.append(("GET", url))
+                if "api/watch" in url:
+                    return FakeRes({"meta": {"status": 200}, "data": {
+                        "media": {"domand": {
+                            "videos": DomandDirectResolveTest.VIDEOS,
+                            "audios": DomandDirectResolveTest.AUDIOS,
+                            "accessRightKey": "KEY",
+                        }},
+                        "client": {"watchTrackId": "TRACK"},
+                        "video": {"title": "会員限定"},
+                    }})
+                return FakeRes(text=DomandDirectResolveTest.MASTER)
+
+            def post(self, url, headers=None, params=None, data=None, timeout=None):
+                self.calls.append(("POST", url))
+                self.cookies.set("domand_bid", "BID", domain=".nicovideo.jp")
+                return FakeRes({"data": {"contentUrl": "https://delivery.example/master.m3u8"}},
+                               status_code=201)
+
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+            f.write(".nicovideo.jp\tTRUE\t/\tTRUE\t1830714174\tuser_session\tSECRET\n")
+            cookiefile = f.name
+        try:
+            stream = nico_stream.resolve_stream_domand(
+                "https://www.nicovideo.jp/watch/so47059463",
+                cookiefile=cookiefile, session_factory=FakeSession)
+        finally:
+            os.unlink(cookiefile)
+        self.assertIn("video-h264-720p", stream.video_url)
+        self.assertIn("audio-aac-128kbps", stream.audio_url)
+        self.assertIn("domand_bid=BID", stream.cookies)
+        self.assertEqual(stream.title, "会員限定")
+
+    def test_resolve_domand_no_media_raises(self):
+        class FakeCookies(list):
+            def set(self, name, value, domain=None, path="/"):
+                pass
+
+        class FakeSession:
+            cookies = FakeCookies()
+
+            def get(self, url, headers=None, params=None, timeout=None):
+                return types.SimpleNamespace(
+                    json=lambda: {"meta": {"status": 200, "errorCode": "FORBIDDEN"},
+                                  "data": {"reasonCode": "PPV_VIDEO", "media": None}},
+                    text="", status_code=200)
+
+        with self.assertRaises(nico_stream.StreamResolveError):
+            nico_stream.resolve_stream_domand(
+                "https://www.nicovideo.jp/watch/so1",
+                session_factory=FakeSession)

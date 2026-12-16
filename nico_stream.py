@@ -20,8 +20,11 @@ HTTP ヘッダ / Cookie）を取り出す。mpv 側は URL をそのまま再生
 このモジュールは Qt / mpv に依存しないので、テストからそのまま呼べる。
 """
 
+import itertools
 import json
 import os
+import re
+import time
 import shutil
 import subprocess
 import sys
@@ -71,61 +74,6 @@ def stream_resilience_options() -> dict:
 
 class StreamResolveError(RuntimeError):
     """ストリーム URL を解決できなかった"""
-
-
-#: yt-dlp の代表的なニコ動エラー（小文字の部分一致）と、ユーザー向けの案内。
-#: 上から順に判定するので、より具体的なものを先に置く。
-_STREAM_ERROR_GUIDES = (
-    (
-        ("no video formats found",),
-        "この動画は再生できませんでした。\n"
-        "DRM（著作権保護）やブラウザ専用の配信方式、または視聴権限の制限により、"
-        "このアプリでは再生できない動画（一部の公式チャンネル動画など）の可能性があります。\n"
-        "ブラウザでニコニコ動画を開いて再生してください。",
-    ),
-    (
-        ("channel members only",),
-        "この動画はチャンネル会員限定です。\n"
-        "ニコニコ動画でチャンネルに加入しているアカウントでログインしているか確認してください。",
-    ),
-    (
-        ("ppv video",),
-        "この動画は有料（PPV）動画です。\n"
-        "このアプリでは有料動画を再生できない場合があります。\n"
-        "ブラウザのニコニコ動画で再生してください。",
-    ),
-    (
-        ("premium members only",),
-        "この動画はニコニコプレミアム会員限定です。\n"
-        "プレミアム会員のアカウントでログインしているか確認してください。",
-    ),
-    (
-        (
-            "geo restriction",
-            "geo-restricted",
-            "not available from your location",
-        ),
-        "この動画は地域制限により、現在の場所からは再生できません。",
-    ),
-)
-
-
-def format_stream_error_message(message: str) -> str:
-    """ストリーム解決エラーの生文字列を、画面に出す日本語メッセージに整形する（純粋関数）
-
-    代表的な yt-dlp のエラーは原因と対処が分かる日本語に置き換える。
-    それ以外（ログイン・ネットワーク等）は従来どおりの案内に元のエラー詳細を添える。
-    """
-    raw = str(message or "").strip()
-    lowered = raw.lower()
-    for keywords, guide in _STREAM_ERROR_GUIDES:
-        if any(keyword in lowered for keyword in keywords):
-            return guide
-    return (
-        "動画の読み込みに失敗しました。\n"
-        "ログイン状態やネットワークを確認して、もう一度お試しください。\n"
-        f"詳細: {raw}"
-    )
 
 
 @dataclass
@@ -333,6 +281,164 @@ def resolve_stream(watch_url: str, cookiefile: Optional[str] = None,
         raise StreamResolveError(_short_error(e)) from e
 
     return stream_info_from_info(info)
+
+
+# --- domand 直接解決（yt-dlp が取れない会員限定・購入者限定動画用） ---
+
+_DOMAND_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/130.0.0.0 Safari/537.36")
+
+
+def _load_cookiefile_into_session(sess, cookiefile):
+    """Netscape 形式の Cookie ファイルを requests セッションへ読み込む"""
+    if not cookiefile or not os.path.exists(cookiefile):
+        return False
+    has_session = False
+    with open(cookiefile, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if not line.strip() or line.startswith("#"):
+                continue
+            parts = line.rstrip("\r\n").split("\t")
+            if len(parts) < 7:
+                continue
+            domain, _flag, cpath, _secure, _exp, name, value = parts[:7]
+            sess.cookies.set(name, value, domain=domain, path=cpath or "/")
+            if name == "user_session":
+                has_session = True
+    return has_session
+
+
+def parse_domand_master_playlist(text, videos, audios):
+    """マスタープレイリストから最高品質の映像・音声プレイリスト URL を選ぶ
+
+    videos / audios は api/watch の domand.videos / audios（qualityLevel 付き）。
+    戻り値は (video_url, audio_url)。見つからなければ ("", "")。
+    """
+    def best_id(items):
+        avail = [i for i in (items or []) if i.get("isAvailable") and i.get("id")]
+        if not avail:
+            return ""
+        return max(avail, key=lambda i: i.get("qualityLevel") or 0)["id"]
+
+    want_video = best_id(videos)
+    want_audio = best_id(audios)
+    video_url = audio_url = ""
+    lines = [ln.strip() for ln in str(text or "").splitlines()]
+    for i, line in enumerate(lines):
+        if line.startswith("#EXT-X-MEDIA:") and 'TYPE=AUDIO' in line:
+            m = re.search(r'GROUP-ID="([^"]+)"', line)
+            u = re.search(r'URI="([^"]+)"', line)
+            if m and u and m.group(1) == want_audio:
+                audio_url = u.group(1)
+        elif line.startswith("#EXT-X-STREAM-INF:"):
+            # 次の非コメント行がバリアント URL。ファイル名が映像IDと一致するもの
+            for nxt in lines[i + 1:]:
+                if not nxt or nxt.startswith("#"):
+                    continue
+                if want_video and f"/{want_video}.m3u8" in nxt:
+                    video_url = nxt
+                break
+    return video_url, audio_url
+
+
+def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
+                          session_factory=None) -> StreamInfo:
+    """domand のアクセス権を自前で取得して再生 URL を解決する
+
+    yt-dlp が「No video formats found」になる会員限定・購入者限定（PPV）
+    動画向けのフォールバック。ブラウザで視聴できるアカウントの Cookie が
+    あれば、公式プレイヤーと同じ手順（api/watch → access-rights/hls）で
+    マスタープレイリストを取り、最高品質の映像・音声を選ぶ。
+    """
+    m = re.search(r"((?:sm|nm|so)\d+)", watch_url or "")
+    if not m:
+        raise StreamResolveError("動画IDを特定できませんでした")
+    video_id = m.group(1)
+
+    if session_factory is None:
+        try:
+            import requests
+        except Exception as e:
+            raise StreamResolveError(f"requests を読み込めません: {e}") from e
+        session_factory = requests.Session
+    sess = session_factory()
+    logged_in = _load_cookiefile_into_session(sess, cookiefile)
+    headers = {
+        "User-Agent": _DOMAND_UA,
+        "X-Frontend-Id": "6",
+        "X-Frontend-Version": "0",
+    }
+    path = "v3" if logged_in else "v3_guest"
+    try:
+        res = sess.get(
+            f"https://www.nicovideo.jp/api/watch/{path}/{video_id}",
+            headers=headers,
+            params={"actionTrackId": f"AAAAAAAAAA_{int(time.time() * 1000)}"},
+            timeout=15,
+        )
+        payload = res.json()
+    except Exception as e:
+        raise StreamResolveError(f"domand: 動画情報の取得に失敗: {_short_error(e)}") from e
+
+    data = payload.get("data") or {}
+    domand = ((data.get("media") or {}).get("domand") or {})
+    videos = domand.get("videos") or []
+    audios = domand.get("audios") or []
+    access_key = domand.get("accessRightKey") or ""
+    track_id = ((data.get("client") or {}).get("watchTrackId") or "")
+    if not (videos and audios and access_key and track_id):
+        meta = payload.get("meta") or {}
+        reason = data.get("reasonCode") or meta.get("errorCode") or ""
+        raise StreamResolveError(
+            "domand: 再生データが返りませんでした"
+            + (f"（{reason}）" if reason else "")
+            + "。視聴権のあるアカウントでログインしているか確認してください"
+        )
+
+    outputs = list(itertools.product(
+        [v["id"] for v in videos if v.get("isAvailable") and v.get("id")],
+        [a["id"] for a in audios if a.get("isAvailable") and a.get("id")],
+    ))
+    try:
+        res = sess.post(
+            f"https://nvapi.nicovideo.jp/v1/watch/{video_id}/access-rights/hls",
+            headers={
+                **headers,
+                "Content-Type": "application/json",
+                "X-Access-Right-Key": access_key,
+                "X-Request-With": "https://www.nicovideo.jp",
+            },
+            params={"actionTrackId": track_id},
+            data=json.dumps({"outputs": outputs}).encode(),
+            timeout=15,
+        )
+        content_url = ((res.json().get("data") or {}).get("contentUrl") or "")
+        if not content_url:
+            raise StreamResolveError(
+                f"domand: アクセス権の取得に失敗しました（HTTP {res.status_code}）")
+        master = sess.get(content_url, headers=headers, timeout=15)
+        master.raise_for_status()
+    except StreamResolveError:
+        raise
+    except Exception as e:
+        raise StreamResolveError(f"domand: アクセス権の取得に失敗: {_short_error(e)}") from e
+
+    video_url, audio_url = parse_domand_master_playlist(master.text, videos, audios)
+    if not video_url:
+        raise StreamResolveError("domand: プレイリストから映像を選べませんでした")
+
+    # access-rights の応答で付いた domand_bid 等を中継へ引き継ぐ
+    cookie_pairs = "; ".join(
+        f"{c.name}={c.value}" for c in sess.cookies if c.name and c.value)
+    return StreamInfo(
+        video_url=video_url,
+        audio_url=audio_url or None,
+        http_headers={"User-Agent": _DOMAND_UA,
+                      "Referer": f"https://www.nicovideo.jp/watch/{video_id}"},
+        cookies=cookie_pairs or None,
+        title=str(((data.get("video") or {}).get("title")) or ""),
+    )
 
 
 def find_external_ytdlp(which=None, isfile=None) -> Optional[str]:
