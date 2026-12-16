@@ -1697,7 +1697,8 @@ class NicoPlayerWindow(QMainWindow):
         self.panel.set_comment_font_size(self.comment_font_size)
         QTimer.singleShot(800, self.refresh_login_status)
         # 起動後に 1 回だけ、新しいバージョンが出ていないかを静かに確認する
-        # （設定でオフにできる。見つかっても勝手には更新せず、確認ダイアログを出す）
+        # （設定でオフにできる。exe 版で「起動時に自動でアップデートする」が
+        #  オンのときは、見つかった時点で確認なしに更新して再起動する）
         if bool(self.config.get("check_updates_on_startup", True)):
             QTimer.singleShot(2500, lambda: self.check_for_updates(manual=False))
         # 前回の一時キャッシュが残っていたら掃除する（24時間より古いものだけ）
@@ -1768,6 +1769,15 @@ class NicoPlayerWindow(QMainWindow):
         self.config["check_updates_on_startup"] = bool(enabled)
         nico_api.save_config(self.config)
 
+    def set_auto_update_on_startup(self, enabled: bool):
+        """設定の「起動時に自動でアップデートする」を保存する
+
+        check_updates_on_startup がオフなら起動時の確認自体が走らないので、
+        この設定がオンでも自動更新は起きない（設定画面でチェックを外せない）。
+        """
+        self.config["auto_update_on_startup"] = bool(enabled)
+        nico_api.save_config(self.config)
+
     def check_for_updates(self, manual: bool = True):
         """GitHub Releases に新しいバージョンがあるか調べる（バックグラウンド）
 
@@ -1785,10 +1795,25 @@ class NicoPlayerWindow(QMainWindow):
         _log(f"[update] 新しいバージョン: v{latest} (現在 v{nico_api.CURRENT_VERSION})")
         # 右パネルの一番下に通知を出す（クリックで更新確認を開く）
         self._show_update_notice(latest)
-        # 起動時の自動確認では画面を奪わず、通知だけ出す。
         # 手動で「アップデートを確認」したときは詳細ダイアログを出す。
-        if manual:
+        # 起動時の自動確認では、exe 版で自動更新がオンのときだけ確認なしで
+        # ダウンロード〜再起動まで進め、それ以外は通知だけにする。
+        asset = self._pick_update_asset(release)
+        action = nico_updater.startup_update_action(
+            manual=bool(manual),
+            frozen=nico_updater.is_frozen(),
+            auto_enabled=bool(self.config.get("auto_update_on_startup", True)),
+            asset=asset,
+        )
+        if action == nico_updater.STARTUP_ACTION_DIALOG:
             self.show_update_dialog(release)
+            return
+        if action == nico_updater.STARTUP_ACTION_AUTO:
+            _log(f"[update] 起動時の自動アップデートを開始: v{latest}")
+            self._start_self_update(release, asset=asset, auto=True)
+            return
+        # ソース版・自動更新オフ・配布 zip なし: 通知だけ出して何もしない
+        _log("[update] 通知のみ（ソース版または自動更新オフ／配布 zip なし）")
 
     def on_up_to_date(self, manual: bool):
         self._hide_update_notice()
@@ -1907,8 +1932,14 @@ class NicoPlayerWindow(QMainWindow):
             local = ""
         return nico_updater.select_update_asset(release, local)
 
-    def _start_self_update(self, release: dict):
-        """「今すぐ更新」が選ばれたときだけ、ダウンロード〜差し替えを始める"""
+    def _start_self_update(self, release: dict, asset=None, auto: bool = False):
+        """ダウンロード〜差し替えを始める
+
+        asset を渡すと、その zip（軽量更新 / フル版）をそのまま使う。
+        auto=True は起動時の自動アップデート（確認ダイアログなしでここへ来る）。
+        終わると進捗ダイアログのままヘルパーを起動してアプリを終了し、
+        新しい版が自動で立ち上がる（途中で確認のダイアログは挟まない）。
+        """
         if not nico_updater.is_frozen():
             QMessageBox.information(
                 self, "アップデート",
@@ -1916,7 +1947,8 @@ class NicoPlayerWindow(QMainWindow):
                 "GitHub Releases から exe 版を取得してください。",
             )
             return
-        asset = self._pick_update_asset(release)
+        if asset is None:
+            asset = self._pick_update_asset(release)
         if not asset.get("url"):
             QMessageBox.warning(
                 self, "アップデート",
@@ -1926,8 +1958,12 @@ class NicoPlayerWindow(QMainWindow):
             return
 
         self._update_cancel = threading.Event()
-        label = "軽量アップデートをダウンロードしています…" if asset.get("kind") == "update" \
-            else "アップデートをダウンロードしています…"
+        if auto:
+            label = "起動時の自動アップデートをダウンロードしています…"
+        elif asset.get("kind") == "update":
+            label = "軽量アップデートをダウンロードしています…"
+        else:
+            label = "アップデートをダウンロードしています…"
         dlg = QProgressDialog(label, "キャンセル", 0, 100, self)
         dlg.setWindowTitle("アップデート")
         dlg.setWindowModality(Qt.WindowModal)
@@ -3327,9 +3363,7 @@ class NicoPlayerWindow(QMainWindow):
             self._last_progress_time = time.monotonic()
             return
         self.signals.error.emit(
-            "動画の読み込みに失敗しました。\n"
-            "ログイン状態やネットワークを確認して、もう一度お試しください。\n"
-            f"詳細: {message}"
+            nico_stream.format_stream_error_message(message)
         )
 
     def _contplay_log(self, line: str):

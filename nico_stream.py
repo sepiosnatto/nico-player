@@ -76,6 +76,61 @@ class StreamResolveError(RuntimeError):
     """ストリーム URL を解決できなかった"""
 
 
+#: yt-dlp の代表的なニコ動エラー（小文字の部分一致）と、ユーザー向けの案内。
+#: 上から順に判定するので、より具体的なものを先に置く。
+_STREAM_ERROR_GUIDES = (
+    (
+        ("no video formats found",),
+        "この動画は再生できませんでした。\n"
+        "DRM（著作権保護）やブラウザ専用の配信方式、または視聴権限の制限により、"
+        "このアプリでは再生できない動画（一部の公式チャンネル動画など）の可能性があります。\n"
+        "ブラウザでニコニコ動画を開いて再生してください。",
+    ),
+    (
+        ("channel members only",),
+        "この動画はチャンネル会員限定です。\n"
+        "ニコニコ動画でチャンネルに加入しているアカウントでログインしているか確認してください。",
+    ),
+    (
+        ("ppv video",),
+        "この動画は有料（PPV）動画です。\n"
+        "このアプリでは有料動画を再生できない場合があります。\n"
+        "ブラウザのニコニコ動画で再生してください。",
+    ),
+    (
+        ("premium members only",),
+        "この動画はニコニコプレミアム会員限定です。\n"
+        "プレミアム会員のアカウントでログインしているか確認してください。",
+    ),
+    (
+        (
+            "geo restriction",
+            "geo-restricted",
+            "not available from your location",
+        ),
+        "この動画は地域制限により、現在の場所からは再生できません。",
+    ),
+)
+
+
+def format_stream_error_message(message: str) -> str:
+    """ストリーム解決エラーの生文字列を、画面に出す日本語メッセージに整形する（純粋関数）
+
+    代表的な yt-dlp のエラーは原因と対処が分かる日本語に置き換える。
+    それ以外（ログイン・ネットワーク等）は従来どおりの案内に元のエラー詳細を添える。
+    """
+    raw = str(message or "").strip()
+    lowered = raw.lower()
+    for keywords, guide in _STREAM_ERROR_GUIDES:
+        if any(keyword in lowered for keyword in keywords):
+            return guide
+    return (
+        "動画の読み込みに失敗しました。\n"
+        "ログイン状態やネットワークを確認して、もう一度お試しください。\n"
+        f"詳細: {raw}"
+    )
+
+
 @dataclass
 class StreamInfo:
     """mpv に渡す再生情報"""
