@@ -3356,9 +3356,7 @@ class NicoPlayerWindow(QMainWindow):
             self._last_progress_time = time.monotonic()
             return
         self.signals.error.emit(
-            "動画の読み込みに失敗しました。\n"
-            "ログイン状態やネットワークを確認して、もう一度お試しください。\n"
-            f"詳細: {message}"
+            nico_stream.format_stream_error_message(message)
         )
 
     def _contplay_log(self, line: str):

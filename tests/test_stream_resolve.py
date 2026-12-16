@@ -308,6 +308,78 @@ class ResolveStreamTest(unittest.TestCase):
             nico_stream.resolve_stream("", ydl_factory=mock.Mock)
 
 
+class FormatStreamErrorMessageTest(unittest.TestCase):
+    """ストリーム解決エラーの生文字列を、分かりやすい日本語に整形する"""
+
+    def test_no_video_formats_found_shows_drm_guidance(self):
+        raw = (
+            "ERROR: [niconico] so47059463: No video formats found!; "
+            "please report this issue on https://github.com/yt-dlp/yt-dlp/issues?"
+        )
+        msg = nico_stream.format_stream_error_message(raw)
+        self.assertIn("この動画は再生できませんでした。", msg)
+        self.assertIn("DRM", msg)
+        self.assertIn("著作権保護", msg)
+        self.assertIn("視聴権限", msg)
+        self.assertIn("公式チャンネル動画", msg)
+        self.assertIn("ブラウザでニコニコ動画を開いて再生してください。", msg)
+        # 英語の生エラーや issue 投稿リンクはそのまま見せない
+        self.assertNotIn("No video formats found", msg)
+        self.assertNotIn("github.com/yt-dlp", msg)
+
+    def test_no_video_formats_found_is_case_insensitive(self):
+        msg = nico_stream.format_stream_error_message("ERROR: no VIDEO formats FOUND!")
+        self.assertIn("DRM", msg)
+        self.assertIn("再生できませんでした", msg)
+
+    def test_no_video_formats_found_inside_combined_error(self):
+        # yt_dlp → 外部 yt-dlp.exe の再試行で連結されたエラーでも判定できる
+        raw = (
+            "ERROR: [niconico] so47059463: No video formats found! / "
+            "yt-dlp での取得に失敗しました: ERROR: [niconico] so47059463: No video formats found!"
+        )
+        msg = nico_stream.format_stream_error_message(raw)
+        self.assertIn("DRM", msg)
+        self.assertNotIn("yt-dlp での取得に失敗しました", msg)
+
+    def test_channel_members_only(self):
+        msg = nico_stream.format_stream_error_message(
+            "ERROR: [niconico] so123: Channel members only")
+        self.assertIn("チャンネル会員限定", msg)
+        self.assertIn("チャンネルに加入しているアカウント", msg)
+        self.assertNotIn("Channel members only", msg)
+
+    def test_ppv_video(self):
+        msg = nico_stream.format_stream_error_message(
+            "ERROR: [niconico] so123: PPV video, payment information required")
+        self.assertIn("有料（PPV）動画", msg)
+        self.assertNotIn("payment information", msg)
+
+    def test_premium_members_only(self):
+        msg = nico_stream.format_stream_error_message(
+            "ERROR: [niconico] so123: Premium members only")
+        self.assertIn("プレミアム会員限定", msg)
+        self.assertNotIn("Premium members only", msg)
+
+    def test_geo_restriction(self):
+        msg = nico_stream.format_stream_error_message(
+            "ERROR: [niconico] so123: This video is not available from your location due to geo restriction")
+        self.assertIn("地域制限", msg)
+        self.assertNotIn("geo restriction", msg)
+
+    def test_unknown_error_keeps_generic_guidance_and_detail(self):
+        msg = nico_stream.format_stream_error_message("ERROR: 削除されました")
+        self.assertIn("動画の読み込みに失敗しました。", msg)
+        self.assertIn("ログイン状態やネットワークを確認して", msg)
+        self.assertIn("詳細: ERROR: 削除されました", msg)
+
+    def test_empty_message_is_handled(self):
+        for raw in ("", None):
+            msg = nico_stream.format_stream_error_message(raw)
+            self.assertIn("動画の読み込みに失敗しました。", msg)
+            self.assertIn("詳細:", msg)
+
+
 class ExternalYtdlpTest(unittest.TestCase):
     def test_find_uses_which_first(self):
         path = nico_stream.find_external_ytdlp(
@@ -551,6 +623,22 @@ class StreamHandlerRuntimeTest(unittest.TestCase):
         self.window_cls.on_stream_failed(host, 2, "ERROR: 削除されました")
         host.signals.error.emit.assert_called_once()
         self.assertIn("削除されました", host.signals.error.emit.call_args[0][0])
+
+    def test_failure_shows_japanese_message_for_no_formats(self):
+        host = self._host(token=2)
+        host._pending_stream_start = 0.0
+        host._set_stream_status = mock.Mock()
+        raw = (
+            "ERROR: [niconico] so47059463: No video formats found!; "
+            "please report this issue on https://github.com/yt-dlp/yt-dlp/issues?"
+        )
+        self.window_cls.on_stream_failed(host, 2, raw)
+        host.signals.error.emit.assert_called_once()
+        emitted = host.signals.error.emit.call_args[0][0]
+        self.assertIn("この動画は再生できませんでした。", emitted)
+        self.assertIn("DRM", emitted)
+        self.assertNotIn("No video formats found", emitted)
+        self.assertNotIn("github.com/yt-dlp", emitted)
 
     def test_request_stream_emits_ready_with_token(self):
         host = self._host(token=0)
