@@ -491,7 +491,8 @@ def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
                 f"key={'あり' if access_key else 'なし'} "
                 f"track={'あり' if track_id else 'なし'} "
                 f"viewer_keys={sorted(viewer.keys())} "
-                f"payment={data.get('payment')} ppv={data.get('ppv')} "
+                f"payment={str(data.get('payment'))[:600]} ppv={data.get('ppv')} "
+                f"channel={str(data.get('channel'))[:300]} "
                 f"delivery={str(media.get('delivery'))[:200]}")
         raise StreamResolveError(
             "domand: 再生データが返りませんでした"
