@@ -423,6 +423,21 @@ def _domand_from_watch_page(sess, video_id, headers):
     return None, None
 
 
+def _find_video_ids(obj, found=None):
+    """JSON を再帰的に走査して so/sm/nm 形式の動画IDを集める（診断用）"""
+    if found is None:
+        found = set()
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _find_video_ids(v, found)
+    elif isinstance(obj, list):
+        for v in obj:
+            _find_video_ids(v, found)
+    elif isinstance(obj, str):
+        found.update(re.findall(r"(?:sm|nm|so)\d{6,}", obj))
+    return found
+
+
 def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
                           session_factory=None) -> StreamInfo:
     """domand のアクセス権を自前で取得して再生 URL を解決する
@@ -494,6 +509,21 @@ def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
                 f"payment={str(data.get('payment'))[:600]} ppv={data.get('ppv')} "
                 f"channel={str(data.get('channel'))[:300]} "
                 f"delivery={str(media.get('delivery'))[:200]}")
+        # watch/lazy 側に会員版への手がかりが無いか診断する
+        lazy_ids = []
+        try:
+            auth_key = ((data.get("lazy") or {}).get("authKey") or "")
+            if auth_key and track_id:
+                lr = sess.post(
+                    f"https://nvapi.nicovideo.jp/v4/watch/lazy/{video_id}",
+                    headers={**headers, "Content-Type": "application/json"},
+                    json={"actionTrackId": track_id, "keyToken": auth_key},
+                    timeout=15,
+                )
+                lazy_ids = sorted(_find_video_ids(lr.json()) - {video_id})
+        except Exception:
+            pass
+        diag += f" lazy_ids={lazy_ids} data_keys={sorted(data.keys())}"
         raise StreamResolveError(
             "domand: 再生データが返りませんでした"
             + (f"（{reason}）" if reason else "")
