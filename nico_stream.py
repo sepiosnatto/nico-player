@@ -523,7 +523,11 @@ def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
                 lazy_ids = sorted(_find_video_ids(lr.json()) - {video_id})
         except Exception:
             pass
-        diag += f" lazy_ids={lazy_ids} data_keys={sorted(data.keys())}"
+        diag += (f" lazy_ids={lazy_ids} data_keys={sorted(data.keys())} "
+                 f"external={str(data.get('external'))[:400]} "
+                 f"waku={str(data.get('waku'))[:200]} "
+                 f"marquee={str(data.get('marquee'))[:200]} "
+                 f"baseVideo={data.get('baseVideo')}")
         raise StreamResolveError(
             "domand: 再生データが返りませんでした"
             + (f"（{reason}）" if reason else "")
