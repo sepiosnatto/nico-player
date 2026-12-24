@@ -16,7 +16,7 @@ if hasattr(os, "add_dll_directory"):
 import mpv
 # yt_dlp は読み込みが重いので、使う関数の中で遅延 import する（起動を速くするため）
 from PySide6.QtCore import Qt, QTimer, Signal, QObject, QUrl, QEvent, QRect, QPoint, QSize
-from PySide6.QtGui import QKeySequence, QShortcut, QDesktopServices, QCursor, QFontMetrics
+from PySide6.QtGui import QKeySequence, QShortcut, QDesktopServices, QCursor, QFontMetrics, QIcon
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLineEdit, QPushButton, QSlider, QLabel, QSplitter, QMessageBox,
@@ -1069,6 +1069,76 @@ def apply_window_title(window, detached: bool):
     コメントタブ上部で見せる）。
     """
     window.setWindowTitle(window_title_for(detached))
+
+
+# Windows のタスクバーで exe の既定アイコンではなく独自アイコンを出すための ID
+APP_USER_MODEL_ID = "sepiosnatto.nico_player"
+# アプリアイコン（.ico）のリポジトリ／配布物内での相対パス
+APP_ICON_RELATIVE = os.path.join("assets", "app_icon.ico")
+
+
+def apply_windows_app_user_model_id(app_id: str = APP_USER_MODEL_ID) -> bool:
+    """Windows のタスクバーに独自アイコンを出すため AppUserModelID を設定する
+
+    タスクバーのグループ化とアイコンの判定に使われるので、QApplication を
+    作る前に呼ぶ必要がある。Windows 以外では何もせず False を返す。
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(str(app_id))
+        return True
+    except Exception:
+        # shell32 が無い等でもアプリは止めない
+        return False
+
+
+def resolve_app_icon_path():
+    """アプリの .ico を探してそのパスを返す（見つからなければ None）
+
+    1. PyInstaller で固めたとき（frozen）:
+       sys._MEIPASS/assets → exe と同じフォルダの assets → _internal/assets
+       （PyInstaller 6 の onedir では _MEIPASS が _internal を指す）
+    2. ソースから実行したとき: nico_player.py と同じフォルダの assets
+    """
+    candidates = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", "") or ""
+        if meipass:
+            candidates.append(os.path.join(meipass, APP_ICON_RELATIVE))
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates.append(os.path.join(exe_dir, APP_ICON_RELATIVE))
+        candidates.append(os.path.join(exe_dir, "_internal", APP_ICON_RELATIVE))
+    else:
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        candidates.append(os.path.join(base_dir, APP_ICON_RELATIVE))
+    for path in candidates:
+        try:
+            if os.path.isfile(path):
+                return path
+        except Exception:
+            continue
+    return None
+
+
+def apply_app_icon(app) -> bool:
+    """QApplication の既定アイコン（全ウィンドウに効く）を設定する
+
+    app.setWindowIcon は個別にアイコンを付けていないトップレベルウィンドウ
+    （メイン・分離パネル・ダイアログ）へ引き継がれる。
+    .ico が見つからない・設定に失敗したときは何もせず False。
+    """
+    if app is None:
+        return False
+    path = resolve_app_icon_path()
+    if not path:
+        return False
+    try:
+        app.setWindowIcon(QIcon(path))
+        return True
+    except Exception:
+        return False
 
 
 class NicoPlayerWindow(QMainWindow):
@@ -4822,7 +4892,10 @@ if __name__ == "__main__":
     # --verbose は詳細ログの判定（import 時の CLI_VERBOSE_REQUESTED）で見たあと、
     # Qt には渡さないように取り除く
     sys.argv = [a for a in sys.argv if a not in ("--verbose", "--debug-log")]
+    # タスクバーの独自アイコンは QApplication を作る前の AppUserModelID から決まる
+    apply_windows_app_user_model_id()
     app = QApplication(sys.argv)
+    apply_app_icon(app)
     win = NicoPlayerWindow()
     win.show()
     sys.exit(app.exec())
