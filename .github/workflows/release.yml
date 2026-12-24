@@ -120,6 +120,8 @@ jobs:
       - name: Build with PyInstaller
         run: >
           pyinstaller --noconfirm --clean --noconsole --onedir --name nico_player
+          --icon "assets/app_icon.ico"
+          --add-data "assets/app_icon.ico;assets"
           --add-binary "libmpv-2.dll;."
           --collect-all imageio_ffmpeg
           --collect-all Cryptodome
@@ -149,6 +151,7 @@ jobs:
           Copy-Item "LICENSE" $dist -Force
           Copy-Item "THIRD_PARTY_NOTICES.md" $dist -Force
           Copy-Item "images" $dist -Recurse -Force
+          Copy-Item "assets" $dist -Recurse -Force
           Copy-Item "runtime_compat.txt" $dist -Force
           if (Test-Path ".\licenses") { Copy-Item ".\licenses" $dist -Recurse -Force }
 
@@ -175,6 +178,8 @@ jobs:
           }
           if (-not (Test-Path (Join-Path $dist "images"))) { throw "dist に images がありません" }
           Copy-Item (Join-Path $dist "images") $updateStage -Recurse -Force
+          if (-not (Test-Path (Join-Path $dist "assets\app_icon.ico"))) { throw "dist に assets\app_icon.ico がありません" }
+          Copy-Item (Join-Path $dist "assets") $updateStage -Recurse -Force
 
           Compress-Archive -Path $updateStage -DestinationPath "nico_player-update.zip" -Force
           $sizeMb = [math]::Round((Get-Item "nico_player-update.zip").Length / 1048576, 1)
@@ -182,7 +187,7 @@ jobs:
 
           # zip を解凍して中身を確認（実際に使う手順と同じ）
           Expand-Archive -Path "nico_player-windows-x64.zip" -DestinationPath ".\.verify" -Force
-          foreach ($need in @("nico_player.exe", "libmpv-2.dll", "使い方ガイド.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "runtime_compat.txt")) {
+          foreach ($need in @("nico_player.exe", "libmpv-2.dll", "assets\app_icon.ico", "使い方ガイド.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "runtime_compat.txt")) {
             if (-not (Test-Path (Join-Path ".\.verify\nico_player" $need))) { throw "zip に $need が入っていません" }
           }
           if (-not (Test-Path ".\.verify\nico_player\_internal")) { throw "zip に _internal が入っていません" }
@@ -192,7 +197,7 @@ jobs:
           Expand-Archive -Path "nico_player-update.zip" -DestinationPath ".\.verify-update" -Force
           $updateRoot = ".\.verify-update\nico_player"
           if (-not (Test-Path $updateRoot)) { throw "軽量更新 zip のトップが nico_player になっていません" }
-          foreach ($need in $updateFiles + @("images\main_window.png")) {
+          foreach ($need in $updateFiles + @("images\main_window.png", "assets\app_icon.ico")) {
             if (-not (Test-Path (Join-Path $updateRoot $need))) { throw "軽量更新 zip に $need が入っていません" }
           }
           if (Test-Path (Join-Path $updateRoot "_internal")) { throw "軽量更新 zip に _internal が入っています" }
@@ -242,4 +247,3 @@ jobs:
             - 本体は MIT License。同梱ライブラリはそれぞれのライセンスに従います（`THIRD_PARTY_NOTICES.md` / `licenses/`）。
 
             <!-- runtime-compat: ${{ steps.runtime_compat.outputs.value }} -->
-
