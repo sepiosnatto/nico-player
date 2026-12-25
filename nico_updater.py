@@ -7,6 +7,7 @@ PowerShell ヘルパーを生成する。
 Qt を import しないので、GUI なしでそのまま単体テストできる。
 """
 
+import hashlib
 import os
 import re
 import shutil
@@ -33,6 +34,19 @@ RUNTIME_COMPAT_VALUE_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 WAIT_SECONDS = 30
 
 CREATE_NO_WINDOW = 0x08000000
+
+# zip 展開の上限（zip 爆弾対策）。フル版 zip は展開後でも 1GB 前後なので、
+# 十分な余裕を持たせつつ、異常な膨張は止める。
+MAX_EXTRACTED_BYTES = 4 * 1024 * 1024 * 1024
+MAX_EXTRACTED_ENTRIES = 20000
+# 圧縮率の上限（展開後 / 圧縮前）。通常のパッケージは数倍程度。
+MAX_COMPRESSION_RATIO = 200
+
+# Windows のドライブ指定（C:/... や C:相対）を見分ける
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+# GitHub Release アセットの digest（"sha256:<64hex>" 形式）
+_SHA256_DIGEST_RE = re.compile(r"sha256:([0-9a-fA-F]{64})")
 
 
 class UpdateError(Exception):
@@ -75,27 +89,132 @@ def _zip_member_name(info: zipfile.ZipInfo) -> str:
         return name
 
 
+def _safe_zip_target(root: str, name: str):
+    """zip 内の名前から展開先パスを作る。危険な名前なら None を返す
+
+    ../ や絶対パスだけでなく、Windows のドライブ指定（C:/...、C:相対）や
+    UNC パス（//server/...）も弾く。os.path.join は Windows で絶対パスを
+    渡されると root を捨てるため、名前の形と展開先の両方で確認する。
+    """
+    normalized = name.replace("\\", "/")
+    if normalized.startswith("/") or _DRIVE_RE.match(normalized):
+        return None
+    parts = [p for p in normalized.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    if any(_DRIVE_RE.match(p) for p in parts):
+        return None
+    target = os.path.abspath(os.path.join(root, *parts))
+    try:
+        if os.path.commonpath([root, target]) != root:
+            return None
+    except ValueError:
+        # Windows でドライブが違う場合など
+        return None
+    return target
+
+
 def extract_zip(zip_path: str, dest_dir: str) -> str:
     """zip を dest_dir へ展開して dest_dir を返す
 
-    フォルダの外へ書き出すような危険なパス（../ や絶対パス）は無視する。
+    フォルダの外へ書き出すような危険なパス（../、絶対パス、ドライブ指定、
+    UNC パス）は無視する。展開総量・件数・圧縮率が上限を超えたら
+    UpdateError を投げて止める（zip 爆弾対策）。
     """
     os.makedirs(dest_dir, exist_ok=True)
     root = os.path.abspath(dest_dir)
     with zipfile.ZipFile(zip_path) as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        if len(infos) > MAX_EXTRACTED_ENTRIES:
+            raise UpdateError("zip の中身が多すぎます。ダウンロードし直してください。")
+        declared_total = sum(max(info.file_size, 0) for info in infos)
+        if declared_total > MAX_EXTRACTED_BYTES:
+            raise UpdateError("zip の展開後サイズが大きすぎます。ダウンロードし直してください。")
+        try:
+            compressed_total = os.path.getsize(zip_path)
+        except OSError:
+            compressed_total = 0
+        if (compressed_total > 0 and declared_total > 10 * 1024 * 1024
+                and declared_total > compressed_total * MAX_COMPRESSION_RATIO):
+            raise UpdateError("zip の圧縮率が異常です。ダウンロードし直してください。")
+        written = 0
+        for info in infos:
             name = _zip_member_name(info)
-            safe = os.path.normpath(name.replace("\\", "/")).lstrip("/")
-            if not safe or safe == "." or safe.startswith(".."):
+            target = _safe_zip_target(root, name)
+            if target is None:
                 continue
-            target = os.path.join(root, safe)
             if info.is_dir() or name.endswith("/"):
                 os.makedirs(target, exist_ok=True)
                 continue
             os.makedirs(os.path.dirname(target) or root, exist_ok=True)
             with zf.open(info) as src, open(target, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > MAX_EXTRACTED_BYTES:
+                        raise UpdateError(
+                            "zip の展開後サイズが大きすぎます。ダウンロードし直してください。"
+                        )
+                    dst.write(chunk)
     return root
+
+
+def _sha256_of_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_downloaded_zip(zip_path: str, expected_size: int = 0,
+                          expected_digest: str = "") -> None:
+    """ダウンロードした zip が壊れていないか確かめる
+
+    リリース情報の size が分かっている場合は一致を要求する。GitHub が
+    アセットごとに公開する SHA-256 digest（"sha256:<64hex>"）が
+    正しい形式で渡された場合は、ダウンロードしたファイルのハッシュと
+    照合し、不一致なら必ず止める。digest が無い・形式が想定外の場合は
+    ハッシュ照合をせず、サイズ照合と zip 検証にフォールバックする
+    （digest の無い古いリリースからの更新を壊さないため）。
+    あわせて zip として開けて中身があることも確認する
+    （CRC の全件検査まではしない）。問題があれば UpdateError を投げる。
+    """
+    try:
+        actual = os.path.getsize(zip_path)
+    except OSError as e:
+        raise UpdateError(f"ダウンロードしたファイルが見つかりません: {e}") from e
+    if actual <= 0:
+        raise UpdateError("ダウンロードしたファイルが空です。もう一度お試しください。")
+    if expected_size and actual != expected_size:
+        raise UpdateError(
+            f"ダウンロードしたファイルのサイズが合いません"
+            f"（{actual} バイト、想定 {expected_size} バイト）。"
+            "通信が途中で切れた可能性があります。もう一度お試しください。"
+        )
+    m = _SHA256_DIGEST_RE.fullmatch(str(expected_digest or "").strip())
+    if m:
+        try:
+            actual_digest = _sha256_of_file(zip_path)
+        except OSError as e:
+            raise UpdateError(f"ダウンロードしたファイルを読めません: {e}") from e
+        if actual_digest != m.group(1).lower():
+            raise UpdateError(
+                "ダウンロードしたファイルのハッシュ（SHA-256）が"
+                "リリース情報と合いません。通信が途中で切れたか、"
+                "ファイルが差し替わった可能性があります。もう一度お試しください。"
+            )
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            if not zf.infolist():
+                raise UpdateError("zip の中身が空です。もう一度お試しください。")
+    except zipfile.BadZipFile as e:
+        raise UpdateError("ダウンロードしたファイルが zip として開けません。もう一度お試しください。") from e
 
 
 def find_package_root(extract_dir: str):
@@ -137,7 +256,13 @@ def validate_package(root: str, kind: str = "full") -> list:
     アプリ本体と文書だけなので、exe があることだけを確かめる。
     """
     files = (APP_EXE_NAME,) if kind == "update" else REQUIRED_FILES
-    return [f for f in files if not os.path.isfile(os.path.join(root, f))]
+    missing = []
+    for f in files:
+        path = os.path.join(root, f)
+        # 0 バイトの exe / dll は壊れたパッケージとして扱う
+        if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+            missing.append(f)
+    return missing
 
 
 # ---------------------------------------------------------------------------
@@ -159,7 +284,8 @@ def select_update_asset(release_info, local_runtime_compat) -> dict:
     マーカーが無い・値が違う・軽量 zip が添付されていないときは、
     安全側に倒してフル版（FULL_PACKAGE_NAME）を選ぶ。
 
-    戻り値: {"kind": "update" | "full", "name", "url", "size", "runtime_compat"}
+    戻り値: {"kind": "update" | "full", "name", "url", "size", "digest",
+             "runtime_compat"}（digest は GitHub の SHA-256。無ければ ""）
     """
     info = release_info if isinstance(release_info, dict) else {}
     local = str(local_runtime_compat or "").strip()
@@ -172,6 +298,7 @@ def select_update_asset(release_info, local_runtime_compat) -> dict:
             "name": str(info.get("update_zip_name") or UPDATE_PACKAGE_NAME),
             "url": update_url,
             "size": _to_int(info.get("update_zip_size")),
+            "digest": str(info.get("update_zip_digest") or "").strip(),
             "runtime_compat": marker,
         }
 
@@ -180,6 +307,7 @@ def select_update_asset(release_info, local_runtime_compat) -> dict:
         "name": str(info.get("zip_name") or FULL_PACKAGE_NAME),
         "url": str(info.get("zip_url") or "").strip(),
         "size": _to_int(info.get("zip_size")),
+        "digest": str(info.get("zip_digest") or "").strip(),
         "runtime_compat": marker,
     }
 
@@ -331,6 +459,11 @@ def prepare_update(release: dict, work_dir=None, progress=None, cancel=None,
         download_file(url, zip_path, progress=progress, cancel=cancel)
         if cancel is not None and cancel.is_set():
             raise UpdateCancelled("ダウンロードを中止しました。")
+        verify_downloaded_zip(
+            zip_path,
+            _to_int(asset.get("size")),
+            str(asset.get("digest") or ""),
+        )
         pkg_dir = extract_zip(zip_path, os.path.join(work_dir, "pkg"))
         root = find_package_root(pkg_dir)
         if not root:
@@ -436,12 +569,14 @@ function Start-App {{
     try {{
         $exe = Join-Path $TargetDir $ExeName
         if (Test-Path -LiteralPath $exe) {{
-            Start-Process -FilePath $exe -WorkingDirectory $TargetDir | Out-Null
-            Write-Log "started $exe"
+            $proc = Start-Process -FilePath $exe -WorkingDirectory $TargetDir -PassThru
+            Write-Log "started $exe (pid=$($proc.Id))"
+            return $proc
         }}
     }} catch {{
         Write-Log "failed to start app: $($_.Exception.Message)"
     }}
+    return $null
 }}
 
 function Restore-Backup {{
@@ -462,6 +597,15 @@ function Restore-Backup {{
             }}
             Move-Item -LiteralPath $exeBackup -Destination $exePath -Force
             Write-Log 'restored exe from backup'
+        }}
+        $dllBackup = Join-Path $TargetDir 'libmpv-2.dll.old-update'
+        if (Test-Path -LiteralPath $dllBackup) {{
+            $dllPath = Join-Path $TargetDir 'libmpv-2.dll'
+            if (Test-Path -LiteralPath $dllPath) {{
+                Remove-Item -LiteralPath $dllPath -Force -ErrorAction SilentlyContinue
+            }}
+            Move-Item -LiteralPath $dllBackup -Destination $dllPath -Force
+            Write-Log 'restored libmpv-2.dll from backup'
         }}
     }} catch {{
         Write-Log "restore failed: $($_.Exception.Message)"
@@ -506,6 +650,17 @@ try {{
         Move-Item -LiteralPath $exePath -Destination $exeBackup -Force
         Write-Log 'old exe moved to nico_player.exe.old-update'
     }}
+    # libmpv-2.dll も退避しておく（失敗時に旧 exe + 新 dll の混成にしないため。
+    # 軽量更新 zip には dll が入らないので、フル版のときだけ退避する）
+    $dllPath = Join-Path $TargetDir 'libmpv-2.dll'
+    $dllBackup = Join-Path $TargetDir 'libmpv-2.dll.old-update'
+    if ($ReplaceInternal -and (Test-Path -LiteralPath $dllPath)) {{
+        if (Test-Path -LiteralPath $dllBackup) {{
+            Remove-Item -LiteralPath $dllBackup -Force -ErrorAction SilentlyContinue
+        }}
+        Move-Item -LiteralPath $dllPath -Destination $dllBackup -Force
+        Write-Log 'old libmpv-2.dll moved to libmpv-2.dll.old-update'
+    }}
 
     # 3) 新しいファイルを上書きコピー（クッキー・設定・プロファイル・保存先は除外）
     $robocopyArgs = @(
@@ -520,15 +675,37 @@ try {{
     if ($null -eq $rc) {{ throw 'robocopy not found' }}
     if ($rc -ge 8) {{ throw "robocopy failed (exit $rc)" }}
 
-    # 4) 差し替え結果を確認して、古いバックアップを片付ける
-    if (-not (Test-Path -LiteralPath (Join-Path $TargetDir $ExeName))) {{
+    # 4) 差し替え結果を確認する（0 バイトの exe は壊れたものとして扱う）
+    $newExe = Join-Path $TargetDir $ExeName
+    if (-not (Test-Path -LiteralPath $newExe)) {{
         throw "$ExeName not found after copy"
     }}
+    if ((Get-Item -LiteralPath $newExe).Length -le 0) {{
+        throw "$ExeName is empty after copy"
+    }}
+
+    # 5) 新版を起動して、すぐ落ちないことを確かめてからバックアップを片付ける。
+    #    起動直後に終了したら失敗として扱い、catch 側で旧版へ戻す。
+    #    （ユーザーが数秒で閉じた場合も戻ってしまうが、壊れた更新で
+    #      戻れなくなるよりは安全側に倒す）
+    $proc = Start-App
+    if ($null -eq $proc) {{ throw 'failed to start new version' }}
+    $aliveDeadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $aliveDeadline) {{
+        if ($proc.HasExited) {{ throw "new version exited immediately (code $($proc.ExitCode))" }}
+        Start-Sleep -Milliseconds 300
+        $proc.Refresh()
+    }}
+    if ($proc.HasExited) {{ throw "new version exited immediately (code $($proc.ExitCode))" }}
+    Write-Log 'new version is running; removing backups'
     if (Test-Path -LiteralPath $BackupDir) {{
         Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
     }}
     if (Test-Path -LiteralPath $exeBackup) {{
         Remove-Item -LiteralPath $exeBackup -Force -ErrorAction SilentlyContinue
+    }}
+    if (Test-Path -LiteralPath $dllBackup) {{
+        Remove-Item -LiteralPath $dllBackup -Force -ErrorAction SilentlyContinue
     }}
     if ($NewVersion) {{
         try {{
@@ -547,7 +724,6 @@ try {{
         }}
     }}
     Write-Log 'update completed'
-    Start-App
 }} catch {{
     Write-Log "update failed: $($_.Exception.Message)"
     Restore-Backup
@@ -556,7 +732,7 @@ try {{
         $ws = New-Object -ComObject WScript.Shell
         $ws.Popup("アップデートに失敗しました。`n$($_.Exception.Message)`n`nログ: $LogPath", 20, 'nico-player アップデート', 48) | Out-Null
     }} catch {{ }}
-    Start-App
+    $null = Start-App
 }} finally {{
     Start-Sleep -Seconds 1
     if ($WorkDir) {{

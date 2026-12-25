@@ -4,6 +4,7 @@
     python -m unittest discover -s tests -t . -v
 """
 
+import hashlib
 import os
 import sys
 import tempfile
@@ -355,12 +356,14 @@ def make_github_release(marker="1", with_update=True, with_full=True) -> dict:
             "name": nico_updater.FULL_PACKAGE_NAME,
             "browser_download_url": "https://example.com/" + nico_updater.FULL_PACKAGE_NAME,
             "size": 333000000,
+            "digest": "sha256:" + "a" * 64,
         })
     if with_update:
         assets.append({
             "name": nico_updater.UPDATE_PACKAGE_NAME,
             "browser_download_url": "https://example.com/" + nico_updater.UPDATE_PACKAGE_NAME,
             "size": 3500000,
+            "digest": "sha256:" + "b" * 64,
         })
     body = ""
     if marker is not None:
@@ -434,6 +437,8 @@ class ReleaseAssetParseTest(unittest.TestCase):
             rel["update_zip_url"], "https://example.com/" + nico_updater.UPDATE_PACKAGE_NAME
         )
         self.assertEqual(rel["update_zip_size"], 3500000)
+        self.assertEqual(rel["zip_digest"], "sha256:" + "a" * 64)
+        self.assertEqual(rel["update_zip_digest"], "sha256:" + "b" * 64)
         self.assertEqual(rel["runtime_compat"], "1")
         # 軽量 zip をフル版と取り違えていない
         self.assertNotEqual(rel["zip_url"], rel["update_zip_url"])
@@ -458,12 +463,14 @@ class ReleaseAssetParseTest(unittest.TestCase):
         data = make_github_release(with_full=False, marker=None)
         data["assets"] = [
             {"name": "something-else.zip", "browser_download_url": "https://example.com/s.zip", "size": 5},
-            {"name": "nico_player-windows-arm64.zip", "browser_download_url": "https://example.com/a.zip", "size": 9},
+            {"name": "nico_player-windows-arm64.zip", "browser_download_url": "https://example.com/a.zip", "size": 9,
+             "digest": "sha256:" + "c" * 64},
         ]
         with mock.patch("nico_api.requests.get", return_value=FakeResponse(200, data)):
             rel = nico_api.fetch_latest_release()
         self.assertEqual(rel["zip_name"], "nico_player-windows-arm64.zip")
         self.assertEqual(rel["zip_size"], 9)
+        self.assertEqual(rel["zip_digest"], "sha256:" + "c" * 64)
 
 
 class RuntimeCompatFileTest(unittest.TestCase):
@@ -542,6 +549,11 @@ class PrepareUpdateLightweightTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _prepare(self, release, zip_path, local):
+        # サイズ照合があるので、テスト用 zip の実サイズをリリース情報へ入れる
+        release = dict(release)
+        release["zip_size"] = os.path.getsize(zip_path)
+        release["update_zip_size"] = os.path.getsize(zip_path)
+
         def fake_download(url, dest, progress=None, cancel=None, **kw):
             import shutil
 
@@ -652,9 +664,11 @@ class LightweightOverwriteTest(unittest.TestCase):
             shutil.copyfile(zip_path, dest)
             return dest
 
+        release = make_release("1")
+        release["update_zip_size"] = os.path.getsize(zip_path)
         with mock.patch("nico_updater.download_file", side_effect=fake_download):
             info = nico_updater.prepare_update(
-                make_release("1"), work_dir=work, local_runtime_compat="1"
+                release, work_dir=work, local_runtime_compat="1"
             )
         self.assertEqual(info["asset"]["kind"], "update")
 
@@ -759,6 +773,147 @@ class ApplyUpdateTest(unittest.TestCase):
         self.assertIn("$NewRuntimeCompat = '1'", code)
         self.assertIn("$ReplaceInternal  = $false", code)  # _internal 入りでないので軽量
         self.assertEqual(out["script_path"], captured["script"])
+
+
+class UpdaterSafetyTest(unittest.TestCase):
+    """zip 展開のパス検証とダウンロード検証（安全性修正）"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nico_test_")
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_extract_blocks_absolute_and_drive_paths(self):
+        zip_path = os.path.join(self.tmp, "evil.zip")
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("nico_player/nico_player.exe", b"MZ")
+            zf.writestr("C:/evil.dll", b"bad")
+            zf.writestr("C:evil2.dll", b"bad")
+            zf.writestr("//server/share/evil3.dll", b"bad")
+            zf.writestr("/abs/evil4.dll", b"bad")
+            zf.writestr("nico_player/../../escape.txt", b"bad")
+            zf.writestr("nico_player\\..\\..\\escape2.txt", b"bad")
+        out = os.path.join(self.tmp, "out")
+        nico_updater.extract_zip(zip_path, out)
+        # 正規のファイルだけが展開される
+        self.assertTrue(os.path.isfile(os.path.join(out, "nico_player", "nico_player.exe")))
+        for name in ("evil.dll", "evil2.dll", "evil3.dll", "evil4.dll",
+                     "escape.txt", "escape2.txt"):
+            self.assertFalse(os.path.exists(os.path.join(self.tmp, name)), name)
+            self.assertFalse(os.path.exists(os.path.join(out, name)), name)
+        self.assertFalse(os.path.exists(os.path.join(out, "C:")))
+
+    def test_extract_rejects_zip_bomb_ratio(self):
+        zip_path = os.path.join(self.tmp, "bomb.zip")
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            # 圧縮率が上限を超える中身（ゼロ埋め 20MB）
+            zf.writestr("nico_player/big.bin", b"\0" * (20 * 1024 * 1024))
+        with self.assertRaises(nico_updater.UpdateError):
+            nico_updater.extract_zip(zip_path, os.path.join(self.tmp, "bomb"))
+
+    def test_verify_downloaded_zip_size_mismatch(self):
+        zip_path = make_package_zip(os.path.join(self.tmp, "a.zip"), "folder")
+        size = os.path.getsize(zip_path)
+        nico_updater.verify_downloaded_zip(zip_path, size)  # 一致すれば通る
+        nico_updater.verify_downloaded_zip(zip_path, 0)  # サイズ不明なら照合しない
+        with self.assertRaises(nico_updater.UpdateError):
+            nico_updater.verify_downloaded_zip(zip_path, size + 1)
+
+    def test_verify_downloaded_zip_digest(self):
+        zip_path = make_package_zip(os.path.join(self.tmp, "a.zip"), "folder")
+        size = os.path.getsize(zip_path)
+        with open(zip_path, "rb") as f:
+            digest = "sha256:" + hashlib.sha256(f.read()).hexdigest()
+        # 一致すれば通る（大文字 hex でもよい）
+        nico_updater.verify_downloaded_zip(zip_path, size, digest)
+        nico_updater.verify_downloaded_zip(zip_path, size, digest.upper().replace("SHA256:", "sha256:"))
+        # 不一致なら必ず止める
+        with self.assertRaises(nico_updater.UpdateError):
+            nico_updater.verify_downloaded_zip(zip_path, size, "sha256:" + "0" * 64)
+        # digest が無い・形式が想定外なら、サイズ照合＋zip 検証に
+        # フォールバックして通る（古いリリースからの更新を壊さない）
+        for bad in ("", None, "sha256:xyz", "md5:" + "0" * 32, "0" * 64):
+            nico_updater.verify_downloaded_zip(zip_path, size, bad)
+        # フォールバック時もサイズ不一致は止める
+        with self.assertRaises(nico_updater.UpdateError):
+            nico_updater.verify_downloaded_zip(zip_path, size + 1, "")
+
+    def test_verify_downloaded_zip_not_a_zip(self):
+        path = os.path.join(self.tmp, "broken.zip")
+        with open(path, "wb") as f:
+            f.write(b"not a zip at all")
+        with self.assertRaises(nico_updater.UpdateError):
+            nico_updater.verify_downloaded_zip(path, os.path.getsize(path))
+
+    def test_prepare_update_rejects_size_mismatch(self):
+        zip_path = make_package_zip(os.path.join(self.tmp, "pkg.zip"), "folder")
+
+        def fake_download(url, dest, progress=None, cancel=None, **kw):
+            import shutil
+
+            shutil.copyfile(zip_path, dest)
+            return dest
+
+        release = {
+            "zip_url": "https://example.com/x.zip",
+            "zip_name": "x.zip",
+            "zip_size": os.path.getsize(zip_path) + 100,
+        }
+        with mock.patch("nico_updater.download_file", side_effect=fake_download):
+            with self.assertRaises(nico_updater.UpdateError):
+                nico_updater.prepare_update(release)
+
+    def test_prepare_update_rejects_digest_mismatch(self):
+        zip_path = make_package_zip(os.path.join(self.tmp, "pkg.zip"), "folder")
+
+        def fake_download(url, dest, progress=None, cancel=None, **kw):
+            import shutil
+
+            shutil.copyfile(zip_path, dest)
+            return dest
+
+        release = {
+            "zip_url": "https://example.com/x.zip",
+            "zip_name": "x.zip",
+            "zip_size": os.path.getsize(zip_path),
+            "zip_digest": "sha256:" + "0" * 64,
+        }
+        with mock.patch("nico_updater.download_file", side_effect=fake_download):
+            with self.assertRaises(nico_updater.UpdateError):
+                nico_updater.prepare_update(release)
+
+    def test_validate_package_rejects_empty_exe(self):
+        root = os.path.join(self.tmp, "pkg")
+        os.makedirs(root)
+        open(os.path.join(root, "nico_player.exe"), "wb").close()
+        with open(os.path.join(root, "libmpv-2.dll"), "wb") as f:
+            f.write(b"MZ")
+        self.assertEqual(nico_updater.validate_package(root), ["nico_player.exe"])
+        self.assertEqual(nico_updater.validate_package(root, "update"), ["nico_player.exe"])
+
+    def test_script_keeps_backup_until_new_version_runs(self):
+        src = os.path.join(self.tmp, "pkg", "nico_player")
+        os.makedirs(os.path.join(src, "_internal"))
+        with open(os.path.join(src, "nico_player.exe"), "wb") as f:
+            f.write(b"MZ")
+        script = nico_updater.build_update_script(
+            os.path.join(self.tmp, "target"), src, 1,
+            work_dir=os.path.join(self.tmp, "w"),
+            log_path=os.path.join(self.tmp, "log.txt"),
+        )
+        with open(script, "r", encoding="utf-8-sig") as f:
+            code = f.read()
+        # 起動確認（HasExited）より前にバックアップを消していない
+        self.assertIn("HasExited", code)
+        self.assertLess(code.index("HasExited"), code.index("removing backups"))
+        # libmpv-2.dll も退避・復旧の対象
+        self.assertIn("libmpv-2.dll.old-update", code)
+        self.assertIn("restored libmpv-2.dll from backup", code)
+        # 0 バイト exe の確認
+        self.assertIn("is empty after copy", code)
 
 
 if __name__ == "__main__":

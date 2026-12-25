@@ -219,7 +219,8 @@ def fetch_latest_release(timeout: int = 10) -> dict:
     戻り値の例:
         {"tag_name": "v1.0.1", "version": "1.0.1", "name": ..., "body": ...,
          "html_url": ..., "published_at": ..., "zip_name": ...,
-         "zip_url": ..., "zip_size": 12345678}
+         "zip_url": ..., "zip_size": 12345678,
+         "zip_digest": "sha256:<64hex>"}（digest は無いリリースもある）
 
     リリースが無い（404）・通信できない・応答がおかしいときは
     UpdateCheckError を投げる。メッセージはそのまま画面に出せる。
@@ -259,8 +260,8 @@ def fetch_latest_release(timeout: int = 10) -> dict:
         raise UpdateCheckError("GitHub の応答にリリース情報が入っていませんでした。")
 
     tag = str(data.get("tag_name") or "").strip()
-    zip_name, zip_url, zip_size = "", "", 0
-    update_name, update_url, update_size = "", "", 0
+    zip_name, zip_url, zip_size, zip_digest = "", "", 0, ""
+    update_name, update_url, update_size, update_digest = "", "", 0, ""
     other = None  # 想定外の名前の zip しか無いときの予備（Windows 版らしいものを優先）
     for asset in data.get("assets") or []:
         name = str(asset.get("name") or "")
@@ -271,15 +272,20 @@ def fetch_latest_release(timeout: int = 10) -> dict:
             size = int(asset.get("size") or 0)
         except (TypeError, ValueError):
             size = 0
+        # GitHub がアセットごとに公開する SHA-256（"sha256:<64hex>"）。
+        # 古いリリースでは無いことがあるので、無ければ "" のままにする
+        # （形式の検証はアップデーター側で行う）。
+        digest = asset.get("digest")
+        digest = digest.strip() if isinstance(digest, str) else ""
         if name == UPDATE_PACKAGE_NAME:
-            update_name, update_url, update_size = name, url, size
+            update_name, update_url, update_size, update_digest = name, url, size, digest
         elif name == FULL_PACKAGE_NAME:
-            zip_name, zip_url, zip_size = name, url, size
+            zip_name, zip_url, zip_size, zip_digest = name, url, size, digest
         elif other is None or ("windows" in name.lower() and "windows" not in other[0].lower()):
-            other = (name, url, size)
+            other = (name, url, size, digest)
     if not zip_url and other is not None:
         # 名前が変わった古い／新しいリリースでも拾えるようにしておく
-        zip_name, zip_url, zip_size = other
+        zip_name, zip_url, zip_size, zip_digest = other
 
     body = data.get("body") or ""
 
@@ -294,10 +300,12 @@ def fetch_latest_release(timeout: int = 10) -> dict:
         "zip_name": zip_name,
         "zip_url": zip_url,
         "zip_size": zip_size,
+        "zip_digest": zip_digest,
         # 軽量更新用（本体とガイドだけ。無いリリースもある）
         "update_zip_name": update_name,
         "update_zip_url": update_url,
         "update_zip_size": update_size,
+        "update_zip_digest": update_digest,
         # リリース本文の <!-- runtime-compat: 1 -->（無ければ ""）
         "runtime_compat": parse_runtime_compat(body),
     }
