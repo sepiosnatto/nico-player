@@ -416,7 +416,7 @@ class HistoryRowTest(unittest.TestCase):
         panel = self._panel()
         captured = {}
         panel.signals.history_loaded.connect(
-            lambda items, source: captured.update(items=items, source=source))
+            lambda items, source, generation: captured.update(items=items, source=source))
         local = [{"id": "sm3", "title": "ローカル", "owner": "a",
                   "owner_id": "1", "owner_type": "user",
                   "owner_icon_url": ""}]

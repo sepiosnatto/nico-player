@@ -248,6 +248,68 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 64
 
+    def __init__(self, *args, **kwargs):
+        self._handler_threads = set()
+        self._handler_threads_lock = threading.Lock()
+        self._active_handlers = {}
+        self.closing = threading.Event()
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        # close() で待てるよう、開始前にスレッドを登録する
+        thread = threading.Thread(
+            target=self.process_request_thread,
+            args=(request, client_address),
+            daemon=True,
+        )
+        with self._handler_threads_lock:
+            self._handler_threads.add(thread)
+        thread.start()
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._handler_threads_lock:
+                self._handler_threads.discard(threading.current_thread())
+
+    def register_handler(self, handler):
+        with self._handler_threads_lock:
+            self._active_handlers[id(handler)] = handler
+
+    def unregister_handler(self, handler):
+        with self._handler_threads_lock:
+            self._active_handlers.pop(id(handler), None)
+
+    def close_active_handlers(self):
+        with self._handler_threads_lock:
+            handlers = list(self._active_handlers.values())
+        for handler in handlers:
+            handler.close_connection = True
+            try:
+                handler.connection.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                handler.connection.close()
+            except Exception:
+                pass
+
+    def join_handler_threads(self, timeout: float = 3.0):
+        deadline = time.monotonic() + timeout
+        current = threading.current_thread()
+        while True:
+            with self._handler_threads_lock:
+                threads = [t for t in self._handler_threads
+                           if t is not current and t.is_alive()]
+            if not threads:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            for thread in threads:
+                thread.join(timeout=min(0.1, remaining))
+
     def handle_error(self, request, client_address):
         # クライアント（mpv 等）が接続を強制終了したときの traceback は
         # 動作に影響しないので、コンソールを汚さないよう握りつぶす
@@ -273,6 +335,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):  # noqa: N802 - 基底クラスの名前
         self._handle(head=True)
+
+    def handle(self):
+        register = getattr(self.server, "register_handler", None)
+        if callable(register):
+            register(self)
+        try:
+            super().handle()
+        finally:
+            unregister = getattr(self.server, "unregister_handler", None)
+            if callable(unregister):
+                unregister(self)
 
     # --- ルーティング ---------------------------------------------------
     def _handle(self, head: bool):
@@ -347,12 +420,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
-    def write_body(self, data: bytes):
+    def write_body(self, data: bytes) -> bool:
+        """本文を書く。切断・終了中なら False（呼び出し側は配信を打ち切る）"""
+        closing = getattr(self.server, "closing", None)
+        if closing is not None and closing.is_set():
+            return False
         try:
             self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            # mpv のシークで切られただけ。静かに捨てる。
-            pass
+            self.wfile.flush()
+            return True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
+                OSError):
+            # mpv のシークで切られた。呼び出し側へ知らせて止めてもらう
+            self.close_connection = True
+            return False
 
 
 # ---------------------------------------------------------------------------
@@ -1763,14 +1844,17 @@ class HlsProxy:
                 handler.send_header("Connection", "close")
                 handler.close_connection = True
             handler.end_headers()
-            handler.write_body(first)
+            if not handler.write_body(first):
+                return
             if dump_buf is not None:
                 dump_buf += first
             while True:
                 chunk = response.read(CHUNK_SIZE)
                 if not chunk:
                     break
-                handler.write_body(chunk)
+                if not handler.write_body(chunk):
+                    # 切断されたら上流のダウンロードも止める
+                    return
                 if dump_buf is not None:
                     dump_buf += chunk
             if dump_buf is not None:
@@ -1967,8 +2051,13 @@ class HlsProxy:
                 handler.send_header("Cache-Control", "no-store")
                 handler.end_headers()
                 if not head:
-                    for chunk in reader.read(start, end):
-                        handler.write_body(chunk)
+                    chunks = reader.read(start, end)
+                    try:
+                        for chunk in chunks:
+                            if not handler.write_body(chunk):
+                                break
+                    finally:
+                        chunks.close()
                 return
             handler.send_response(200)
             handler.send_header("Content-Type", content_type)
@@ -1983,8 +2072,14 @@ class HlsProxy:
             handler.send_header("Connection", "close")
             handler.close_connection = True
             handler.end_headers()
-            for chunk in reader.read(0, None):
-                handler.write_body(chunk)
+            chunks = reader.read(0, None)
+            try:
+                for chunk in chunks:
+                    if not handler.write_body(chunk):
+                        # 切断されたらセグメント取得・復号も打ち切る
+                        break
+            finally:
+                chunks.close()
         except HlsProxyError as e:
             self._log(f"[hls-proxy:err] {e} stream track={track}")
             handler._send_text(502, "hls-proxy: upstream error")
@@ -2218,20 +2313,39 @@ class HlsProxy:
 
     # --- 終了 -----------------------------------------------------------
     def close(self):
-        """サーバーを止める（何度呼んでも安全）"""
+        """サーバーを止める（何度呼んでも安全）
+
+        配信中ハンドラへ終了を伝え、接続を閉じて書き込みを止め、
+        ハンドラスレッドの終了を待つ。自スレッドからは待たない。
+        """
         server = getattr(self, "_server", None)
         self._server = None
         if server is not None:
-            try:
-                server.shutdown()
-            except Exception:
-                pass
+            closing = getattr(server, "closing", None)
+            if closing is not None:
+                closing.set()
+            close_handlers = getattr(server, "close_active_handlers", None)
+            if callable(close_handlers):
+                close_handlers()
+            # shutdown() は serve_forever のスレッド以外から呼ぶ必要がある。
+            # ハンドラスレッドから呼ばれた場合は別スレッドで止める
+            if threading.current_thread() is getattr(self, "_thread", None):
+                threading.Thread(target=server.shutdown, daemon=True).start()
+            else:
+                try:
+                    server.shutdown()
+                except Exception:
+                    pass
             try:
                 server.server_close()
             except Exception:
                 pass
+            join_handlers = getattr(server, "join_handler_threads", None)
+            if callable(join_handlers):
+                join_handlers(timeout=3.0)
         thread = getattr(self, "_thread", None)
-        if thread is not None and thread.is_alive():
+        if thread is not None and thread.is_alive() \
+                and thread is not threading.current_thread():
             try:
                 thread.join(timeout=3.0)
             except Exception:

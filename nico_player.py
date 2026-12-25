@@ -616,7 +616,10 @@ def _is_natural_end(event, pos, duration) -> bool:
 
 
 class MainSignals(QObject):
-    video_loaded = Signal(dict, str, str, list)
+    # (読込世代トークン, 詳細, URL, ASSパス, コメント)
+    video_loaded = Signal(int, dict, str, str, list)
+    # (読込世代トークン, エラー内容) 旧読込の失敗でダイアログを出さないため
+    video_load_failed = Signal(int, str)
     login_checked = Signal(str)
     error = Signal(str)
     download_done = Signal(str)
@@ -1167,6 +1170,7 @@ class NicoPlayerWindow(QMainWindow):
 
         self.signals = MainSignals()
         self.signals.video_loaded.connect(self.on_video_loaded)
+        self.signals.video_load_failed.connect(self.on_video_load_failed)
         self.signals.login_checked.connect(self.on_login_checked)
         self.signals.error.connect(self.on_error)
         self.signals.download_done.connect(self.on_download_done)
@@ -1203,6 +1207,13 @@ class NicoPlayerWindow(QMainWindow):
         #   _resolved_stream_at   : 解決した時刻（HLS URL の有効期限判定）
         #   _pending_stream_start : 解決後に開始する秒数（自動復帰用）
         self._stream_resolve_token = 0
+        # 動画詳細取得の世代管理。load_video ごとに増やし、古い結果・失敗を捨てる
+        self._load_token = 0
+        self._loading_video = False
+        # 読込失敗時に戻すための、読込開始前の再生状態スナップショット
+        self._load_prev_state = None
+        # 自動復帰シークワーカーの世代（動画が変わったら待機を打ち切る）
+        self._resume_seek_token = 0
         self._resolved_stream = None
         self._resolved_stream_at = 0.0
         self._pending_stream_start = 0.0
@@ -1721,7 +1732,8 @@ class NicoPlayerWindow(QMainWindow):
             # このコールバックは libmpv のスレッドから来る。
             # QTimer.singleShot をここで張ってもイベントループが無く発火しないので、
             # メインスレッド側のスロットへシグナルで渡す。
-            if val and self.current_url and not self._playing_local:
+            if val and self.current_url and not self._playing_local \
+                    and not getattr(self, "_loading_video", False):
                 pos = self.current_pos or 0.0
                 if (self.duration_sec > 15
                         and 3.0 < pos < self.duration_sec - 5.0
@@ -1748,7 +1760,7 @@ class NicoPlayerWindow(QMainWindow):
             # 自然な再生終了（最後まで再生し切った）のときだけ、連続再生の
             # 次送りをメインスレッドへ頼む。ここは libmpv のスレッドなので、
             # 進めるかどうかの判断と再生はメインスレッド側のスロットで行う
-            if natural:
+            if natural and not getattr(self, "_loading_video", False):
                 self.signals.queue_next_requested.emit()
 
         @self.player.event_callback("file-loaded")
@@ -2652,8 +2664,40 @@ class NicoPlayerWindow(QMainWindow):
             self._play_queue = []
             self._play_queue_index = -1
         self._queue_hop = False
+        # 世代を進める。詳細取得・ASS生成・失敗通知はこのトークンで
+        # 古い読込の結果かどうかを判定する（A→B→A でも古い A を拾わない）
+        self._load_token += 1
+        token = self._load_token
+        self._resume_seek_token += 1
+        if not self._loading_video:
+            # 読込失敗時に「URLだけ新動画・再生は旧動画」という不整合を
+            # 残さないよう、読込開始前の状態を控えておく。連続で切り替えた
+            # 場合は、最初に再生していた動画の状態を保持し続ける
+            self._load_prev_state = {
+                "current_url": self.current_url,
+                "url_input": self.url_input.text(),
+                "current_pos": self.current_pos,
+                "duration_sec": self.duration_sec,
+                "_full_duration_sec": self._full_duration_sec,
+                "_concat_urls": getattr(self, "_concat_urls", None),
+                "current_detail": getattr(self, "current_detail", None),
+                "current_comments": self.current_comments,
+                "_play_ass_path": self._play_ass_path,
+                "_resolved_stream": self._resolved_stream,
+                "_resolved_stream_at": self._resolved_stream_at,
+                "_playing_local": self._playing_local,
+            }
+        self._loading_video = True
         self.url_input.setText(url)
         self.current_url = url
+        # 旧動画の位置・尺・連結URL・詳細を新動画のものとして使わない。
+        # 読込中はウォッチドッグ／EOF次送りも _loading_video で抑止する
+        self.current_pos = None
+        self.duration_sec = 0.0
+        self._full_duration_sec = 0.0
+        self._concat_urls = None
+        self.current_detail = None
+        self.current_comments = []
         # 前の動画で低 fps 用に付けた vf=fps=N を外す
         self._reset_low_fps_boost()
         # 準備中の「一括読込再生」があれば、その結果はもう古いので捨てる
@@ -2691,9 +2735,15 @@ class NicoPlayerWindow(QMainWindow):
         except Exception:
             pass
 
+        # ASS は世代ごとのファイルへ書く。遅れた旧ワーカーが新動画用の
+        # ASS を上書きすることがない
+        ass_path = os.path.join(BASE_DIR, f"_danmaku_temp_{token}.ass")
+
         def worker():
             try:
                 detail, comments = nico_api.fetch_video_detail_and_comments(url)
+                if token != self._load_token:
+                    return
                 # 弾幕（ASS）は NG を通したコメントだけで作る。
                 # コメント一覧・NG の再適用で使えるよう、全件も一緒に返す
                 settings = nico_ng.ng_settings_from_config(self.config)
@@ -2701,12 +2751,57 @@ class NicoPlayerWindow(QMainWindow):
                     comments, level=settings["level"],
                     ng_words=settings["words"],
                     ng_user_ids=settings["user_ids"])
-                nico_api.build_ass_file(visible, self.ass_path, font_scale=self.danmaku_scale)
-                self.signals.video_loaded.emit(detail, url, self.ass_path, comments)
+                nico_api.build_ass_file(visible, ass_path, font_scale=self.danmaku_scale)
+                self.signals.video_loaded.emit(token, detail, url, ass_path, comments)
             except Exception as e:
-                self.signals.error.emit(str(e))
+                self.signals.video_load_failed.emit(token, str(e))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _load_token_ok(self, token) -> bool:
+        return token == getattr(self, "_load_token", 0)
+
+    def _cleanup_old_danmaku_ass(self, keep_path: str = ""):
+        """世代別 ASS のうち、今使っていないものを掃除する"""
+        keep = os.path.abspath(keep_path) if keep_path else ""
+        current = getattr(self, "_load_token", 0)
+        for path in glob.glob(os.path.join(BASE_DIR, "_danmaku_temp_*.ass")):
+            if keep and os.path.abspath(path) == keep:
+                continue
+            # 現行世代（読込中）の ASS は、まだ反映前でも消さない
+            stem = os.path.splitext(os.path.basename(path))[0]
+            suffix = stem.rsplit("_", 1)[-1]
+            if suffix.isdigit() and int(suffix) >= current:
+                continue
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def on_video_load_failed(self, token: int, msg: str):
+        if not self._load_token_ok(token):
+            _log(f"[stream] 古い読込失敗を破棄 (token={token})")
+            return
+        self._loading_video = False
+        # 読込開始前の再生状態へ戻す（旧動画が再生中ならそのまま続く）
+        prev = self._load_prev_state or {}
+        self._load_prev_state = None
+        if prev:
+            self.current_url = prev.get("current_url", "")
+            self.url_input.setText(prev.get("url_input", self.current_url))
+            self.current_pos = prev.get("current_pos")
+            self.duration_sec = prev.get("duration_sec", 0.0)
+            self._full_duration_sec = prev.get("_full_duration_sec", 0.0)
+            self._concat_urls = prev.get("_concat_urls")
+            self.current_detail = prev.get("current_detail")
+            self.current_comments = prev.get("current_comments") or []
+            self._play_ass_path = prev.get("_play_ass_path", self.ass_path)
+            self._resolved_stream = prev.get("_resolved_stream")
+            self._resolved_stream_at = prev.get("_resolved_stream_at", 0.0)
+            self._playing_local = bool(prev.get("_playing_local", False))
+            self._last_tick_pos = None
+            self._last_progress_time = time.monotonic()
+        self.on_error(msg)
 
     def _on_mpv_log(self, level, component, message):
         text = (message or "").strip()
@@ -3307,7 +3402,7 @@ class NicoPlayerWindow(QMainWindow):
         QTimer.singleShot(200, lambda s=sec: self._resume_at(s))
 
     def _resume_at(self, sec: float):
-        if not self.current_url:
+        if not self.current_url or getattr(self, "_loading_video", False):
             return
         if self._playing_local:
             # ローカル一時キャッシュ再生中はストリーミングへ戻さない
@@ -3584,12 +3679,40 @@ class NicoPlayerWindow(QMainWindow):
         if start <= 0:
             self._select_embedded_sub()
 
+    def _playback_generation(self):
+        """再生世代の組（読込世代, ストリーム解決世代, 復帰世代, URL）"""
+        return (getattr(self, "_load_token", 0),
+                getattr(self, "_stream_resolve_token", 0),
+                getattr(self, "_resume_seek_token", 0),
+                getattr(self, "current_url", ""))
+
+    def _wait_until_playing_current(self, generation, timeout: float = 20.0) -> bool:
+        """再生開始を待つ。待機中に動画／世代が変わったら False で打ち切る"""
+        deadline = time.monotonic() + timeout
+        while True:
+            if generation != self._playback_generation():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                self.player.wait_until_playing(timeout=min(0.5, remaining))
+                return generation == self._playback_generation()
+            except Exception:
+                # wait_until_playing はタイムアウトでも例外になる実装がある。
+                # 世代が変わっていなければ、期限まで短く刻んで待ち直す
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.05)
+
     def _select_embedded_sub(self):
         """読み込んだ ASS 弾幕の字幕トラックを選ぶ（待機は別スレッド）"""
+        generation = self._playback_generation()
+
         def select_sub():
             try:
-                self.player.wait_until_playing(timeout=20)
-                self.player.sid = 1
+                if self._wait_until_playing_current(generation):
+                    self.player.sid = 1
             except Exception:
                 pass
 
@@ -3597,9 +3720,13 @@ class NicoPlayerWindow(QMainWindow):
 
     def _start_resume_seek_worker(self, sec: float):
         """自動復帰時: 再生開始（または目的の秒数へのシーク）後に監視を再開する"""
+        self._resume_seek_token += 1
+        generation = self._playback_generation()
+
         def seek_worker():
             try:
-                self.player.wait_until_playing(timeout=20)
+                if not self._wait_until_playing_current(generation):
+                    return
                 self.player.sid = 1
                 # start 指定が効いていれば time_pos はほぼ sec になっている。
                 # 効いていない / 大きくずれている場合だけ保険でシークする
@@ -3612,20 +3739,24 @@ class NicoPlayerWindow(QMainWindow):
                     cur_f = float(cur) if cur is not None else None
                 except (TypeError, ValueError):
                     cur_f = None
+                if generation != self._playback_generation():
+                    return
                 if cur_f is None or abs(cur_f - sec) > 5.0:
                     print(f"[resume-seek-fallback] pos={cur_f} target={sec:.1f}s", flush=True)
                     self.player.seek(sec, reference="absolute")
             except Exception:
                 pass
             finally:
-                # start を戻さないと次の通常再生もその秒数から始まってしまう
-                try:
-                    self.player["start"] = "none"
-                except Exception:
-                    pass
-                # シーク完了（または失敗）で監視を再開する
-                self._is_resuming = False
-                self._last_progress_time = time.monotonic()
+                # 世代が変わっていたら、新動画側の状態には触らない
+                if generation == self._playback_generation():
+                    # start を戻さないと次の通常再生もその秒数から始まってしまう
+                    try:
+                        self.player["start"] = "none"
+                    except Exception:
+                        pass
+                    # シーク完了（または失敗）で監視を再開する
+                    self._is_resuming = False
+                    self._last_progress_time = time.monotonic()
 
         threading.Thread(target=seek_worker, daemon=True).start()
 
@@ -3639,11 +3770,17 @@ class NicoPlayerWindow(QMainWindow):
         self._overlay_title = str(title or "").strip()
         self._apply_window_title()
 
-    def on_video_loaded(self, detail: dict, url: str, ass_path: str, comments: list):
-        if url and self.current_url and url != self.current_url:
+    def on_video_loaded(self, token: int, detail: dict, url: str, ass_path: str, comments: list):
+        if not self._load_token_ok(token):
             # 読み込み中に別の動画へ切り替わっていたら、この結果は捨てる
-            _log(f"[stream] 別の動画に切り替わったため古い読込結果を破棄: {url}")
+            # （同じ動画への再読込でも、古い世代の結果は受け付けない）
+            _log(f"[stream] 古い読込結果を破棄 (token={token}): {url}")
+            self._cleanup_old_danmaku_ass(self._play_ass_path)
             return
+        self._loading_video = False
+        self._load_prev_state = None
+        self.ass_path = ass_path
+        self._cleanup_old_danmaku_ass(ass_path)
         self.play_btn.setEnabled(True)
         self._set_play_button_state(False)
         self._set_playback_title(detail.get("title", ""))
@@ -4004,6 +4141,9 @@ class NicoPlayerWindow(QMainWindow):
             return
         # ローカル再生に切り替わるので、進行中のストリーム解決は捨てる
         self._stream_resolve_token += 1
+        self._load_token += 1
+        self._loading_video = False
+        self._load_prev_state = None
         self._resolved_stream = None
         self._resolved_stream_at = 0.0
         self._pending_stream_start = 0.0
@@ -4073,18 +4213,22 @@ class NicoPlayerWindow(QMainWindow):
         if old_ass and old_ass != self._play_ass_path:
             self._schedule_delete(old_ass, 2.0)
 
+        generation = self._playback_generation()
+
         def after_open():
             try:
-                self.player.wait_until_playing(timeout=20)
-                self.player.sid = 1
+                if self._wait_until_playing_current(generation):
+                    self.player.sid = 1
             except Exception:
                 pass
             finally:
                 # start が残ると次の再生も途中から始まってしまうので戻す
-                try:
-                    self.player["start"] = "none"
-                except Exception:
-                    pass
+                # （世代が変わっていたら新動画側には触らない）
+                if generation == self._playback_generation():
+                    try:
+                        self.player["start"] = "none"
+                    except Exception:
+                        pass
 
         threading.Thread(target=after_open, daemon=True).start()
 
@@ -4128,7 +4272,7 @@ class NicoPlayerWindow(QMainWindow):
             paused = bool(self.player.pause)
         except Exception:
             pass
-        if paused or self._is_resuming:
+        if paused or self._is_resuming or self._loading_video:
             # 一時停止中・自動復帰のシーク中は誤発動させない
             self._last_progress_time = now
         elif self._last_tick_pos is None or abs(pos - self._last_tick_pos) > 0.05:
@@ -4152,7 +4296,7 @@ class NicoPlayerWindow(QMainWindow):
         # mpv の avsync（音声と映像の同期ずれ秒）が 2.5 秒以上の状態が 2 秒続いたら、
         # 映像だけ止まって音だけ進んでいるとみなして自動復帰させる。
         avsync = None
-        if paused or self._is_resuming or self.is_seeking:
+        if paused or self._is_resuming or self.is_seeking or self._loading_video:
             # 一時停止・復帰シーク・スライダー操作中は判定しない（誤検知防止）
             self._desync_since = None
         elif pos > 1.0 and not self._playing_local:
@@ -4183,7 +4327,7 @@ class NicoPlayerWindow(QMainWindow):
         # 片側は十分あるのに他方だけ尽きていたら自動復帰させる。
         video_dur = None
         audio_dur = None
-        if paused or self._is_resuming or self.is_seeking or self._playing_local:
+        if paused or self._is_resuming or self.is_seeking or self._playing_local or self._loading_video:
             self._video_dry_since = None
             self._audio_dry_since = None
         elif pos > 1.0:
@@ -4261,7 +4405,7 @@ class NicoPlayerWindow(QMainWindow):
         # 映像側だけ eof=1 になり、a_cache が読めない（--）ため上の枯渇判定
         # （audio_dur is not None が条件）も発火せず止まっていた。音声キャッシュ
         # が読めなくても、映像が尽きた／終端前に eof・idle が続いたら復帰する。
-        if paused or self._is_resuming or self.is_seeking or self._playing_local:
+        if paused or self._is_resuming or self.is_seeking or self._playing_local or self._loading_video:
             self._video_eof_since = None
         elif pos > 1.0:
             eof_reached = bool(self._mpv_raw("eof-reached", False))
@@ -4556,6 +4700,8 @@ class NicoPlayerWindow(QMainWindow):
 
     def _on_queue_next_requested(self):
         """動画が最後まで再生されたとき（メインスレッド）: 連続再生なら次へ"""
+        if getattr(self, "_loading_video", False):
+            return
         if not self.contplay_btn.isChecked():
             self._contplay_log("[contplay] 連続再生がオフのため、次へは進みません")
             return
@@ -4825,19 +4971,22 @@ class NicoPlayerWindow(QMainWindow):
             return False
         self._select_embedded_sub()
         threading.Thread(target=self._concat_seek_cleanup,
-                         args=(sec,), daemon=True).start()
+                         args=(sec, self._playback_generation()),
+                         daemon=True).start()
         return True
 
-    def _concat_seek_cleanup(self, sec: float):
+    def _concat_seek_cleanup(self, sec: float, generation=None):
         """連結シークの後始末: start 指定を戻し、ずれた場合だけ保険で寄せる"""
-        try:
-            self.player.wait_until_playing(timeout=20)
-        except Exception:
-            pass
+        if generation is None:
+            generation = self._playback_generation()
+        if not self._wait_until_playing_current(generation):
+            return
         try:
             self.player["start"] = "none"
         except Exception:
             pass
+        if generation != self._playback_generation():
+            return
         try:
             cur = self.player.time_pos
             if cur is not None and abs(float(cur) - sec) > 5.0:

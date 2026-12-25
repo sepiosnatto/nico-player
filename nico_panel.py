@@ -418,20 +418,23 @@ class SeriesRowWidget(QWidget):
 
 
 class PanelSignals(QObject):
-    home_loaded = Signal(list)
-    # (履歴の項目, 取得元)
+    # 各 *_loaded の末尾は読込世代。古い結果が新しい画面を上書きしないため
+    home_loaded = Signal(list, int)
+    # (履歴の項目, 取得元, 世代)
     # 取得元は "account"（ニコ動のアカウント履歴）か "local"（このアプリで観た履歴）
-    history_loaded = Signal(list, str)
-    search_loaded = Signal(int, list, str, bool)
+    history_loaded = Signal(list, str, int)
+    search_loaded = Signal(int, list, str, bool, int)
     # マイページ: 自分のマイリスト一覧 / マイリストの中身（名前, 全件の動画）
-    my_mylists_loaded = Signal(list)
-    my_mylist_contents_loaded = Signal(str, list)
-    # マイページ: フォロー中ユーザー（1ページ分, 次ページ有無, 総件数）
-    my_followings_loaded = Signal(list, bool, int)
-    # 投稿者ビュー: 投稿者の動画（総件数, 動画）/ シリーズ一覧 / シリーズの中身
-    owner_videos_loaded = Signal(int, list)
-    owner_series_loaded = Signal(int, list)
-    series_videos_loaded = Signal(str, int, list)
+    my_mylists_loaded = Signal(list, int)
+    my_mylist_contents_loaded = Signal(str, list, int)
+    # マイページ: フォロー中ユーザー（1ページ分, 次ページ有無, 総件数, 世代）
+    my_followings_loaded = Signal(list, bool, int, int)
+    # 投稿者ビュー: 投稿者の動画（総件数, 動画, 世代）/ シリーズ一覧 / シリーズの中身
+    owner_videos_loaded = Signal(int, list, int)
+    owner_series_loaded = Signal(int, list, int)
+    series_videos_loaded = Signal(str, int, list, int)
+    # 読込失敗（ローダー名, 世代, メッセージ）。旧読込の失敗は捨てる
+    load_error = Signal(str, int, str)
     # マイリスト追加などの結果（画面に出す短い文言）
     mylist_notice = Signal(str)
     thumb_ready = Signal(object, str, bytes)
@@ -813,8 +816,12 @@ class SidePanelWidget(QWidget):
         self.signals.thumb_ready.connect(self._on_thumb_ready)
         self.signals.owner_icon_ready.connect(self._on_owner_icon_ready)
         self.signals.error.connect(self._on_error)
+        self.signals.load_error.connect(self._on_load_error)
 
         self.is_detached = False
+        # ローダーごとの読込世代。新しい読込を始めるたびに増やし、
+        # 古いワーカーの結果・失敗を画面へ反映しない
+        self._load_generations = {}
         self.home_kind = "recommend"
         self.history_loaded_once = False
         self.search_mode = "keyword"
@@ -1150,7 +1157,26 @@ class SidePanelWidget(QWidget):
         lay.addWidget(self.home_list, 1)
         self.tabs.addTab(w, "🏠 ホーム")
 
+    def _next_generation(self, key: str) -> int:
+        gen = self._load_generations.get(key, 0) + 1
+        self._load_generations[key] = gen
+        return gen
+
+    def _generation_ok(self, key: str, generation) -> bool:
+        # generation=None は直接呼び出し（テスト等）として通す
+        return generation is None or generation == self._load_generations.get(key, 0)
+
+    def _invalidate_generations(self, *keys: str):
+        for key in keys:
+            self._next_generation(key)
+
+    def _on_load_error(self, key: str, generation: int, msg: str):
+        if not self._generation_ok(key, generation):
+            return
+        self._on_error(msg)
+
     def load_home(self, kind: str):
+        gen = self._next_generation("home")
         self.home_kind = kind
         self.home_status.setText("読み込み中...")
         self.home_list.clear()
@@ -1158,13 +1184,15 @@ class SidePanelWidget(QWidget):
         def worker():
             try:
                 items = nico_api.fetch_home_videos(kind)
-                self.signals.home_loaded.emit(items)
+                self.signals.home_loaded.emit(items, gen)
             except Exception as e:
-                self.signals.error.emit(f"ホーム取得エラー（フォロー新着はログインが必要です）: {e}")
+                self.signals.load_error.emit("home", gen, f"ホーム取得エラー（フォロー新着はログインが必要です）: {e}")
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_home_loaded(self, items: list):
+    def _on_home_loaded(self, items: list, generation=None):
+        if not self._generation_ok("home", generation):
+            return
         self.home_list.clear()
         self.home_status.setText(f"{len(items)}件表示中（クリックで再生）")
         for v in items:
@@ -1729,6 +1757,8 @@ class SidePanelWidget(QWidget):
         self.pane_stack.addWidget(page)
 
     def open_owner_view(self, owner_id: str, owner_name: str = ""):
+        # 前任者のシリーズ／シリーズ中身の遅れた結果を捨てる
+        self._invalidate_generations("owner_series", "series_videos")
         self.view_owner_id = str(owner_id)
         self.view_owner_name = owner_name or ""
         self.owner_name_lbl.setText(owner_name or f"ユーザー {owner_id}")
@@ -1759,6 +1789,7 @@ class SidePanelWidget(QWidget):
             self.owner_videos_page = max(1, int(page))
         except (TypeError, ValueError):
             self.owner_videos_page = 1
+        gen = self._next_generation("owner_videos")
         self.owner_videos_status.setText("読み込み中...")
         self.owner_videos_list.clear()
         uid, pg = self.view_owner_id, self.owner_videos_page
@@ -1766,13 +1797,15 @@ class SidePanelWidget(QWidget):
         def worker():
             try:
                 total, items = nico_api.fetch_user_videos(uid, pg)
-                self.signals.owner_videos_loaded.emit(total, items)
+                self.signals.owner_videos_loaded.emit(total, items, gen)
             except Exception as e:
-                self.signals.error.emit(f"投稿動画の取得エラー: {e}")
+                self.signals.load_error.emit("owner_videos", gen, f"投稿動画の取得エラー: {e}")
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_owner_videos_loaded(self, total: int, items: list):
+    def _on_owner_videos_loaded(self, total: int, items: list, generation=None):
+        if not self._generation_ok("owner_videos", generation):
+            return
         self.owner_videos_total = int(total or 0)
         has_next = self.owner_videos_page * 50 < self.owner_videos_total
         self.owner_videos_page_lbl.setText(f"{self.owner_videos_page}ページ")
@@ -1807,6 +1840,7 @@ class SidePanelWidget(QWidget):
     def load_owner_series(self):
         if not self.view_owner_id:
             return
+        gen = self._next_generation("owner_series")
         self.owner_series_loaded_once = True
         self.owner_series_status.setText("読み込み中...")
         self.owner_series_list.clear()
@@ -1815,13 +1849,15 @@ class SidePanelWidget(QWidget):
         def worker():
             try:
                 total, items = nico_api.fetch_user_series(uid, 1)
-                self.signals.owner_series_loaded.emit(total, items)
+                self.signals.owner_series_loaded.emit(total, items, gen)
             except Exception as e:
-                self.signals.error.emit(f"シリーズの取得エラー: {e}")
+                self.signals.load_error.emit("owner_series", gen, f"シリーズの取得エラー: {e}")
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_owner_series_loaded(self, total: int, items: list):
+    def _on_owner_series_loaded(self, total: int, items: list, generation=None):
+        if not self._generation_ok("owner_series", generation):
+            return
         valid = [s for s in items if isinstance(s, dict) and s.get("id")]
         note = f"全{total}件"
         if total > len(valid):
@@ -1852,6 +1888,7 @@ class SidePanelWidget(QWidget):
             self.series_page = max(1, int(page))
         except (TypeError, ValueError):
             self.series_page = 1
+        gen = self._next_generation("series_videos")
         self.series_videos_status.setText("読み込み中...")
         self.series_videos_list.clear()
         sid, pg = self.current_series_id, self.series_page
@@ -1859,13 +1896,15 @@ class SidePanelWidget(QWidget):
         def worker():
             try:
                 title, total, items = nico_api.fetch_series_videos(sid, pg)
-                self.signals.series_videos_loaded.emit(title, total, items)
+                self.signals.series_videos_loaded.emit(title, total, items, gen)
             except Exception as e:
-                self.signals.error.emit(f"シリーズ取得エラー: {e}")
+                self.signals.load_error.emit("series_videos", gen, f"シリーズ取得エラー: {e}")
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_series_videos_loaded(self, title: str, total: int, items: list):
+    def _on_series_videos_loaded(self, title: str, total: int, items: list, generation=None):
+        if not self._generation_ok("series_videos", generation):
+            return
         if title:
             self.current_series_title = title
             self.series_detail_title_lbl.setText(title)
@@ -1929,6 +1968,7 @@ class SidePanelWidget(QWidget):
         self.tabs.addTab(w, "🕒 履歴")
 
     def load_history(self):
+        gen = self._next_generation("history")
         self.history_loaded_once = True
         self.history_status.setText("視聴履歴を読み込み中...")
         self.history_list.clear()
@@ -1936,17 +1976,19 @@ class SidePanelWidget(QWidget):
         def worker():
             try:
                 items = nico_api.fetch_watch_history(page=1, page_size=50)
-                self.signals.history_loaded.emit(items, "account")
+                self.signals.history_loaded.emit(items, "account", gen)
             except Exception as e:
                 # ログインしていない / API が落ちているときは、このアプリで
                 # 観たローカル履歴（投稿者アイコン付き）を出して空にしない
                 items = nico_api.load_history_entries(limit=50)
                 print(f"[history] アカウント履歴を取得できないためローカル履歴を使用: {e}")
-                self.signals.history_loaded.emit(items, "local")
+                self.signals.history_loaded.emit(items, "local", gen)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_history_loaded(self, items: list, source: str = "account"):
+    def _on_history_loaded(self, items: list, source: str = "account", generation=None):
+        if not self._generation_ok("history", generation):
+            return
         self.history_list.clear()
         if source == "local":
             if items:
@@ -2053,6 +2095,7 @@ class SidePanelWidget(QWidget):
         self._execute_search()
 
     def _execute_search(self):
+        gen = self._next_generation("search")
         self.search_status.setText("検索中...")
         self.search_list.clear()
         mode = self.search_mode
@@ -2074,13 +2117,15 @@ class SidePanelWidget(QWidget):
                     total, items = nico_api.search_videos(query, is_tag=(mode == "tag"), sort_key=sort_key, page=page)
                     has_next = (page * 100 < total) if total else (len(items) >= 100)
                     label = f"「{query}」 全{total:,}件（{page}ページ目）"
-                self.signals.search_loaded.emit(total, items, label, bool(has_next))
+                self.signals.search_loaded.emit(total, items, label, bool(has_next), gen)
             except Exception as e:
-                self.signals.error.emit(f"検索エラー: {e}")
+                self.signals.load_error.emit("search", gen, f"検索エラー: {e}")
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_search_loaded(self, total: int, items: list, label: str, has_next: bool = True):
+    def _on_search_loaded(self, total: int, items: list, label: str, has_next: bool = True, generation=None):
+        if not self._generation_ok("search", generation):
+            return
         self.search_total = total
         self.search_status.setText(label)
         self.page_lbl.setText(f"{self.search_page}ページ")
@@ -2225,6 +2270,7 @@ class SidePanelWidget(QWidget):
             self.followings_page = max(1, int(page))
         except (TypeError, ValueError):
             self.followings_page = 1
+        gen = self._next_generation("followings")
         self.followings_loaded_once = True
         self.followings_status.setText("読み込み中...")
         self.followings_list.clear()
@@ -2233,14 +2279,16 @@ class SidePanelWidget(QWidget):
         def worker():
             try:
                 items, has_next, total = nico_api.fetch_my_followings(pg)
-                self.signals.my_followings_loaded.emit(items, has_next, total)
+                self.signals.my_followings_loaded.emit(items, has_next, total, gen)
             except Exception as e:
                 msg = getattr(e, "message", "") or f"フォロー中リスト取得エラー: {e}"
-                self.signals.error.emit(msg)
+                self.signals.load_error.emit("followings", gen, msg)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_my_followings_loaded(self, items: list, has_next: bool, total: int):
+    def _on_my_followings_loaded(self, items: list, has_next: bool, total: int, generation=None):
+        if not self._generation_ok("followings", generation):
+            return
         self.followings_has_next = bool(has_next)
         self.followings_page_lbl.setText(f"{self.followings_page}ページ")
         self.followings_prev_btn.setEnabled(self.followings_page > 1)
@@ -2267,20 +2315,23 @@ class SidePanelWidget(QWidget):
         self.load_followings(page)
 
     def load_my_mylists(self):
+        gen = self._next_generation("my_mylists")
         self.mypage_loaded_once = True
         self.mypage_status.setText("マイリストを読み込み中...")
 
         def worker():
             try:
                 mylists = nico_api.fetch_my_mylists()
-                self.signals.my_mylists_loaded.emit(mylists)
+                self.signals.my_mylists_loaded.emit(mylists, gen)
             except Exception as e:
                 msg = getattr(e, "message", "") or f"マイリスト取得エラー: {e}"
-                self.signals.error.emit(msg)
+                self.signals.load_error.emit("my_mylists", gen, msg)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_my_mylists_loaded(self, mylists: list):
+    def _on_my_mylists_loaded(self, mylists: list, generation=None):
+        if not self._generation_ok("my_mylists", generation):
+            return
         self.my_mylists = [
             m for m in mylists if isinstance(m, dict) and m.get("id")]
         self.mylist_list.clear()
@@ -2315,6 +2366,7 @@ class SidePanelWidget(QWidget):
     def load_mylist_contents(self):
         if not self.current_mylist_id:
             return
+        gen = self._next_generation("mylist_contents")
         self.mylist_videos_status.setText("読み込み中...")
         self.mylist_videos.clear()
         mid = self.current_mylist_id
@@ -2325,14 +2377,16 @@ class SidePanelWidget(QWidget):
             try:
                 name, items = nico_api.fetch_my_mylist_contents(
                     mid, entry.get("sort_key", ""), entry.get("sort_order", ""))
-                self.signals.my_mylist_contents_loaded.emit(name, items)
+                self.signals.my_mylist_contents_loaded.emit(name, items, gen)
             except Exception as e:
                 msg = getattr(e, "message", "") or f"マイリスト取得エラー: {e}"
-                self.signals.error.emit(msg)
+                self.signals.load_error.emit("mylist_contents", gen, msg)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_my_mylist_contents_loaded(self, name: str, items: list):
+    def _on_my_mylist_contents_loaded(self, name: str, items: list, generation=None):
+        if not self._generation_ok("mylist_contents", generation):
+            return
         if name:
             self.current_mylist_name = name
             self.mylist_title_lbl.setText(name)
