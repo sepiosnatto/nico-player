@@ -184,6 +184,53 @@ def cookie_header_value(cookies) -> str:
     return "; ".join(pairs)
 
 
+#: Cookie を送ってよいドメイン（境界付き末尾一致）。nico_stream と同じ規則。
+#: プレイリストに外部ホストのセグメント／鍵が混ざっても、登録時の
+#: Cookie をそこへ付けない。
+COOKIE_DOMAINS = ("nicovideo.jp", "nimg.jp")
+
+
+def host_matches_domain(host, domain) -> bool:
+    """ホスト名がドメインそのものか、そのサブドメインか（境界付き末尾一致）"""
+    host = str(host or "").strip().lower().rstrip(".")
+    domain = str(domain or "").strip().lower().lstrip(".").rstrip(".")
+    if not host or not domain:
+        return False
+    return host == domain or host.endswith("." + domain)
+
+
+def url_allows_cookies(url) -> bool:
+    """この URL のホストへ Cookie を送ってよいか"""
+    try:
+        host = urllib.parse.urlsplit(str(url or "")).hostname or ""
+    except ValueError:
+        return False
+    return any(host_matches_domain(host, d) for d in COOKIE_DOMAINS)
+
+
+def headers_for_url(url, headers) -> dict:
+    """送信先ホストに合わせてヘッダを絞る（許可外ホストへ Cookie を付けない）"""
+    out = dict(headers or {})
+    if not url_allows_cookies(url):
+        for key in [k for k in out if str(k).lower() == "cookie"]:
+            del out[key]
+    return out
+
+
+class _CookieSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """リダイレクト先が許可ドメイン外なら Cookie を落として追う"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and not url_allows_cookies(newurl):
+            for key in [k for k in new_req.headers
+                        if str(k).lower() == "cookie"]:
+                del new_req.headers[key]
+            for key in [k for k in new_req.unredirected_hdrs
+                        if str(k).lower() == "cookie"]:
+                del new_req.unredirected_hdrs[key]
+        return new_req
+
 # ---------------------------------------------------------------------------
 # 登録されたストリーム
 # ---------------------------------------------------------------------------
@@ -1719,7 +1766,7 @@ class HlsProxy:
     # --- 上流の取得 -----------------------------------------------------
     def _open(self, url: str, headers: dict, range_header: Optional[str] = None):
         """上流 URL を開く（リトライ付き）。失敗時は HlsProxyError"""
-        request_headers = dict(headers or {})
+        request_headers = headers_for_url(url, headers)
         if range_header:
             request_headers["Range"] = range_header
         # 本文を書き換えるので圧縮は要求しない
@@ -1730,7 +1777,8 @@ class HlsProxy:
         for attempt in range(1, self.retries + 1):
             try:
                 request = urllib.request.Request(url, headers=request_headers, method="GET")
-                return urllib.request.urlopen(request, timeout=self.timeout)
+                opener = urllib.request.build_opener(_CookieSafeRedirectHandler())
+                return opener.open(request, timeout=self.timeout)
             except urllib.error.HTTPError as e:
                 last_error = e
                 status = int(getattr(e, "code", 0) or 0)

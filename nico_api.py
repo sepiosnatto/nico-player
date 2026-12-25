@@ -6,6 +6,7 @@ import re
 import html
 import time
 import requests
+from urllib.parse import urlsplit
 
 BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 COOKIES_TXT_PATH = os.path.join(BASE_DIR, "nico_cookies.txt")
@@ -311,13 +312,48 @@ def fetch_latest_release(timeout: int = 10) -> dict:
     }
 
 
+def host_matches_domain(host, domain) -> bool:
+    """ホスト名がドメインそのものか、そのサブドメインか（境界付き末尾一致）
+
+    部分文字列一致だと ``nicovideo.jp.evil.example`` や
+    ``evilnicovideo.jp`` まで通ってしまうため、ドット境界で判定する。
+    先頭ドット付き（Cookie の Domain 属性）も受け付ける。
+    """
+    host = str(host or "").strip().lower().rstrip(".")
+    domain = str(domain or "").strip().lower().lstrip(".").rstrip(".")
+    if not host or not domain:
+        return False
+    return host == domain or host.endswith("." + domain)
+
+
+def url_host(url) -> str:
+    """URL からホスト名を取り出す（取れなければ空文字）"""
+    try:
+        return (urlsplit(str(url or "")).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def url_host_matches(url, domain) -> bool:
+    """URL のホストが指定ドメイン（境界付き）に属するか"""
+    return host_matches_domain(url_host(url), domain)
+
+
+def is_http_url(url) -> bool:
+    """http / https の URL か（file:// 等を外部で開かないための判定）"""
+    try:
+        parts = urlsplit(str(url or "").strip())
+    except ValueError:
+        return False
+    return parts.scheme.lower() in ("http", "https") and bool(parts.netloc)
+
 def save_netscape_cookies(cookies: list, path: str = COOKIES_TXT_PATH):
     """QNetworkCookie から抽出した辞書リストを Netscape cookies.txt 形式で保存する"""
     lines = ["# Netscape HTTP Cookie File\n"]
     now = int(time.time()) + 86400 * 30
     for c in cookies:
         domain = c.get("domain", "")
-        if "nicovideo.jp" not in domain:
+        if not host_matches_domain(domain, "nicovideo.jp"):
             continue
         flag = "TRUE" if domain.startswith(".") else "FALSE"
         cpath = c.get("path", "/")
@@ -344,7 +380,8 @@ def make_requests_session() -> requests.Session:
                 parts = line.rstrip("\r\n").split("\t")
                 if len(parts) >= 7:
                     domain, _, cpath, _, _, name, value = parts[:7]
-                    sess.cookies.set(name, value, domain=domain, path=cpath)
+                    if host_matches_domain(domain, "nicovideo.jp"):
+                        sess.cookies.set(name, value, domain=domain, path=cpath)
     return sess
 
 

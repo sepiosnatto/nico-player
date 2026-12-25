@@ -821,10 +821,10 @@ class LoginDialog(QDialog):
 
     def _on_url_changed(self, qurl: QUrl):
         u = qurl.toString()
-        if "account.nicovideo.jp" in u:
+        if nico_api.url_host_matches(u, "account.nicovideo.jp"):
             self._saw_login_page = True
             return
-        if self._saw_login_page and "nicovideo.jp" in u:
+        if self._saw_login_page and nico_api.url_host_matches(u, "nicovideo.jp"):
             has_session = any("user_session" in k[2] for k in self.captured_cookies)
             if has_session and not self._closing_done:
                 QTimer.singleShot(500, self.finish_login)
@@ -1788,7 +1788,7 @@ class NicoPlayerWindow(QMainWindow):
 
     def _on_cookie_added(self, cookie):
         domain = cookie.domain()
-        if "nicovideo.jp" not in domain:
+        if not nico_api.host_matches_domain(domain, "nicovideo.jp"):
             return
         name = bytes(cookie.name()).decode("utf-8", "ignore")
         value = bytes(cookie.value()).decode("utf-8", "ignore")
@@ -2115,8 +2115,14 @@ class NicoPlayerWindow(QMainWindow):
             dlg.setRange(0, 100)
             dlg.setValue(100)
             dlg.setCancelButton(None)
-        # 一拍おいてから終了する（ヘルパーはこのプロセスの終了を待っている）
-        QTimer.singleShot(1500, QApplication.quit)
+        # 一拍おいてから終了する（ヘルパーはこのプロセスの終了を待っている）。
+        # QApplication.quit() だけだと closeEvent を通らず、一時キャッシュ
+        # 削除や中継停止が行われないので、共通の終了処理を先に通す。
+        QTimer.singleShot(1500, self._shutdown_for_update)
+
+    def _shutdown_for_update(self):
+        self._cleanup_for_exit()
+        QApplication.quit()
 
     def on_update_failed(self, message: str):
         self._update_cancel = None
@@ -2375,7 +2381,8 @@ class NicoPlayerWindow(QMainWindow):
             self._login_dlg.cookies_updated.connect(self.refresh_login_status)
         self._login_dlg._closing_done = False
         self._login_dlg._saw_login_page = False
-        if "account.nicovideo.jp" not in self._login_dlg.web.url().toString():
+        if not nico_api.url_host_matches(
+                self._login_dlg.web.url().toString(), "account.nicovideo.jp"):
             self._login_dlg.web.setUrl(QUrl("https://account.nicovideo.jp/login"))
         self._login_dlg.show()
         nico_titlebar.apply_dark_title_bar(
@@ -5008,14 +5015,29 @@ class NicoPlayerWindow(QMainWindow):
             target = (self.seek_slider.value() / 1000.0) * dur
             self.seek_to(target)
 
-    def closeEvent(self, event):
-        self.timer.stop()
+    def _cleanup_for_exit(self):
+        """終了時の後始末（通常終了とアップデート再起動で共通。一度だけ）"""
+        if getattr(self, "_exit_cleanup_done", False):
+            return
+        self._exit_cleanup_done = True
+        try:
+            self.timer.stop()
+        except Exception:
+            pass
+        # 設定・ログイン・分離パネル等の別窓を残さない（設定窓は閉じても
+        # 隠れるだけの作りなので、表示したままメインを閉じると残ってしまう）
+        for win in (getattr(self, "settings_dlg", None),
+                    getattr(self, "_login_dlg", None),
+                    getattr(self, "detached_win", None),
+                    getattr(self, "_update_progress_dlg", None)):
+            try:
+                if win is not None:
+                    win.hide()
+            except Exception:
+                pass
         try:
             self.fs_overlay.hide()
             self.title_overlay.hide()
-            self.detached_win.hide()
-            if self._login_dlg is not None:
-                self._login_dlg.hide()
             self.player.terminate()
         except Exception:
             pass
@@ -5034,6 +5056,9 @@ class NicoPlayerWindow(QMainWindow):
                     time.sleep(0.2)
         self._temp_video_path = None
         self._temp_ass_path = None
+
+    def closeEvent(self, event):
+        self._cleanup_for_exit()
         event.accept()
 
 

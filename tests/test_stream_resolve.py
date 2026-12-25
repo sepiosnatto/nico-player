@@ -692,7 +692,8 @@ class DomandDirectResolveTest(unittest.TestCase):
 
         class FakeCookies(list):
             def set(self, name, value, domain=None, path="/"):
-                self.append(types.SimpleNamespace(name=name, value=value))
+                self.append(types.SimpleNamespace(name=name, value=value,
+                                                  domain=domain or ""))
 
         class FakeRes:
             def __init__(self, payload=None, text="", status_code=200):

@@ -33,6 +33,68 @@ def window_title_for(detached: bool) -> str:
     return APP_TITLE_LEFT if detached else APP_TITLE
 
 
+def sanitize_desc_html(desc: str) -> str:
+    """概要欄 HTML を表示用に整える（リンク化＋危険な href の無効化）
+
+    既存の ``<a>`` はそのまま通すが、href が http/https（と内部遷移用の
+    nico://）以外のもの（file:// 等）はリンクとして残さない。
+    """
+    parts = re.split(r'(<a\b[^>]*>.*?</a>|<[^>]+>)', desc or "",
+                     flags=re.IGNORECASE | re.DOTALL)
+    href_re = re.compile(
+        r"""<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+        re.IGNORECASE)
+    strip_re = re.compile(
+        r"""\s*href\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", re.IGNORECASE)
+    out_parts = []
+    for part in parts:
+        if part.startswith("<"):
+            m = href_re.match(part)
+            if m:
+                href = next(g for g in m.groups() if g is not None).strip()
+                if not (nico_api.is_http_url(href)
+                        or href.startswith(("nico://video/", "nico://mylist/"))):
+                    # リンク先だけ落として本文は残す
+                    part = strip_re.sub("", part, count=1)
+            out_parts.append(part)
+        else:
+            part = re.sub(r"""(https?://[^\s<>"']+)""",
+                          r'<a href="\1">\1</a>', part)
+            part = re.sub(r'(?<![/\w])((?:sm|nm|so)\d+)',
+                          r'<a href="nico://video/\1">\1</a>', part)
+            part = re.sub(r'mylist/(\d+)',
+                          r'<a href="nico://mylist/\1">mylist/\1</a>', part)
+            out_parts.append(part)
+    return "".join(out_parts)
+
+
+def desc_link_action(url: str):
+    """概要欄リンクの遷移先を決める（純粋関数）
+
+    戻り値は ("video", id) / ("mylist", id) / ("external", url) / None。
+    外部で開くのは http/https だけ。nicovideo.jp / nico.ms の判定は
+    ホスト名の境界付き一致で行う（偽ドメインを通さない）。
+    """
+    s = str(url or "").strip()
+    if s.startswith("nico://video/"):
+        return ("video", s[len("nico://video/"):])
+    if s.startswith("nico://mylist/"):
+        return ("mylist", s[len("nico://mylist/"):])
+    if not nico_api.is_http_url(s):
+        return None
+    host = nico_api.url_host(s)
+    if nico_api.host_matches_domain(host, "nicovideo.jp") or \
+            nico_api.host_matches_domain(host, "nico.ms"):
+        m = re.search(r'/watch/((?:sm|nm|so)\d+)', s) or \
+            re.search(r'/((?:sm|nm|so)\d+)(?:[/?#]|$)', s)
+        if m:
+            return ("video", m.group(1))
+        m = re.search(r'/(?:my/)?mylist/(\d+)', s)
+        if m:
+            return ("mylist", m.group(1))
+    return ("external", s)
+
+
 class OwnerIconLabel(QLabel):
     """検索結果・履歴の行に出す投稿者ミニアイコン（16px）
 
@@ -1480,17 +1542,7 @@ class SidePanelWidget(QWidget):
         self.owner_profile_btn.setEnabled(has_owner)
 
         desc = detail.get("description") or ""
-        parts = re.split(r'(<a\b[^>]*>.*?</a>|<[^>]+>)', desc, flags=re.IGNORECASE | re.DOTALL)
-        out_parts = []
-        for p in parts:
-            if p.startswith("<"):
-                out_parts.append(p)
-            else:
-                p = re.sub(r'(https?://[^\s<>"\']+)', r'<a href="\1">\1</a>', p)
-                p = re.sub(r'(?<![/\w])((?:sm|nm|so)\d+)', r'<a href="nico://video/\1">\1</a>', p)
-                p = re.sub(r'mylist/(\d+)', r'<a href="nico://mylist/\1">mylist/\1</a>', p)
-                out_parts.append(p)
-        self._last_desc_html = "".join(out_parts)
+        self._last_desc_html = sanitize_desc_html(desc)
         self.desc_browser.setHtml(self._last_desc_html)
 
         self.set_series_info(detail.get("series"))
@@ -1607,22 +1659,16 @@ class SidePanelWidget(QWidget):
             self.play_requested.emit(vid)
 
     def _on_desc_link_clicked(self, qurl):
-        s = qurl.toString()
-        if s.startswith("nico://video/"):
-            self.play_requested.emit(s.replace("nico://video/", ""))
-        elif s.startswith("nico://mylist/"):
-            ml_id = s.replace("nico://mylist/", "")
-            self.load_mylist(ml_id)
-        elif re.search(r'(?:nicovideo\.jp/watch/|nico\.ms/)((?:sm|nm|so)\d+)', s):
-            m = re.search(r'((?:sm|nm|so)\d+)', s)
-            if m:
-                self.play_requested.emit(m.group(1))
-        elif re.search(r'nicovideo\.jp/(?:my/)?mylist/(\d+)', s):
-            m = re.search(r'mylist/(\d+)', s)
-            if m:
-                self.load_mylist(m.group(1))
-        else:
-            webbrowser.open(s)
+        action = desc_link_action(qurl.toString())
+        if action is None:
+            return
+        kind, value = action
+        if kind == "video":
+            self.play_requested.emit(value)
+        elif kind == "mylist":
+            self.load_mylist(value)
+        elif kind == "external":
+            webbrowser.open(value)
 
     def _open_owner_videos(self):
         """概要タブの「投稿動画」ボタン: 今の動画の投稿者の動画一覧へ"""

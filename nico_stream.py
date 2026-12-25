@@ -29,6 +29,8 @@ import time
 import shutil
 import subprocess
 import sys
+import threading
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -167,6 +169,58 @@ _COOKIE_ATTRIBUTES = {
 }
 
 
+#: Cookie を送ってよいドメイン（境界付き末尾一致で判定する）。
+#: 配信は delivery.domand.nicovideo.jp 等 nicovideo.jp 配下で、サムネイル等の
+#: nimg.jp もニコ動の配信ドメイン。それ以外（プレイリストに混ざった外部
+#: ホストやリダイレクト先）へログイン Cookie を漏らさない。
+COOKIE_DOMAINS = ("nicovideo.jp", "nimg.jp")
+
+#: yt-dlp（ライブラリ）での解決全体の上限（秒）。外部 yt-dlp.exe 経路の
+#: 既定タイムアウトとそろえる。
+RESOLVE_TIMEOUT_SECONDS = 90.0
+#: yt-dlp のソケット単位のタイムアウト（秒）
+RESOLVE_SOCKET_TIMEOUT_SECONDS = 15.0
+#: dアニメ支店会員版への自動切り替えをたどる上限（無限再帰防止）
+DANIME_LINK_MAX_DEPTH = 2
+
+
+def host_matches_domain(host, domain) -> bool:
+    """ホスト名がドメインそのものか、そのサブドメインか（境界付き末尾一致）"""
+    host = str(host or "").strip().lower().rstrip(".")
+    domain = str(domain or "").strip().lower().lstrip(".").rstrip(".")
+    if not host or not domain:
+        return False
+    return host == domain or host.endswith("." + domain)
+
+
+def cookie_domain_allowed(domain) -> bool:
+    """Cookie の Domain 属性が送信許可ドメインか"""
+    return any(host_matches_domain(domain, d) for d in COOKIE_DOMAINS)
+
+
+def url_allows_cookies(url) -> bool:
+    """この URL のホストへ Cookie を送ってよいか"""
+    try:
+        host = urllib.parse.urlsplit(str(url or "")).hostname or ""
+    except ValueError:
+        return False
+    return cookie_domain_allowed(host)
+
+
+def _cookies_for_allowed_domain(cookies):
+    """yt-dlp の cookies 文字列を、許可ドメインのものだけ残して返す
+
+    Domain 属性が付いていて許可ドメインでなければ丸ごと捨てる。
+    Domain 属性が無い場合は送信先側（プロキシ／mpv 反映時）で絞る。
+    """
+    if not cookies or not isinstance(cookies, str):
+        return None
+    for stem in cookies.split(";"):
+        name, sep, value = stem.strip().partition("=")
+        if sep and name.strip().lower() == "domain":
+            return cookies if cookie_domain_allowed(value.strip()) else None
+    return cookies
+
 def cookie_header_value(cookies) -> str:
     """yt-dlp の ``cookies`` 文字列を Cookie ヘッダ用の ``name=value; ...`` に直す
 
@@ -276,6 +330,7 @@ def stream_info_from_info(info) -> StreamInfo:
             cookies = fmt["cookies"]
     if not isinstance(cookies, str):
         cookies = None
+    cookies = _cookies_for_allowed_domain(cookies)
 
     headers = _merge_headers(
         (video_fmt or {}).get("http_headers"),
@@ -299,7 +354,8 @@ def _short_error(err) -> str:
 
 def resolve_stream(watch_url: str, cookiefile: Optional[str] = None,
                    ydl_factory=None, logger=None,
-                   fmt: str = DEFAULT_FORMAT) -> StreamInfo:
+                   fmt: str = DEFAULT_FORMAT,
+                   timeout: float = RESOLVE_TIMEOUT_SECONDS) -> StreamInfo:
     """watch URL から再生用の StreamInfo を取り出す（ネットワークアクセスあり）
 
     :param cookiefile: ログイン Cookie（Netscape 形式）。存在するときだけ渡す
@@ -322,19 +378,37 @@ def resolve_stream(watch_url: str, cookiefile: Optional[str] = None,
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
+        "socket_timeout": RESOLVE_SOCKET_TIMEOUT_SECONDS,
     }
     if logger is not None:
         opts["logger"] = logger
     if cookiefile and os.path.exists(cookiefile):
         opts["cookiefile"] = cookiefile
 
-    try:
-        with ydl_factory(opts) as ydl:
-            info = ydl.extract_info(watch_url, download=False)
-    except StreamResolveError:
-        raise
-    except Exception as e:
+    # extract_info が固まっても呼び出し側を無期限に待たせないよう、
+    # 全体にも上限を付ける（ソケット単位の socket_timeout と併用）。
+    result = {}
+
+    def _extract():
+        try:
+            with ydl_factory(opts) as ydl:
+                result["info"] = ydl.extract_info(watch_url, download=False)
+        except BaseException as e:  # メイン側で包み直す
+            result["error"] = e
+
+    worker = threading.Thread(target=_extract, daemon=True,
+                              name="ytdlp-resolve")
+    worker.start()
+    worker.join(timeout if timeout and timeout > 0 else None)
+    if worker.is_alive():
+        raise StreamResolveError(
+            f"yt-dlp での取得がタイムアウトしました（{timeout:g}秒）")
+    if "error" in result:
+        e = result["error"]
+        if isinstance(e, StreamResolveError):
+            raise e
         raise StreamResolveError(_short_error(e)) from e
+    info = result.get("info")
 
     return stream_info_from_info(info)
 
@@ -359,6 +433,8 @@ def _load_cookiefile_into_session(sess, cookiefile):
             if len(parts) < 7:
                 continue
             domain, _flag, cpath, _secure, _exp, name, value = parts[:7]
+            if not cookie_domain_allowed(domain):
+                continue
             sess.cookies.set(name, value, domain=domain, path=cpath or "/")
             if name == "user_session":
                 has_session = True
@@ -459,7 +535,7 @@ def _find_danime_linked_video(sess, video_id, headers):
 
 
 def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
-                          session_factory=None) -> StreamInfo:
+                          session_factory=None, _danime_depth: int = 0) -> StreamInfo:
     """domand のアクセス権を自前で取得して再生 URL を解決する
 
     yt-dlp が「No video formats found」になる会員限定・購入者限定（PPV）
@@ -514,11 +590,13 @@ def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
             track_id = ((data.get("client") or {}).get("watchTrackId") or "")
     if not (videos and audios and access_key and track_id):
         # dアニメ支店入会済みなら会員版動画へ自動切り替え（コメントは元IDのまま）
-        linked = _find_danime_linked_video(sess, video_id, headers)
+        linked = (_find_danime_linked_video(sess, video_id, headers)
+                  if _danime_depth < DANIME_LINK_MAX_DEPTH else "")
         if linked:
             return resolve_stream_domand(
                 f"https://www.nicovideo.jp/watch/{linked}",
-                cookiefile=cookiefile, session_factory=lambda: sess)
+                cookiefile=cookiefile, session_factory=lambda: sess,
+                _danime_depth=_danime_depth + 1)
         meta = payload.get("meta") or {}
         reason = data.get("reasonCode") or meta.get("errorCode") or ""
         viewer = data.get("viewer") or {}
@@ -595,7 +673,8 @@ def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
 
     # access-rights の応答で付いた domand_bid 等を中継へ引き継ぐ
     cookie_pairs = "; ".join(
-        f"{c.name}={c.value}" for c in sess.cookies if c.name and c.value)
+        f"{c.name}={c.value}" for c in sess.cookies
+        if c.name and c.value and cookie_domain_allowed(getattr(c, "domain", "")))
     return StreamInfo(
         video_url=video_url,
         audio_url=audio_url or None,
@@ -615,26 +694,34 @@ def find_external_ytdlp(which=None, isfile=None) -> Optional[str]:
     isfile = isfile or os.path.isfile
     exe_name = "yt-dlp.exe" if os.name == "nt" else "yt-dlp"
 
+    # 正規の置き場所（アプリのフォルダ / Python の Scripts）。
+    # カレントディレクトリは見ない：開いたフォルダに置かれた yt-dlp.exe を
+    # 拾って実行してしまうのを防ぐ（PATH に "." が入っている場合も同様）。
+    trusted_dirs = []
     try:
-        found = which("yt-dlp")
-        if found and isfile(found):
-            return found
+        trusted_dirs.append(os.path.dirname(os.path.abspath(sys.argv[0])))
+    except Exception:
+        pass
+    try:
+        trusted_dirs.append(os.path.dirname(sys.executable))
+        trusted_dirs.append(os.path.join(os.path.dirname(sys.executable), "Scripts"))
     except Exception:
         pass
 
-    candidates = []
     try:
-        candidates.append(os.path.join(os.path.dirname(sys.executable), "Scripts", exe_name))
+        found = which("yt-dlp")
+        if found and isfile(found):
+            found_dir = os.path.dirname(os.path.abspath(found))
+            try:
+                cwd = os.path.abspath(os.getcwd())
+            except Exception:
+                cwd = ""
+            if found_dir != cwd or found_dir in trusted_dirs:
+                return found
     except Exception:
         pass
-    try:
-        candidates.append(os.path.join(os.getcwd(), exe_name))
-    except Exception:
-        pass
-    try:
-        candidates.append(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), exe_name))
-    except Exception:
-        pass
+
+    candidates = [os.path.join(d, exe_name) for d in trusted_dirs if d]
 
     for cand in candidates:
         try:
@@ -739,7 +826,10 @@ def apply_to_player(player, stream: StreamInfo, log=None) -> bool:
         cookie = stream.cookies
     if cookie:
         cookie = cookie_header_value(cookie)
-    if cookie:
+    # mpv はヘッダを映像・音声の両方へ付けるので、どちらか一方でも
+    # 許可ドメイン外なら Cookie は付けない（外部ホストへ漏らさない）。
+    if cookie and url_allows_cookies(stream.video_url) and (
+            not stream.audio_url or url_allows_cookies(stream.audio_url)):
         headers["Cookie"] = cookie
 
     if stream.audio_url:

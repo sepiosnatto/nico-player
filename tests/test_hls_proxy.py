@@ -260,11 +260,13 @@ class RewriteTest(unittest.TestCase):
         with self._get(base + "/s/" + local.token + "/r/" + refs[1]) as response:
             self.assertTrue(response.read().startswith(b"\x00\x00\x00\x18ftyp"))
 
-        # 上流には登録時のヘッダが付いている（Cookie は属性を落とした形）
+        # 上流には登録時のヘッダが付いている。ただし Cookie は
+        # nicovideo.jp / nimg.jp 以外のホスト（ここでは 127.0.0.1 の
+        # フェイク上流）へは送らない
         segment_request = [r for r in self.upstream.requests if r["path"].startswith("/seg/seg1.ts")][0]
         self.assertEqual(segment_request["headers"].get("User-Agent"), "NicoTest/1.0")
         self.assertEqual(segment_request["headers"].get("Referer"), "https://www.nicovideo.jp/")
-        self.assertEqual(segment_request["headers"].get("Cookie"), "user_session=COOKIESECRET")
+        self.assertNotIn("Cookie", segment_request["headers"])
 
     def test_range_is_forwarded(self):
         local = self._register()
@@ -622,7 +624,9 @@ class PlayerIntegrationTest(unittest.TestCase):
         self.assertIn("def _ensure_hls_proxy(", self.src)
         self.assertIn("def _close_hls_proxy(", self.src)
         close_block = _last_block(self.src, "def closeEvent(", "event.accept()")
-        self.assertIn("_close_hls_proxy()", close_block)
+        self.assertIn("_cleanup_for_exit()", close_block)
+        cleanup_block = _block(self.src, "def _cleanup_for_exit(", "def closeEvent(")
+        self.assertIn("_close_hls_proxy()", cleanup_block)
 
     def test_direct_url_fallback_when_proxy_fails(self):
         block = _block(self.src, "def _proxied_stream(", "def _play_stream(")
