@@ -4,7 +4,6 @@ import bisect
 import time
 import webbrowser
 import threading
-import requests
 from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtCore import Qt, Signal, QObject, QSize, QEvent, QRect, QPoint, QTimer
 from PySide6.QtGui import QPixmap, QIcon, QFontMetrics, QCursor
@@ -927,9 +926,13 @@ class SidePanelWidget(QWidget):
         self.last_highlighted_row = -1
         # NG で隠している件数（コメント欄の見出しに出す）
         self._hidden_count = 0
-        self.thumb_cache = {}
+        # サムネイルの小さなキャッシュ（URL → QPixmap、上限超過分は古い順に捨てる）
+        self.thumb_cache = nico_api.BoundedCache(400)
         # 投稿者アイコンの小さなキャッシュ（URL → QPixmap）
-        self.owner_icon_cache = {}
+        self.owner_icon_cache = nico_api.BoundedCache(400)
+        # 取得中のもの（キー → 反映先のリスト）。同じものを重複して取りに行かない
+        self._thumb_inflight = {}
+        self._owner_icon_inflight = {}
         self.thumb_pool = ThreadPoolExecutor(max_workers=4)
         # コメント一覧の文字サイズ（⚙ 設定から変更できる。テーマ切替では変わらない）
         self.comment_font_size = 13
@@ -1103,28 +1106,36 @@ class SidePanelWidget(QWidget):
         if cache_key in self.thumb_cache:
             self._apply_thumb(target, self.thumb_cache[cache_key])
             return
+        waiting = self._thumb_inflight.get(cache_key)
+        if waiting is not None:
+            # 取得中なので、届いたときに一緒に反映するだけにする
+            waiting.append(target)
+            return
+        self._thumb_inflight[cache_key] = [target]
 
         def fetch():
+            data = b""
             try:
                 target_url = url or nico_api.fetch_thumb_url_fallback(video_id)
-                if not target_url:
-                    return
-                r = requests.get(target_url, timeout=8)
-                if r.status_code == 200 and r.content:
-                    self.signals.thumb_ready.emit(target, cache_key, r.content)
+                if target_url:
+                    data = nico_api.fetch_image_bytes(target_url)
             except Exception:
-                pass
+                data = b""
+            # 失敗でも必ず知らせて、取得中の印を外せるようにする
+            self.signals.thumb_ready.emit(target, cache_key, data)
 
         self.thumb_pool.submit(fetch)
 
     def _on_thumb_ready(self, target, url: str, data: bytes):
+        targets = self._thumb_inflight.pop(url, None) or [target]
+        if not data:
+            return
         pix = QPixmap()
         if not pix.loadFromData(data):
             return
-        if len(self.thumb_cache) > 400:
-            self.thumb_cache.clear()
         self.thumb_cache[url] = pix
-        self._apply_thumb(target, pix)
+        for waiting_target in targets:
+            self._apply_thumb(waiting_target, pix)
 
     # --- 投稿者アイコン（検索結果・履歴の行） ---
     def _queue_owner_icon(self, target, url: str):
@@ -1138,14 +1149,18 @@ class SidePanelWidget(QWidget):
         if url in self.owner_icon_cache:
             self._apply_owner_icon(target, self.owner_icon_cache[url])
             return
+        waiting = self._owner_icon_inflight.get(url)
+        if waiting is not None:
+            waiting.append(target)
+            return
+        self._owner_icon_inflight[url] = [target]
 
         def fetch():
             try:
-                r = requests.get(url, timeout=8)
-                if r.status_code == 200 and r.content:
-                    self.signals.owner_icon_ready.emit(target, url, r.content)
+                data = nico_api.fetch_image_bytes(url)
             except Exception:
-                pass
+                data = b""
+            self.signals.owner_icon_ready.emit(target, url, data)
 
         self.thumb_pool.submit(fetch)
 
@@ -1159,13 +1174,15 @@ class SidePanelWidget(QWidget):
             pass
 
     def _on_owner_icon_ready(self, target, url: str, data: bytes):
+        targets = self._owner_icon_inflight.pop(url, None) or [target]
+        if not data:
+            return
         pix = QPixmap()
         if not pix.loadFromData(data):
             return
-        if len(self.owner_icon_cache) > 400:
-            self.owner_icon_cache.clear()
         self.owner_icon_cache[url] = pix
-        self._apply_owner_icon(target, pix)
+        for waiting_target in targets:
+            self._apply_owner_icon(waiting_target, pix)
 
     def _make_video_row(self, video: dict, play_handler=None) -> "VideoRowWidget":
         """動画1件分の行（再生・投稿者リンク・サムネ・アイコン）を作って繋ぐ

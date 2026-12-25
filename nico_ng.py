@@ -47,6 +47,11 @@ CONFIG_USER_IDS_KEY = "ng_user_ids"
 MAX_NG_WORD_LENGTH = 100
 MAX_NG_ITEMS = 500
 
+# 正規表現で探す本文の長さの上限。コメント本文は通常これよりずっと短い。
+# 異常に長い本文で正規表現が暴走するのを避けるための保険で、
+# ふつうのワード（部分一致）には適用しない。
+MAX_REGEX_SEARCH_LENGTH = 10000
+
 
 def normalize_shared_ng_level(value) -> str:
     """保存値・設定画面の値を "off"/"weak"/"medium"/"strong" に正す
@@ -177,28 +182,65 @@ def is_regex_ng_word(word: str) -> bool:
     return len(word) >= 3 and word.startswith("/") and word.endswith("/")
 
 
+class _CompiledNgWords:
+    """正規化・コンパイル済みの NG ワード判定器
+
+    ワード側の正規化と正規表現のコンパイルは作るときに一度だけ行い、
+    コメント全件で使い回す。本文の正規化も 1 件につき 1 回だけ行う。
+    """
+
+    __slots__ = ("_needles", "_patterns")
+
+    def __init__(self, ng_words):
+        self._needles = []    # ふつうのワード（正規化済みの検索文字列）
+        self._patterns = []   # コンパイル済み正規表現
+        for word in normalize_ng_words(ng_words):
+            if is_regex_ng_word(word):
+                pattern = word[1:-1]
+                if not pattern:
+                    continue
+                try:
+                    self._patterns.append(
+                        re.compile(pattern, re.IGNORECASE))
+                except re.error:
+                    # 壊れた正規表現は、そのままの文字列として探す
+                    needle = _search_text(pattern)
+                    if needle:
+                        self._needles.append(needle)
+            else:
+                needle = _search_text(word)
+                if needle:
+                    self._needles.append(needle)
+
+    def __bool__(self) -> bool:
+        return bool(self._needles or self._patterns)
+
+    def matches_body(self, body) -> bool:
+        """コメント本文がどれかの NG ワードに当たるか"""
+        if not self:
+            return False
+        text = _search_text(body)
+        if not text:
+            return False
+        for needle in self._needles:
+            if needle in text:
+                return True
+        if self._patterns:
+            # 正規表現だけは、異常に長い本文の先頭だけを見る
+            target = text[:MAX_REGEX_SEARCH_LENGTH]
+            for pattern in self._patterns:
+                if pattern.search(target) is not None:
+                    return True
+        return False
+
+
 def match_ng_word(body, word) -> bool:
     """コメント本文が NG ワードに当たるか
 
     * ふつうのワード … 全角/半角・大文字/小文字を無視した部分一致
     * `/パターン/`   … 正規表現（大文字小文字を無視）。壊れた式は文字列として扱う
     """
-    word = normalize_ng_word(word)
-    if not word:
-        return False
-    text = _search_text(body)
-    if not text:
-        return False
-    if is_regex_ng_word(word):
-        pattern = word[1:-1]
-        if not pattern:
-            return False
-        try:
-            return re.search(pattern, text, re.IGNORECASE) is not None
-        except re.error:
-            # 壊れた正規表現は、そのままの文字列として探す
-            return _search_text(pattern) in text
-    return _search_text(word) in text
+    return _CompiledNgWords([word]).matches_body(body)
 
 
 def comment_score(comment):
@@ -247,13 +289,7 @@ def should_hide_by_shared_ng(comment, level) -> bool:
 
 def should_hide_by_ng_word(comment, ng_words) -> bool:
     """自分の NG ワードで隠すコメントか"""
-    body = comment_body(comment)
-    if not body:
-        return False
-    for word in normalize_ng_words(ng_words):
-        if match_ng_word(body, word):
-            return True
-    return False
+    return _CompiledNgWords(ng_words).matches_body(comment_body(comment))
 
 
 def should_hide_by_ng_user(comment, ng_user_ids) -> bool:
@@ -264,32 +300,43 @@ def should_hide_by_ng_user(comment, ng_user_ids) -> bool:
     return user_id in normalize_ng_user_ids(ng_user_ids)
 
 
+def _should_hide(comment, threshold, matcher, user_ids) -> bool:
+    """コンパイル済みの判定材料で 1 件を判定する（filter_comments 用）"""
+    if threshold is not None:
+        score = comment_score(comment)
+        if score is not None and score <= threshold:
+            return True
+    if matcher.matches_body(comment_body(comment)):
+        return True
+    user_id = comment_user_id(comment)
+    return bool(user_id) and user_id in user_ids
+
+
 def should_hide_comment(comment, *, level=DEFAULT_SHARED_NG_LEVEL,
                         ng_words=(), ng_user_ids=()) -> bool:
     """この 1 件をコメント欄・弾幕から隠すか（共有 NG と自分の NG の両方を見る）"""
-    if should_hide_by_shared_ng(comment, level):
-        return True
-    if should_hide_by_ng_word(comment, ng_words):
-        return True
-    if should_hide_by_ng_user(comment, ng_user_ids):
-        return True
-    return False
+    return _should_hide(
+        comment,
+        shared_ng_threshold(level),
+        _CompiledNgWords(ng_words),
+        set(normalize_ng_user_ids(ng_user_ids)),
+    )
 
 
 def filter_comments(comments, *, level=DEFAULT_SHARED_NG_LEVEL,
                     ng_words=(), ng_user_ids=()) -> list:
-    """NG に当たるコメントを除いた一覧を返す（並び順はそのまま）"""
+    """NG に当たるコメントを除いた一覧を返す（並び順はそのまま）
+
+    NG ワードの正規化・正規表現のコンパイルは最初に一度だけ行い、
+    コメント全件で使い回す。
+    """
     if not comments:
         return []
-    words = normalize_ng_words(ng_words)
-    users = normalize_ng_user_ids(ng_user_ids)
-    result = []
-    for comment in comments:
-        if should_hide_comment(comment, level=level, ng_words=words,
-                               ng_user_ids=users):
-            continue
-        result.append(comment)
-    return result
+    threshold = shared_ng_threshold(level)
+    matcher = _CompiledNgWords(ng_words)
+    user_ids = set(normalize_ng_user_ids(ng_user_ids))
+    return [comment for comment in comments
+            if not _should_hide(comment, threshold, matcher, user_ids)]
 
 
 def hidden_count(comments, *, level=DEFAULT_SHARED_NG_LEVEL,

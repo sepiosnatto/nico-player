@@ -6,6 +6,7 @@ import re
 import html
 import time
 import requests
+from collections import OrderedDict
 from urllib.parse import urlsplit
 
 BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -771,38 +772,89 @@ def fetch_series_info(sess, video_id: str, action_track_id: str, key_token: str)
         return None
 
 
-def fetch_video_detail_and_comments(watch_url: str):
-    """動画の詳細情報（タイトル・概要・タグ・投稿者・シリーズ）とコメント一覧を取得する"""
-    sess = make_requests_session()
-    res = sess.get(watch_url, timeout=15)
-    res.raise_for_status()
+def _dig(obj, *keys):
+    """辞書の階層を安全にたどる（途中で辞書でなくなったら None）"""
+    cur = obj
+    for key in keys:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(key)
+    return cur
 
-    m = re.search(r'<meta name="server-response" content="([^"]+)"', res.text)
-    if not m:
-        raise ValueError("動画ページのメタ情報が見つかりませんでした")
 
-    data = json.loads(html.unescape(m.group(1)))
-    w4 = data["data"]["response"]["$watchV4"]["data"]
+def _dict_or_empty(value) -> dict:
+    return value if isinstance(value, dict) else {}
 
-    v = w4["video"]
-    owner_raw = w4.get("owner") or {}
-    tags_raw = (w4.get("tags") or w4.get("tag") or {}).get("items") or []
+
+def _list_or_empty(value) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _str_or_empty(value) -> str:
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else str(value)
+
+
+def _int_or_zero(value) -> int:
+    try:
+        if isinstance(value, bool):
+            return 0
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _empty_video_detail() -> dict:
+    """詳細が取れなかったときの既定値（戻り値の形は通常時と同じ）"""
+    return {
+        "id": "",
+        "title": "",
+        "duration": 0,
+        "description": "",
+        "viewCount": 0,
+        "commentCount": 0,
+        "mylistCount": 0,
+        "registeredAt": "",
+        "tags": [],
+        "thumb": "",
+        "owner": {"id": "", "name": "投稿者不明", "type": "user",
+                  "icon_url": ""},
+        "series": None,
+        "comment": {"server": "", "thread_id": "", "thread_key": ""},
+    }
+
+
+def _parse_watch_page_detail(w4) -> dict:
+    """$watchV4.data から詳細を取り出す（欠けた部分は既定値で埋める）"""
+    w4 = _dict_or_empty(w4)
+    v = _dict_or_empty(w4.get("video"))
+    owner_raw = _dict_or_empty(w4.get("owner"))
+    tags_raw = _list_or_empty(
+        _dict_or_empty(w4.get("tags") or w4.get("tag")).get("items"))
 
     # 投稿者アイコンは $watchV4.owner が匿名閲覧だと null のことがある。
     # その場合は metadata.jsonLd.owner.iconUrl（検索エンジン向けの構造化データ）
     # から拾う。どちらも無ければ空文字（UI 側は丸い代替アイコンを出す）。
-    meta_owner = (((w4.get("metadata") or {}).get("jsonLd") or {}).get("owner") or {})
-    owner_icon_url = (owner_raw.get("iconUrl") or meta_owner.get("iconUrl") or "")
-    owner_type = "channel" if v.get("isChannelVideo") else str(
-        owner_raw.get("ownerType") or meta_owner.get("type") or "user")
+    meta_owner = _dict_or_empty(_dig(w4, "metadata", "jsonLd", "owner"))
+    owner_icon_url = (_str_or_empty(owner_raw.get("iconUrl"))
+                      or _str_or_empty(meta_owner.get("iconUrl")))
+    owner_type = "channel" if v.get("isChannelVideo") else (
+        _str_or_empty(owner_raw.get("ownerType"))
+        or _str_or_empty(meta_owner.get("type")) or "user")
 
-    owner_id = str(owner_raw.get("id") or "") or str(meta_owner.get("id") or "")
-    owner_name = owner_raw.get("nickname") or meta_owner.get("name") or ""
+    owner_id = (_str_or_empty(owner_raw.get("id"))
+                or _str_or_empty(meta_owner.get("id")))
+    owner_name = (_str_or_empty(owner_raw.get("nickname"))
+                  or _str_or_empty(meta_owner.get("name")))
     if not owner_id and v.get("id"):
         try:
-            t_res = requests.get(f"https://ext.nicovideo.jp/api/getthumbinfo/{v['id']}", timeout=5)
+            t_res = requests.get(
+                f"https://ext.nicovideo.jp/api/getthumbinfo/{v['id']}",
+                timeout=5)
             m_uid = re.search(r"<user_id>([^<]+)</user_id>", t_res.text)
-            m_uname = re.search(r"<user_nickname>([^<]+)</user_nickname>", t_res.text)
+            m_uname = re.search(r"<user_nickname>([^<]+)</user_nickname>",
+                                t_res.text)
             if m_uid:
                 owner_id = m_uid.group(1)
             if m_uname:
@@ -810,68 +862,68 @@ def fetch_video_detail_and_comments(watch_url: str):
         except Exception:
             pass
 
-    detail = {
-        "id": v.get("id", ""),
-        "title": v.get("title", ""),
-        "duration": int(v.get("duration") or 0),
-        "description": v.get("description", ""),
-        "viewCount": (v.get("count") or {}).get("view", 0),
-        "commentCount": (v.get("count") or {}).get("comment", 0),
-        "mylistCount": (v.get("count") or {}).get("mylist", 0),
-        "registeredAt": (v.get("registeredAt") or "")[:10],
-        "tags": [t.get("name", "") for t in tags_raw if t.get("name")],
-        "thumb": (v.get("thumbnail") or {}).get("middle", "")
-                 or (v.get("thumbnail") or {}).get("normal", ""),
+    count = _dict_or_empty(v.get("count"))
+    thumbnail = _dict_or_empty(v.get("thumbnail"))
+    detail = _empty_video_detail()
+    detail.update({
+        "id": _str_or_empty(v.get("id")),
+        "title": _str_or_empty(v.get("title")),
+        "duration": _int_or_zero(v.get("duration")),
+        "description": _str_or_empty(v.get("description")),
+        "viewCount": _int_or_zero(count.get("view")),
+        "commentCount": _int_or_zero(count.get("comment")),
+        "mylistCount": _int_or_zero(count.get("mylist")),
+        "registeredAt": _str_or_empty(v.get("registeredAt"))[:10],
+        "tags": [_str_or_empty(t.get("name")) for t in tags_raw
+                 if isinstance(t, dict) and t.get("name")],
+        "thumb": (_str_or_empty(thumbnail.get("middle"))
+                  or _str_or_empty(thumbnail.get("normal"))),
         "owner": {
             "id": owner_id,
             "name": owner_name or "投稿者不明",
             "type": owner_type,
             "icon_url": owner_icon_url,
         },
-    }
+    })
+    return detail
 
-    # シリーズ（前後の動画）。取れなくても詳細表示は続ける
-    detail["series"] = fetch_series_info(
-        sess,
-        detail["id"],
-        str((w4.get("client") or {}).get("watchTrackId") or ""),
-        str((w4.get("lazy") or {}).get("authKey") or ""),
-    )
 
-    nv = w4["comment"]["nvComment"]
-    # コメント投稿先（メインスレッド）の情報を詳細に持たせておく。
-    # 視聴ページによっては threads が無いので、その場合は空にして
-    # 送信時に「動画を読み込み直してください」と案内する（落ちない）。
-    comment_meta = w4.get("comment") or {}
-    main_thread = next(
-        (t for t in (comment_meta.get("threads") or [])
-         if t.get("isPostTarget")),
-        None,
-    )
-    detail["comment"] = {
-        "server": nv.get("server") or "",
-        "thread_id": str((main_thread or {}).get("id") or ""),
-        "thread_key": nv.get("threadKey") or "",
-    }
-
-    c_res = sess.post(
-        f"{nv['server']}/v1/threads",
-        json={"params": nv["params"], "threadKey": nv["threadKey"], "additionals": {}},
-        headers={"X-Frontend-Id": "6", "X-Frontend-Version": "0", "Content-Type": "application/json"},
-        timeout=15,
-    )
-    c_res.raise_for_status()
-    threads = c_res.json().get("data", {}).get("threads", [])
+def _fetch_comments(sess, w4) -> list:
+    """コメント一覧を取得する（取れなければ空リスト。詳細は巻き添えにしない）"""
+    comment_meta = _dict_or_empty(_dict_or_empty(w4).get("comment"))
+    nv = _dict_or_empty(comment_meta.get("nvComment"))
+    server = _str_or_empty(nv.get("server"))
+    if not server or not nv.get("params") or not nv.get("threadKey"):
+        return []
+    try:
+        c_res = sess.post(
+            f"{server}/v1/threads",
+            json={"params": nv["params"], "threadKey": nv["threadKey"],
+                  "additionals": {}},
+            headers={"X-Frontend-Id": "6", "X-Frontend-Version": "0",
+                     "Content-Type": "application/json"},
+            timeout=15,
+        )
+        c_res.raise_for_status()
+        threads = _list_or_empty(_dig(c_res.json(), "data", "threads"))
+    except Exception:
+        return []
 
     comments = []
     for th in threads:
-        for c in th.get("comments", []):
-            body = (c.get("body") or "").replace("\n", " ")
+        if not isinstance(th, dict):
+            continue
+        for c in _list_or_empty(th.get("comments")):
+            if not isinstance(c, dict):
+                continue
+            body = _str_or_empty(c.get("body")).replace("\n", " ")
             if not body:
                 continue
-            cmds = c.get("commands") or []
+            cmds = _list_or_empty(c.get("commands"))
             pos, color, size = "naka", "#FFFFFF", "medium"
             for cmd in cmds:
+                if not isinstance(cmd, str):
+                    continue
                 if cmd in ("ue", "shita"):
                     pos = cmd
                 elif cmd in ("big", "small"):
@@ -884,17 +936,76 @@ def fetch_video_detail_and_comments(watch_url: str):
             # 判定（共有 NG のしきい値・NGユーザーID）に使う。API が返さない
             # 環境でも落ちないよう、無ければ None / "" のまま持たせる。
             comments.append({
-                "vposMs": c.get("vposMs", 0),
+                "vposMs": _int_or_zero(c.get("vposMs")),
                 "body": body,
                 "pos": pos,
                 "color": color,
                 "size": size,
                 "no": c.get("no"),
-                "userId": str(c.get("userId") or ""),
+                "userId": _str_or_empty(c.get("userId")),
                 "score": c.get("score"),
             })
 
     comments.sort(key=lambda x: x["vposMs"])
+    return comments
+
+
+def fetch_video_detail_and_comments(watch_url: str):
+    """動画の詳細情報（タイトル・概要・タグ・投稿者・シリーズ）とコメント一覧を取得する
+
+    ページ構造が変わっても例外で全滅させず、取れた部分だけでも返す。
+    取れなかった部分は空・既定値で埋める（戻り値の形は変えない）。
+    ページ自体が取得できない場合（HTTP エラー）は従来どおり例外にする。
+    """
+    sess = make_requests_session()
+    res = sess.get(watch_url, timeout=15)
+    res.raise_for_status()
+
+    w4 = {}
+    m = re.search(r'<meta name="server-response" content="([^"]+)"',
+                  res.text or "")
+    if m:
+        try:
+            data = json.loads(html.unescape(m.group(1)))
+        except Exception:
+            data = None
+        w4 = _dict_or_empty(
+            _dig(data, "data", "response", "$watchV4", "data"))
+
+    # 詳細とコメントは別々に取り、一方の失敗でもう一方を失わない
+    try:
+        detail = _parse_watch_page_detail(w4)
+    except Exception:
+        detail = _empty_video_detail()
+
+    # シリーズ（前後の動画）。取れなくても詳細表示は続ける
+    try:
+        detail["series"] = fetch_series_info(
+            sess,
+            detail["id"],
+            _str_or_empty(_dig(w4, "client", "watchTrackId")),
+            _str_or_empty(_dig(w4, "lazy", "authKey")),
+        )
+    except Exception:
+        detail["series"] = None
+
+    # コメント投稿先（メインスレッド）の情報を詳細に持たせておく。
+    # 視聴ページによっては threads が無いので、その場合は空にして
+    # 送信時に「動画を読み込み直してください」と案内する（落ちない）。
+    comment_meta = _dict_or_empty(w4.get("comment"))
+    nv = _dict_or_empty(comment_meta.get("nvComment"))
+    main_thread = next(
+        (t for t in _list_or_empty(comment_meta.get("threads"))
+         if isinstance(t, dict) and t.get("isPostTarget")),
+        None,
+    )
+    detail["comment"] = {
+        "server": _str_or_empty(nv.get("server")),
+        "thread_id": _str_or_empty((main_thread or {}).get("id")),
+        "thread_key": _str_or_empty(nv.get("threadKey")),
+    }
+
+    comments = _fetch_comments(sess, w4)
     return detail, comments
 
 
@@ -954,6 +1065,80 @@ def fetch_home_videos(kind: str = "recommend") -> list:
                 "thumb": thumb,
             })
     return items
+
+
+# サムネイル・投稿者アイコンの取得サイズ上限（通常は数十KB程度）
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
+
+
+def fetch_image_bytes(url: str, max_bytes: int = MAX_IMAGE_BYTES,
+                      timeout: float = 8) -> bytes:
+    """画像をサイズ上限付きで取得する（取れなければ空の bytes）
+
+    ストリーミングで読み、上限を超えたら途中で打ち切って空を返す。
+    巨大な応答を全部メモリに載せないための保険。
+    """
+    if not url or max_bytes <= 0:
+        return b""
+    try:
+        with requests.get(url, timeout=timeout, stream=True) as res:
+            if res.status_code != 200:
+                return b""
+            try:
+                declared = int(res.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                declared = 0
+            if declared > max_bytes:
+                return b""
+            chunks = []
+            total = 0
+            for chunk in res.iter_content(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    return b""
+                chunks.append(chunk)
+            return b"".join(chunks)
+    except Exception:
+        return b""
+
+
+class BoundedCache:
+    """上限件数を超えたら古いものから少しずつ捨てる小さなキャッシュ
+
+    参照したものは新しい扱いになる（LRU）。dict と同じように
+    ``key in cache`` / ``cache[key]`` / ``cache[key] = value`` で使える。
+    """
+
+    def __init__(self, max_items: int = 400):
+        self.max_items = max(1, int(max_items))
+        self._items = OrderedDict()
+
+    def __contains__(self, key) -> bool:
+        return key in self._items
+
+    def __getitem__(self, key):
+        value = self._items[key]
+        self._items.move_to_end(key)
+        return value
+
+    def __setitem__(self, key, value):
+        self._items[key] = value
+        self._items.move_to_end(key)
+        while len(self._items) > self.max_items:
+            self._items.popitem(last=False)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def get(self, key, default=None):
+        if key not in self._items:
+            return default
+        return self[key]
+
+    def clear(self):
+        self._items.clear()
 
 
 def fetch_thumb_url_fallback(video_id: str) -> str:
