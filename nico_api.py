@@ -108,7 +108,7 @@ def save_config(cfg: dict) -> bool:
 
 # アプリのバージョン。リリースビルドでは release.yml がタグ（v1.2.3）から
 # この行を書き換えてからビルドする。
-APP_VERSION = "1.3.4"
+APP_VERSION = "1.3.5"
 
 GITHUB_REPO = "sepiosnatto/nico-player"
 RELEASES_LATEST_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
