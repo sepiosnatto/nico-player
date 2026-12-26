@@ -11,12 +11,39 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QPushButton, QScrollArea,
-    QSlider, QSpinBox, QVBoxLayout, QWidget,
+    QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 import nico_api
 import nico_ng
 import nico_vo
+
+
+def _log(line: str):
+    """コンソールを持たない起動でも落ちないように出す（失敗の記録用）"""
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+
+
+class _blocked_signals:
+    """with の間だけウィジェットの信号を止め、失敗しても必ず解除する
+
+    blockSignals(True) の後に例外が出ると信号が止まったままになり、
+    以後の操作が本体へ伝わらなくなるため、解除は finally で保証する。
+    """
+
+    def __init__(self, widget):
+        self._widget = widget
+
+    def __enter__(self):
+        self._widget.blockSignals(True)
+        return self._widget
+
+    def __exit__(self, *exc):
+        self._widget.blockSignals(False)
+        return False
 
 
 def _saved_verbose(host) -> bool:
@@ -28,7 +55,7 @@ def _saved_verbose(host) -> bool:
 
 
 class SettingsDialog(QDialog):
-    """設定: アカウント・最前面・文字サイズ・テーマ・再生・ログ・アップデートを1つの窓にまとめる"""
+    """設定: 基本・コメント・再生・ログ・アプリ情報のタブに分けてまとめる"""
 
     def __init__(self, host):
         super().__init__(host)
@@ -37,29 +64,31 @@ class SettingsDialog(QDialog):
         self.setMinimumWidth(440)
         self.setModal(False)
 
-        # 項目が増えても画面からはみ出さないよう、中身をスクロールできる箱に入れる。
-        # （小さい画面でも「閉じる」に届く）
+        # 設定項目が増えて1画面に収まらなくなったため、用途ごとにタブへ分ける。
+        # 各タブの中身はスクロールできる箱に入れ、小さい画面でも届くようにする。
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QFrame.NoFrame)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        content = QWidget()
-        self.scroll.setWidget(content)
-        outer.addWidget(self.scroll)
-        try:
-            screen = self.screen() or QApplication.primaryScreen()
-            if screen is not None:
-                self.scroll.setMaximumHeight(
-                    max(420, screen.availableGeometry().height() - 120))
-        except Exception:
-            pass
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs, 1)
 
-        root = QVBoxLayout(content)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(10)
+        def make_tab(title):
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            page = QWidget()
+            scroll.setWidget(page)
+            lay = QVBoxLayout(page)
+            lay.setContentsMargins(12, 12, 12, 12)
+            lay.setSpacing(10)
+            self.tabs.addTab(scroll, title)
+            return lay
+
+        basic_lay = make_tab("基本")
+        comment_lay = make_tab("コメント")
+        playback_lay = make_tab("再生・ログ")
+        info_tab_lay = make_tab("アプリ情報")
 
         # --- 1. アカウント ---
         acc_box = QGroupBox("アカウント")
@@ -76,7 +105,7 @@ class SettingsDialog(QDialog):
         self.login_btn.clicked.connect(self.host.open_login_dialog)
         acc_lay.addWidget(self.account_lbl)
         acc_lay.addWidget(self.login_btn)
-        root.addWidget(acc_box)
+        basic_lay.addWidget(acc_box)
 
         # --- 2. ウィンドウ ---
         win_box = QGroupBox("ウィンドウ")
@@ -87,7 +116,7 @@ class SettingsDialog(QDialog):
         )
         self.ontop_chk.toggled.connect(self.host.set_always_on_top)
         win_lay.addWidget(self.ontop_chk)
-        root.addWidget(win_box)
+        basic_lay.addWidget(win_box)
 
         # --- 3. コメント文字サイズ ---
         size_box = QGroupBox("コメント文字サイズ")
@@ -131,7 +160,7 @@ class SettingsDialog(QDialog):
         row3.addWidget(self.scale_slider, 1)
         row3.addWidget(self.scale_lbl)
         s_lay.addLayout(row3)
-        root.addWidget(size_box)
+        comment_lay.addWidget(size_box)
 
         # --- 4. コメント NG（共有 NG + 自分の NG）---
         # 公式のコメント非表示レベル（score のしきい値）と、自分の NG を
@@ -213,7 +242,7 @@ class SettingsDialog(QDialog):
         user_row.addWidget(self.ng_user_add_btn)
         user_row.addWidget(self.ng_user_del_btn)
         ng_lay.addLayout(user_row)
-        root.addWidget(ng_box)
+        comment_lay.addWidget(ng_box)
 
         # --- 4. テーマ ---
         theme_box = QGroupBox("テーマ")
@@ -233,7 +262,7 @@ class SettingsDialog(QDialog):
         t_row.addWidget(self.light_btn)
         t_row.addWidget(self.dark_btn)
         t_lay.addLayout(t_row)
-        root.addWidget(theme_box)
+        basic_lay.addWidget(theme_box)
 
         # --- 5. 再生（GPU） ---
         # 「やっぱり重たい、本当に GPU になってる？」に、ターミナルを見なくても
@@ -320,7 +349,7 @@ class SettingsDialog(QDialog):
         self.diag_lbl.setToolTip(self.diag_detail_lbl.toolTip())
         g_lay.addWidget(self.diag_lbl)
         g_lay.addWidget(self.diag_detail_lbl)
-        root.addWidget(gpu_box)
+        playback_lay.addWidget(gpu_box)
 
         # --- 6. ログ（切り分け用） ---
         # 「特定の秒数で映像だけ止まる」の原因を調べるとき、ターミナルを開かずに
@@ -343,7 +372,7 @@ class SettingsDialog(QDialog):
         self.verbose_path_lbl.setWordWrap(True)
         self.verbose_path_lbl.setStyleSheet("color: #888888; font-size: 11px;")
         log_lay.addWidget(self.verbose_path_lbl)
-        root.addWidget(log_box)
+        playback_lay.addWidget(log_box)
 
         # --- 7. アプリ情報 / アップデート ---
         info_box = QGroupBox("アプリ情報")
@@ -393,24 +422,26 @@ class SettingsDialog(QDialog):
         self.update_status_lbl = QLabel("")
         self.update_status_lbl.setWordWrap(True)
         info_lay.addWidget(self.update_status_lbl)
-        root.addWidget(info_box)
+        info_tab_lay.addWidget(info_box)
 
-        root.addStretch(1)
+        for lay in (basic_lay, comment_lay, playback_lay, info_tab_lay):
+            lay.addStretch(1)
         close_row = QHBoxLayout()
+        close_row.setContentsMargins(12, 8, 12, 12)
         close_row.addStretch(1)
         self.close_btn = QPushButton("閉じる")
         self.close_btn.setFixedHeight(28)
         self.close_btn.setCursor(Qt.PointingHandCursor)
         self.close_btn.clicked.connect(self.hide)
         close_row.addWidget(self.close_btn)
-        root.addLayout(close_row)
+        outer.addLayout(close_row)
 
         self.sync_from_host()
-        # 中身がなるべく収まる高さで開く（画面に収まらない分はスクロール）
+        # 一番背の高いタブ（コメント）がなるべく収まる高さで開く
+        # （画面に収まらない分はタブ内スクロール）
         try:
-            root.activate()
-            want_w = max(460, content.sizeHint().width())
-            want_h = max(480, content.sizeHint().height())
+            want_w = 476
+            want_h = 720
             screen = self.screen() or QApplication.primaryScreen()
             limit = 800
             if screen is not None:
@@ -429,18 +460,21 @@ class SettingsDialog(QDialog):
         self.update_account(getattr(self.host, "_login_status", ""))
         self.update_theme(self.host.config.get("theme", "light"))
         try:
-            self.font_spin.blockSignals(True)
-            self.font_spin.setValue(getattr(self.host, "comment_font_size", 13))
-            self.font_spin.blockSignals(False)
-            self.scale_slider.blockSignals(True)
-            self.scale_slider.setValue(max(7, min(15, int(round(self.host.danmaku_scale * 10)))))
-            self.scale_slider.blockSignals(False)
+            with _blocked_signals(self.font_spin):
+                self.font_spin.setValue(getattr(self.host, "comment_font_size", 13))
+        except Exception as e:
+            _log(f"[settings] コメント欄サイズの同期に失敗: {e}")
+        try:
+            with _blocked_signals(self.scale_slider):
+                self.scale_slider.setValue(max(7, min(15, int(round(self.host.danmaku_scale * 10)))))
             self.scale_lbl.setText(f"{self.scale_slider.value() * 10}%")
-        except Exception:
-            pass
-        self.ontop_chk.blockSignals(True)
-        self.ontop_chk.setChecked(bool(getattr(self.host, "_on_top", False)))
-        self.ontop_chk.blockSignals(False)
+        except Exception as e:
+            _log(f"[settings] 弾幕スケールの同期に失敗: {e}")
+        try:
+            with _blocked_signals(self.ontop_chk):
+                self.ontop_chk.setChecked(bool(getattr(self.host, "_on_top", False)))
+        except Exception as e:
+            _log(f"[settings] 最前面チェックの同期に失敗: {e}")
         # コメント NG（共有 NG レベル・NG ワード・NG ユーザーID）
         self.refresh_ng_lists()
         # 直近の再生のデコーダ情報（再生していなければ「未再生」）
@@ -460,9 +494,8 @@ class SettingsDialog(QDialog):
             enabled = getattr(self.host, "mpv_verbose", None)
             if enabled is None:
                 enabled = self.host.config.get("mpv_verbose_log", False)
-            self.verbose_chk.blockSignals(True)
-            self.verbose_chk.setChecked(bool(enabled))
-            self.verbose_chk.blockSignals(False)
+            with _blocked_signals(self.verbose_chk):
+                self.verbose_chk.setChecked(bool(enabled))
             if bool(enabled):
                 path_fn = getattr(self.host, "_verbose_log_path", None)
                 path = path_fn() if callable(path_fn) else "nico_verbose.log"
@@ -470,40 +503,45 @@ class SettingsDialog(QDialog):
             else:
                 self.verbose_path_lbl.setText(
                     "チェックすると、nico_verbose.log（アプリと同じフォルダ）に書き出します。")
-        except Exception:
-            pass
+        except Exception as e:
+            _log(f"[settings] 詳細ログチェックの同期に失敗: {e}")
         # デコード方式のコンボも本体側の値に合わせる
         try:
             index = self.vo_combo.findData(getattr(self.host, "vo_mode", "auto"))
             if index >= 0:
-                self.vo_combo.blockSignals(True)
-                self.vo_combo.setCurrentIndex(index)
-                self.vo_combo.blockSignals(False)
-        except Exception:
-            pass
+                with _blocked_signals(self.vo_combo):
+                    self.vo_combo.setCurrentIndex(index)
+        except Exception as e:
+            _log(f"[settings] 映像出力コンボの同期に失敗: {e}")
         try:
             index = self.hwdec_combo.findData(getattr(self.host, "hwdec_mode", "auto"))
             if index >= 0:
-                self.hwdec_combo.blockSignals(True)
-                self.hwdec_combo.setCurrentIndex(index)
-                self.hwdec_combo.blockSignals(False)
-        except Exception:
-            pass
+                with _blocked_signals(self.hwdec_combo):
+                    self.hwdec_combo.setCurrentIndex(index)
+        except Exception as e:
+            _log(f"[settings] デコーダコンボの同期に失敗: {e}")
         try:
             self.version_lbl.setText(f"バージョン: v{nico_api.CURRENT_VERSION}")
-            self.auto_update_chk.blockSignals(True)
-            self.auto_update_chk.setChecked(
-                bool(self.host.config.get("check_updates_on_startup", True))
-            )
-            self.auto_update_chk.blockSignals(False)
-            self.auto_download_chk.blockSignals(True)
-            self.auto_download_chk.setChecked(
-                bool(self.host.config.get("auto_update_on_startup", True))
-            )
-            self.auto_download_chk.blockSignals(False)
+        except Exception as e:
+            _log(f"[settings] バージョン表示の同期に失敗: {e}")
+        try:
+            with _blocked_signals(self.auto_update_chk):
+                self.auto_update_chk.setChecked(
+                    bool(self.host.config.get("check_updates_on_startup", True))
+                )
+        except Exception as e:
+            _log(f"[settings] アップデート確認チェックの同期に失敗: {e}")
+        try:
+            with _blocked_signals(self.auto_download_chk):
+                self.auto_download_chk.setChecked(
+                    bool(self.host.config.get("auto_update_on_startup", True))
+                )
+        except Exception as e:
+            _log(f"[settings] 自動アップデートチェックの同期に失敗: {e}")
+        try:
             self._sync_auto_download_state()
-        except Exception:
-            pass
+        except Exception as e:
+            _log(f"[settings] 自動アップデート可否の同期に失敗: {e}")
         # 開く前に確認が終わっていても、最新の状態をそのまま出す
         updater = getattr(self.host, "updater", None)
         if updater is not None:
@@ -566,12 +604,9 @@ class SettingsDialog(QDialog):
     def update_theme(self, theme: str):
         dark = theme == "dark"
         self.theme_state_lbl.setText("現在: ダーク" if dark else "現在: ライト")
-        self.light_btn.blockSignals(True)
-        self.dark_btn.blockSignals(True)
-        self.light_btn.setChecked(not dark)
-        self.dark_btn.setChecked(dark)
-        self.light_btn.blockSignals(False)
-        self.dark_btn.blockSignals(False)
+        with _blocked_signals(self.light_btn), _blocked_signals(self.dark_btn):
+            self.light_btn.setChecked(not dark)
+            self.dark_btn.setChecked(dark)
 
     def update_playback_diag(self, summary: str, detail: str = ""):
         """⚙ の「再生（GPU）」欄を更新する（本体の再生開始時に呼ばれる）"""
@@ -585,12 +620,38 @@ class SettingsDialog(QDialog):
         """映像出力のコンボが変わったら設定に保存し、再起動の注記を出す"""
         try:
             mode = self.vo_combo.itemData(index)
-        except Exception:
-            return
+        except Exception as e:
+            _log(f"[settings] 映像出力コンボの値取得に失敗: {e}")
+            mode = None
         setter = getattr(self.host, "set_vo_mode", None)
         if not (mode and callable(setter)):
+            # コンボだけ新しい値に見えて保存・適用されていない状態にしない
+            _log("[settings] 映像出力の変更を適用できませんでした"
+                 "（表示を本体の値へ戻します）")
+            try:
+                self.sync_from_host()
+            except Exception as e:
+                _log(f"[settings] 映像出力コンボを戻せませんでした: {e}")
+            try:
+                self.vo_note_lbl.setText(
+                    "※映像出力の変更に失敗しました。表示は元の値に戻しています。")
+            except Exception:
+                pass
             return
-        setter(mode)
+        try:
+            setter(mode)
+        except Exception as e:
+            _log(f"[settings] 映像出力の変更に失敗: {e}")
+            try:
+                self.sync_from_host()
+            except Exception as e2:
+                _log(f"[settings] 映像出力コンボを戻せませんでした: {e2}")
+            try:
+                self.vo_note_lbl.setText(
+                    "※映像出力の変更に失敗しました。表示は元の値に戻しています。")
+            except Exception:
+                pass
+            return
         # 再起動して初めて反映されるので、変えたことが分かる文にする
         try:
             label = self.vo_combo.itemText(index)
@@ -604,20 +665,59 @@ class SettingsDialog(QDialog):
         """デコード方式のコンボが変わったら本体に即時適用してもらう"""
         try:
             mode = self.hwdec_combo.itemData(index)
-        except Exception:
-            return
+        except Exception as e:
+            _log(f"[settings] デコーダコンボの値取得に失敗: {e}")
+            mode = None
         setter = getattr(self.host, "set_hwdec", None)
         if mode and callable(setter):
-            setter(mode)
+            try:
+                setter(mode)
+                return
+            except Exception as e:
+                _log(f"[settings] デコーダの変更に失敗: {e}")
+        else:
+            _log("[settings] デコーダの変更を適用できませんでした"
+                 "（表示を本体の値へ戻します）")
+        # コンボだけ新しい値に見えて実状態と食い違う状態にしない
+        try:
+            self.sync_from_host()
+        except Exception as e:
+            _log(f"[settings] デコーダコンボを戻せませんでした: {e}")
+
+    def _resync_verbose_check(self):
+        """詳細ログのチェックを本体の現在値へ戻す（信号を止めて再同期）"""
+        enabled = getattr(self.host, "mpv_verbose", None)
+        if enabled is None:
+            config = getattr(self.host, "config", None) or {}
+            enabled = config.get("mpv_verbose_log", False)
+        with _blocked_signals(self.verbose_chk):
+            self.verbose_chk.setChecked(bool(enabled))
 
     def _on_verbose_changed(self, enabled: bool):
         """詳細ログのチェックが変わったら、保存と即時反映を本体に頼む"""
         setter = getattr(self.host, "set_mpv_verbose", None)
         if not callable(setter):
+            _log("[settings] 詳細ログの変更を適用できませんでした"
+                 "（表示を本体の値へ戻します）")
+            try:
+                self._resync_verbose_check()
+            except Exception as e:
+                _log(f"[settings] 詳細ログチェックを戻せませんでした: {e}")
             return
         try:
             setter(bool(enabled))
-        except Exception:
+        except Exception as e:
+            # setter が途中まで適用している可能性もあるので本体から読み直す
+            _log(f"[settings] 詳細ログの変更に失敗: {e}")
+            try:
+                self._resync_verbose_check()
+            except Exception as e2:
+                _log(f"[settings] 詳細ログチェックを戻せませんでした: {e2}")
+            try:
+                self.verbose_path_lbl.setText(
+                    "詳細ログの設定に失敗しました。表示は本体の値に戻しています。")
+            except Exception:
+                pass
             return
         try:
             path_fn = getattr(self.host, "_verbose_log_path", None)
@@ -645,19 +745,22 @@ class SettingsDialog(QDialog):
             else:
                 settings = nico_ng.ng_settings_from_config(
                     getattr(self.host, "config", {}))
-        except Exception:
-            settings = nico_ng.ng_settings_from_config({})
+        except Exception as e:
+            # 空設定に差し替えると「NGが全部消えた」ように見えるので、
+            # 今の表示を残して理由だけ記録する
+            _log(f"[settings] NG設定の取得に失敗（表示はそのまま）: {e}")
+            return
         if not isinstance(settings, dict):
-            settings = nico_ng.ng_settings_from_config({})
+            _log("[settings] NG設定の形式が想定と違います（表示はそのまま）")
+            return
 
         try:
             index = self.ng_level_combo.findData(settings.get("level"))
             if index >= 0:
-                self.ng_level_combo.blockSignals(True)
-                self.ng_level_combo.setCurrentIndex(index)
-                self.ng_level_combo.blockSignals(False)
-        except Exception:
-            pass
+                with _blocked_signals(self.ng_level_combo):
+                    self.ng_level_combo.setCurrentIndex(index)
+        except Exception as e:
+            _log(f"[settings] 共有NGレベルコンボの同期に失敗: {e}")
 
         for widget, items in ((self.ng_word_list, settings.get("words") or []),
                               (self.ng_user_list, settings.get("user_ids") or [])):
@@ -672,11 +775,24 @@ class SettingsDialog(QDialog):
         """共有 NG レベルのコンボが変わったら、本体に即時反映してもらう"""
         try:
             level = self.ng_level_combo.itemData(index)
-        except Exception:
-            return
+        except Exception as e:
+            _log(f"[settings] 共有NGレベルコンボの値取得に失敗: {e}")
+            level = None
         setter = getattr(self.host, "set_shared_ng_level", None)
         if level and callable(setter):
-            setter(level)
+            try:
+                setter(level)
+                return
+            except Exception as e:
+                _log(f"[settings] 共有NGレベルの変更に失敗: {e}")
+        else:
+            _log("[settings] 共有NGレベルの変更を適用できませんでした"
+                 "（表示を本体の値へ戻します）")
+        # コンボだけ新しい値に見えて実状態と食い違う状態にしない
+        try:
+            self.refresh_ng_lists()
+        except Exception as e:
+            _log(f"[settings] 共有NGレベルコンボを戻せませんでした: {e}")
 
     def _selected_text(self, widget) -> str:
         try:

@@ -474,12 +474,13 @@ def parse_domand_master_playlist(text, videos, audios):
     return video_url, audio_url
 
 
-def _domand_from_watch_page(sess, video_id, headers):
+def _domand_from_watch_page(sess, video_id, headers, diag=None):
     """視聴ページの server-response から domand 情報を取り出す（予備経路）
 
     api/watch/v3 で media が返らない購入者限定動画でも、ブラウザで見られる
     なら視聴ページ側には再生データが入っていることがある。
     戻り値は (data, domand) または (None, None)。
+    diag（リスト）を渡すと、失敗理由を診断文字列用に追記する。
     """
     try:
         res = sess.get(f"https://www.nicovideo.jp/watch/{video_id}",
@@ -494,8 +495,11 @@ def _domand_from_watch_page(sess, video_id, headers):
         domand = ((data.get("media") or {}).get("domand") or {})
         if domand.get("accessRightKey"):
             return data, domand
-    except Exception:
-        pass
+        if diag is not None:
+            diag.append("watch_page=domandなし")
+    except Exception as e:
+        if diag is not None:
+            diag.append(f"watch_page={_short_error(e)}")
     return None, None
 
 
@@ -514,11 +518,13 @@ def _find_video_ids(obj, found=None):
     return found
 
 
-def _find_danime_linked_video(sess, video_id, headers):
+def _find_danime_linked_video(sess, video_id, headers, diag=None):
     """購入者限定動画に対応する dアニメ支店会員版の動画IDを探す
 
     公式視聴ページが叩く channelVideoDAnimeLinks API を使う。
     入会済み（isChannelMember）で linkedVideoId があればそれを返す。
+    diag（リスト）を渡すと、確認自体の失敗理由を診断文字列用に追記する
+    （「入会していない」と「確認できなかった」を区別するため）。
     """
     try:
         res = sess.get(
@@ -529,8 +535,9 @@ def _find_danime_linked_video(sess, video_id, headers):
             linked = item.get("linkedVideoId") or ""
             if linked and linked != video_id and item.get("isChannelMember"):
                 return linked
-    except Exception:
-        pass
+    except Exception as e:
+        if diag is not None:
+            diag.append(f"danime_link={_short_error(e)}")
     return ""
 
 
@@ -579,9 +586,11 @@ def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
     audios = domand.get("audios") or []
     access_key = domand.get("accessRightKey") or ""
     track_id = ((data.get("client") or {}).get("watchTrackId") or "")
+    fallback_diag = []
     if not (videos and audios and access_key and track_id):
         # api/watch で駄目なら視聴ページ側の埋め込みデータを試す
-        page_data, page_domand = _domand_from_watch_page(sess, video_id, headers)
+        page_data, page_domand = _domand_from_watch_page(
+            sess, video_id, headers, diag=fallback_diag)
         if page_domand:
             data, domand = page_data, page_domand
             videos = domand.get("videos") or []
@@ -590,7 +599,8 @@ def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
             track_id = ((data.get("client") or {}).get("watchTrackId") or "")
     if not (videos and audios and access_key and track_id):
         # dアニメ支店入会済みなら会員版動画へ自動切り替え（コメントは元IDのまま）
-        linked = (_find_danime_linked_video(sess, video_id, headers)
+        linked = (_find_danime_linked_video(sess, video_id, headers,
+                                            diag=fallback_diag)
                   if _danime_depth < DANIME_LINK_MAX_DEPTH else "")
         if linked:
             return resolve_stream_domand(
@@ -631,7 +641,8 @@ def resolve_stream_domand(watch_url: str, cookiefile: Optional[str] = None,
                  f"external={str(data.get('external'))[:400]} "
                  f"waku={str(data.get('waku'))[:200]} "
                  f"marquee={str(data.get('marquee'))[:200]} "
-                 f"baseVideo={data.get('baseVideo')}")
+                 f"baseVideo={data.get('baseVideo')} "
+                 f"fallback={' '.join(fallback_diag) or 'なし'}")
         raise StreamResolveError(
             "domand: 再生データが返りませんでした"
             + (f"（{reason}）" if reason else "")
@@ -715,8 +726,14 @@ def find_external_ytdlp(which=None, isfile=None) -> Optional[str]:
             try:
                 cwd = os.path.abspath(os.getcwd())
             except Exception:
-                cwd = ""
-            if found_dir != cwd or found_dir in trusted_dirs:
+                # カレントが分からないときは「カレントでない」と断定できない。
+                # PATH 経由の候補は信頼できる置き場所にある場合だけ採用する
+                # （fail-closed。開いたフォルダの yt-dlp.exe を拾わないため）
+                cwd = None
+            if cwd is None:
+                if found_dir in trusted_dirs:
+                    return found
+            elif found_dir != cwd or found_dir in trusted_dirs:
                 return found
     except Exception:
         pass
@@ -839,9 +856,15 @@ def apply_to_player(player, stream: StreamInfo, log=None) -> bool:
     else:
         ok = _set_prop(player, "audio-files", [])
 
-    _set_prop(player, "user-agent", user_agent or "")
-    _set_prop(player, "referrer", referer or "")
+    # Cookie を含むヘッダが入らないと 403 で再生失敗し、原因が残らない。
+    # 失敗は名前だけログに残す（値＝Cookie 等は出さない）
+    if not _set_prop(player, "user-agent", user_agent or ""):
+        log("[stream] user-agent を設定できませんでした")
+    if not _set_prop(player, "referrer", referer or ""):
+        log("[stream] referrer を設定できませんでした")
 
     fields = [f"{k}: {v}" for k, v in headers.items() if v not in (None, "")]
-    _set_prop(player, "http-header-fields", fields if fields else [])
+    if not _set_prop(player, "http-header-fields", fields if fields else []):
+        names = ", ".join(sorted(headers)) or "なし"
+        log(f"[stream] http-header-fields を設定できませんでした（項目: {names}）")
     return ok

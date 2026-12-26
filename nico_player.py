@@ -361,9 +361,10 @@ def _find_ffmpeg():
                 # コピーできなくても元のパスを渡しておく（結合はできる）
                 pass
             return src
-    except Exception:
-        # imageio-ffmpeg 未導入・取得失敗時は「見つからない」扱いにする
-        pass
+    except Exception as e:
+        # imageio-ffmpeg 未導入・取得失敗時は「見つからない」扱いにするが、
+        # 後段のエラーだけでは原因が分からないので理由を残す
+        _log(f"[ffmpeg] imageio-ffmpeg から取得できませんでした: {e}")
     return None
 
 
@@ -373,6 +374,32 @@ def _log(line: str):
         print(line, flush=True)
     except Exception:
         pass
+
+
+def _notify_comment_status(host, text: str, error: bool = True):
+    """投稿バーの状態表示で利用者に知らせる（既存の表示手段を使う）
+
+    表示部品がまだ無い・表示更新自体が失敗する場合は何もしない
+    （通知の失敗で本処理を止めない。理由は呼び出し側で _log 済み）。
+    """
+    notify = getattr(host, "_set_comment_status", None)
+    if not callable(notify) or getattr(host, "comment_status_lbl", None) is None:
+        return
+    try:
+        notify(text, error=error, auto_clear=True)
+    except Exception:
+        pass
+
+
+def _notify_config_save_failed(host, detail: str = ""):
+    """設定保存の失敗をログと状態表示で知らせる
+
+    save_config は例外を投げず False を返すので、呼び出し側は戻り値を見て
+    ここへ回す（保存できたつもりで次回起動時に戻る事故を防ぐ）。
+    """
+    _log(detail or "[config] 設定を保存できませんでした"
+                   "（次回起動時に元の値へ戻ります）")
+    _notify_comment_status(host, "設定を保存できませんでした")
 
 
 class YtdlLogger:
@@ -1686,8 +1713,8 @@ class NicoPlayerWindow(QMainWindow):
         # 保存してあった再生速度をもう一度入れておく（前回の速度で始まる）
         try:
             self.player.speed = self.playback_speed
-        except Exception:
-            pass
+        except Exception as e:
+            _log(f"[speed] 保存済み再生速度の初期適用に失敗: {e}")
         self._apply_mpv_ytdl_options()
         # 詳細ログが要求されていれば、mpv のログ要求を v まで上げる
         # （--verbose で起動しただけ／設定に保存してあった場合の両方）
@@ -1814,8 +1841,9 @@ class NicoPlayerWindow(QMainWindow):
             opts += f",cookies={nico_api.COOKIES_TXT_PATH}"
         try:
             self.player["ytdl-raw-options"] = opts
-        except Exception:
-            pass
+        except Exception as e:
+            # Cookie パス等を含むので値は出さず、失敗だけ残す
+            _log(f"[mpv] ytdl-raw-options を設定できませんでした: {e}")
 
     def refresh_login_status(self):
         if self.captured_cookies:
@@ -1849,7 +1877,8 @@ class NicoPlayerWindow(QMainWindow):
     def set_check_updates_on_startup(self, enabled: bool):
         """設定の「起動時にアップデートを確認する」を保存する"""
         self.config["check_updates_on_startup"] = bool(enabled)
-        nico_api.save_config(self.config)
+        if nico_api.save_config(self.config) is False:
+            _notify_config_save_failed(self)
 
     def set_auto_update_on_startup(self, enabled: bool):
         """設定の「起動時に自動でアップデートする」を保存する
@@ -1858,7 +1887,8 @@ class NicoPlayerWindow(QMainWindow):
         この設定がオンでも自動更新は起きない（設定画面でチェックを外せない）。
         """
         self.config["auto_update_on_startup"] = bool(enabled)
-        nico_api.save_config(self.config)
+        if nico_api.save_config(self.config) is False:
+            _notify_config_save_failed(self)
 
     def check_for_updates(self, manual: bool = True):
         """GitHub Releases に新しいバージョンがあるか調べる（バックグラウンド）
@@ -2010,7 +2040,10 @@ class NicoPlayerWindow(QMainWindow):
         """このリリースで使う zip（軽量更新 / フル版）を選ぶ"""
         try:
             local = nico_api.load_installed_runtime_compat()
-        except Exception:
+        except Exception as e:
+            # 安全側（フル版zip）に倒れるが、毎回フル版になる理由を残す
+            _log(f"[update] 土台世代を読み取れませんでした"
+                 f"（フル版zipで更新します）: {e}")
             local = ""
         return nico_updater.select_update_asset(release, local)
 
@@ -2167,7 +2200,8 @@ class NicoPlayerWindow(QMainWindow):
         self.comment_font_size = pt
         self.panel.set_comment_font_size(pt)
         self.config["comment_font_size"] = pt
-        nico_api.save_config(self.config)
+        if nico_api.save_config(self.config) is False:
+            _notify_config_save_failed(self)
 
     def set_danmaku_scale(self, percent: int):
         """動画上の弾幕サイズ（%）を保存し、再生中の動画へも即反映する"""
@@ -2177,7 +2211,8 @@ class NicoPlayerWindow(QMainWindow):
             return
         percent = max(50, min(200, percent))
         self.config["danmaku_scale"] = round(percent / 100.0, 2)
-        nico_api.save_config(self.config)
+        if nico_api.save_config(self.config) is False:
+            _notify_config_save_failed(self)
         self._regenerate_danmaku()
 
     def _regenerate_danmaku(self):
@@ -2186,10 +2221,7 @@ class NicoPlayerWindow(QMainWindow):
         NG（共有 NG・NGワード・NGユーザーID）で隠すコメントはここで外すので、
         NG を追加・変更したときも弾幕だけが先に消え残ることがない。
         """
-        try:
-            comments = self.visible_comments()
-        except Exception:
-            comments = self.current_comments or []
+        comments = self._visible_comments_or_notify()
         path = self._play_ass_path
         if not path or not self.current_comments:
             # まだ何も読み込んでいない（弾幕を作る元がない）
@@ -2211,13 +2243,19 @@ class NicoPlayerWindow(QMainWindow):
         self._reload_sub_titles()
 
     def _reload_sub_titles(self):
-        """mpv に ASS を読み直させる（sub-reload が使えなければ sub-files 再設定）"""
+        """mpv に ASS を読み直させる（sub-reload が使えなければ sub-files 再設定）
+
+        最終手段まで失敗すると NG・サイズ変更が弾幕に反映されないままに
+        なるので、ログと状態表示で知らせ、次回の作り直しで再試行する印
+        （_danmaku_reload_pending）を残す。
+        """
         for call in (
             lambda: self.player.command("sub-reload"),
             lambda: self.player.sub_reload(),
         ):
             try:
                 call()
+                self._danmaku_reload_pending = False
                 return
             except Exception:
                 continue
@@ -2225,8 +2263,11 @@ class NicoPlayerWindow(QMainWindow):
             self.player["sub-files"] = [self._play_ass_path]
             self.player.sub_visibility = self.danmaku_btn.isChecked()
             self.player.sid = 1
-        except Exception:
-            pass
+            self._danmaku_reload_pending = False
+        except Exception as e:
+            self._danmaku_reload_pending = True
+            _log(f"[danmaku] 弾幕の読み直しに失敗（次回の作り直しで再試行）: {e}")
+            _notify_comment_status(self, "弾幕の更新に失敗しました")
 
     # --- コメント NG（共有 NG レベル + 自分の NGワード / NGユーザーID）---
     def _ensure_ng_config(self):
@@ -2240,7 +2281,8 @@ class NicoPlayerWindow(QMainWindow):
                 self.config[key] = value
                 changed = True
         if changed:
-            nico_api.save_config(self.config)
+            if nico_api.save_config(self.config) is False:
+                _notify_config_save_failed(self)
 
     def ng_settings(self) -> dict:
         """いまの NG 設定（レベル・NGワード・NGユーザーID）"""
@@ -2254,14 +2296,31 @@ class NicoPlayerWindow(QMainWindow):
             source or [], level=settings["level"],
             ng_words=settings["words"], ng_user_ids=settings["user_ids"])
 
+    def _visible_comments_or_notify(self, comments=None) -> list:
+        """NG 絞り込みを通したコメントを返す。失敗したら全件＋ログ＋状態表示
+
+        絞り込みに失敗したまま無言で全件出すと、隠したはずのコメントが
+        弾幕・一覧に出ていることに気づけない。失敗は必ず知らせ、
+        次に成功したら表示を消す。
+        """
+        source = self.current_comments if comments is None else comments
+        try:
+            visible = self.visible_comments(source)
+        except Exception as e:
+            _log(f"[ng] NG絞り込みに失敗したため全件表示します: {e}")
+            self._ng_filter_failed = True
+            _notify_comment_status(
+                self, "NG絞り込みに失敗したため全件表示中です")
+            return list(source or [])
+        if getattr(self, "_ng_filter_failed", False):
+            self._ng_filter_failed = False
+            _notify_comment_status(self, "", error=False)
+        return visible
+
     def _apply_comment_filter(self):
         """NG 設定が変わったとき、コメント欄と弾幕の両方を今の設定で描き直す"""
         all_comments = self.current_comments or []
-        try:
-            visible = self.visible_comments(all_comments)
-        except Exception as e:
-            _log(f"[ng] コメントの絞り込みに失敗: {e}")
-            visible = list(all_comments)
+        visible = self._visible_comments_or_notify(all_comments)
         try:
             self.panel.set_comments(
                 visible, hidden_count=len(all_comments) - len(visible))
@@ -2276,14 +2335,15 @@ class NicoPlayerWindow(QMainWindow):
         if callable(refresh):
             try:
                 refresh()
-            except Exception:
-                pass
+            except Exception as e:
+                _log(f"[ng] 設定画面のNG一覧リフレッシュに失敗: {e}")
 
     def set_shared_ng_level(self, level):
         """共有 NG（コメントスコアのしきい値）レベルを変えて即反映する"""
         level = nico_ng.normalize_shared_ng_level(level)
         self.config[nico_ng.CONFIG_LEVEL_KEY] = level
-        nico_api.save_config(self.config)
+        if nico_api.save_config(self.config) is False:
+            _notify_config_save_failed(self)
         self._apply_comment_filter()
 
     def add_ng_word(self, word) -> bool:
@@ -2295,7 +2355,8 @@ class NicoPlayerWindow(QMainWindow):
         if word.casefold() not in [w.casefold() for w in words]:
             words.append(word)
         self.config[nico_ng.CONFIG_WORDS_KEY] = words
-        nico_api.save_config(self.config)
+        if nico_api.save_config(self.config) is False:
+            _notify_config_save_failed(self)
         self._apply_comment_filter()
         self._refresh_settings_ng()
         return True
@@ -2310,7 +2371,8 @@ class NicoPlayerWindow(QMainWindow):
         if kept == words:
             return False
         self.config[nico_ng.CONFIG_WORDS_KEY] = kept
-        nico_api.save_config(self.config)
+        if nico_api.save_config(self.config) is False:
+            _notify_config_save_failed(self)
         self._apply_comment_filter()
         self._refresh_settings_ng()
         return True
@@ -2325,7 +2387,8 @@ class NicoPlayerWindow(QMainWindow):
         if user_id not in users:
             users.append(user_id)
         self.config[nico_ng.CONFIG_USER_IDS_KEY] = users
-        nico_api.save_config(self.config)
+        if nico_api.save_config(self.config) is False:
+            _notify_config_save_failed(self)
         self._apply_comment_filter()
         self._refresh_settings_ng()
         return True
@@ -2340,7 +2403,8 @@ class NicoPlayerWindow(QMainWindow):
         if kept == users:
             return False
         self.config[nico_ng.CONFIG_USER_IDS_KEY] = kept
-        nico_api.save_config(self.config)
+        if nico_api.save_config(self.config) is False:
+            _notify_config_save_failed(self)
         self._apply_comment_filter()
         self._refresh_settings_ng()
         return True
@@ -2349,7 +2413,8 @@ class NicoPlayerWindow(QMainWindow):
         """テーマを指定して切替（設定にも保存し、設定ウィンドウにも反映）"""
         theme = "dark" if theme == "dark" else "light"
         self.config["theme"] = theme
-        nico_api.save_config(self.config)
+        if nico_api.save_config(self.config) is False:
+            _notify_config_save_failed(self)
         self.apply_theme(theme)
 
     def _ensure_web_profile(self):
@@ -2737,10 +2802,7 @@ class NicoPlayerWindow(QMainWindow):
         self._apply_mpv_ytdl_options()
         # 復帰時に設定した start（開始位置）が残っていると通常再生が途中から
         # 始まってしまうので、新規読み込み時は必ずデフォルトに戻す
-        try:
-            self.player["start"] = "none"
-        except Exception:
-            pass
+        self._set_player_start("none", "新規読み込み時のリセット")
 
         # ASS は世代ごとのファイルへ書く。遅れた旧ワーカーが新動画用の
         # ASS を上書きすることがない
@@ -2879,9 +2941,11 @@ class NicoPlayerWindow(QMainWindow):
         if persist:
             try:
                 self.config["mpv_verbose_log"] = enabled
-                nico_api.save_config(self.config)
+                if nico_api.save_config(self.config) is False:
+                    _notify_config_save_failed(self)
             except Exception as e:
-                print(f"[verbose] 設定を保存できませんでした: {e}", flush=True)
+                _notify_config_save_failed(
+                    self, f"[verbose] 設定を保存できませんでした: {e}")
         if enabled:
             self._trim_verbose_log()
         ok = self._apply_mpv_loglevel()
@@ -3031,8 +3095,9 @@ class NicoPlayerWindow(QMainWindow):
                 else:
                     self.player.command("vf", "clr")
                 return True
-            except Exception:
-                print(f"[mpv:fps] vf={value!r} を設定できませんでした: {e}", flush=True)
+            except Exception as e2:
+                _log(f"[mpv:fps] vf={value!r} を設定できませんでした: "
+                     f"{e2}（最初の方式: {e}）")
                 return False
 
     def _source_fps(self, diag: dict = None):
@@ -3087,7 +3152,8 @@ class NicoPlayerWindow(QMainWindow):
             return False
         try:
             diag = self.collect_playback_diag()
-        except Exception:
+        except Exception as e:
+            _log(f"[mpv:fps] 診断取得に失敗したため低fps対策をスキップ: {e}")
             diag = {}
         return self._apply_low_fps_boost(self._source_fps(diag))
 
@@ -3120,9 +3186,11 @@ class NicoPlayerWindow(QMainWindow):
         self.hwdec_mode = mode
         try:
             self.config["hwdec"] = mode
-            nico_api.save_config(self.config)
+            if nico_api.save_config(self.config) is False:
+                _notify_config_save_failed(self)
         except Exception as e:
-            print(f"[mpv:hwdec] 設定を保存できませんでした: {e}", flush=True)
+            _notify_config_save_failed(
+                self, f"[mpv:hwdec] 設定を保存できませんでした: {e}")
         try:
             # hwdec は実行中に変えられる。デコーダは次に映像を開き直したとき
             # （再生開始・シーク）から切り替わる。player["hwdec"] は
@@ -3134,7 +3202,9 @@ class NicoPlayerWindow(QMainWindow):
                 self.player["hwdec"] = mode
             print(f"[mpv:hwdec] デコーダを hwdec={mode} に変更（次の再生・シークから反映）", flush=True)
         except Exception as e:
-            print(f"[mpv:hwdec] 再生中の変更に失敗（次回起動から適用）: {e}", flush=True)
+            _log(f"[mpv:hwdec] 再生中の変更に失敗（次回起動から適用）: {e}")
+            _notify_comment_status(
+                self, "デコーダの変更は次回起動から反映されます")
 
     def _load_vo_mode(self) -> str:
         """nico_config.json の vo_mode を読み、知らない値なら既定の auto に戻す"""
@@ -3154,9 +3224,11 @@ class NicoPlayerWindow(QMainWindow):
         self.vo_mode = mode
         try:
             self.config["vo_mode"] = mode
-            nico_api.save_config(self.config)
+            if nico_api.save_config(self.config) is False:
+                _notify_config_save_failed(self)
         except Exception as e:
-            print(f"[mpv:vo] 設定を保存できませんでした: {e}", flush=True)
+            _notify_config_save_failed(
+                self, f"[mpv:vo] 設定を保存できませんでした: {e}")
         vo_detail = " ".join(f"{k}={v}" for k, v in vo_kwargs(mode).items()) or "vo 指定なし"
         print(f"[mpv:vo] 映像出力を {mode} に変更（{vo_detail} / 次回起動から反映）",
               flush=True)
@@ -3368,7 +3440,8 @@ class NicoPlayerWindow(QMainWindow):
             return
         try:
             diag = self.collect_playback_diag()
-        except Exception:
+        except Exception as e:
+            _log(f"[mpv:diag] 診断取得に失敗: {e}")
             return
         hw = diag.get("hwdec")
         # デコーダ・コーデック・解像度が揃うまでは出さない（"?" のままの行を
@@ -3448,14 +3521,13 @@ class NicoPlayerWindow(QMainWindow):
     # ことがあるので、必ずバックグラウンドスレッドで実行する。
     def _set_stream_status(self, message: str):
         """読み込み状態を再生ボタンの表示で伝える（空文字で通常へ戻す）"""
+        # 状態ログは表示更新の成否に巻き込まれないよう先に出す
+        if message:
+            _log(f"[stream] {message}")
         try:
-            if message:
-                self._set_play_button_state(True, message)
-                _log(f"[stream] {message}")
-            else:
-                self._set_play_button_state(False)
-        except Exception:
-            pass
+            self._set_play_button_state(bool(message), message)
+        except Exception as e:
+            _log(f"[stream] 読み込み状態の表示更新に失敗: {e}")
 
     def _stream_token_ok(self, token) -> bool:
         """読み込み結果が最新の要求のものか（古い結果は捨てる）"""
@@ -3650,6 +3722,29 @@ class NicoPlayerWindow(QMainWindow):
             title=getattr(stream, "title", "") or "",
         )
 
+    def _set_player_start(self, value, context: str, log_fn=None) -> bool:
+        """mpv の start（開始位置）を設定する。失敗しても再生は止めず記録する
+
+        start の設定・リセットが無言で失敗すると「途中から始まる／頭から
+        始まる」理由が追えなくなるため、失敗は必ずログに残す。
+        """
+        try:
+            self.player["start"] = value
+            return True
+        except Exception as e:
+            (log_fn or _log)(
+                f"[mpv] start={value!r} を設定できませんでした（{context}）: {e}")
+            return False
+
+    def _select_danmaku_sid(self, context: str) -> bool:
+        """弾幕の字幕トラック（sid=1）を選ぶ。失敗しても再生は止めず記録する"""
+        try:
+            self.player.sid = 1
+            return True
+        except Exception as e:
+            _log(f"[danmaku] 字幕トラックの選択に失敗（{context}）: {e}")
+            return False
+
     def _play_stream(self, stream, start: float = 0.0):
         """StreamInfo を mpv に渡して再生する
 
@@ -3676,10 +3771,8 @@ class NicoPlayerWindow(QMainWindow):
         else:
             self._concat_urls = None
         nico_stream.apply_to_player(self.player, source, log=_log)
-        try:
-            self.player["start"] = f"{start:.2f}" if start > 0 else "none"
-        except Exception:
-            pass
+        self._set_player_start(
+            f"{start:.2f}" if start > 0 else "none", "再生開始位置")
         self.player.play(source.video_url)
         self.player.pause = False
 
@@ -3719,9 +3812,9 @@ class NicoPlayerWindow(QMainWindow):
         def select_sub():
             try:
                 if self._wait_until_playing_current(generation):
-                    self.player.sid = 1
-            except Exception:
-                pass
+                    self._select_danmaku_sid("再生開始後")
+            except Exception as e:
+                _log(f"[danmaku] 再生開始後の字幕選択に失敗: {e}")
 
         threading.Thread(target=select_sub, daemon=True).start()
 
@@ -3731,10 +3824,12 @@ class NicoPlayerWindow(QMainWindow):
         generation = self._playback_generation()
 
         def seek_worker():
+            stage = "再生開始待ち"
             try:
                 if not self._wait_until_playing_current(generation):
                     return
-                self.player.sid = 1
+                stage = "字幕（弾幕）選択"
+                self._select_danmaku_sid("復帰時")
                 # start 指定が効いていれば time_pos はほぼ sec になっている。
                 # 効いていない / 大きくずれている場合だけ保険でシークする
                 cur = None
@@ -3749,18 +3844,16 @@ class NicoPlayerWindow(QMainWindow):
                 if generation != self._playback_generation():
                     return
                 if cur_f is None or abs(cur_f - sec) > 5.0:
+                    stage = "復帰シーク"
                     print(f"[resume-seek-fallback] pos={cur_f} target={sec:.1f}s", flush=True)
                     self.player.seek(sec, reference="absolute")
-            except Exception:
-                pass
+            except Exception as e:
+                _log(f"[resume-seek] {stage}に失敗: {e}")
             finally:
                 # 世代が変わっていたら、新動画側の状態には触らない
                 if generation == self._playback_generation():
                     # start を戻さないと次の通常再生もその秒数から始まってしまう
-                    try:
-                        self.player["start"] = "none"
-                    except Exception:
-                        pass
+                    self._set_player_start("none", "復帰後のリセット")
                     # シーク完了（または失敗）で監視を再開する
                     self._is_resuming = False
                     self._last_progress_time = time.monotonic()
@@ -3806,12 +3899,10 @@ class NicoPlayerWindow(QMainWindow):
 
         self.panel.set_video_detail(detail)
         # コメント一覧は NG を通した分だけ出す（弾幕側とは別におさらい）
-        try:
-            visible = self.visible_comments(comments)
-            self.panel.set_comments(
-                visible, hidden_count=len(comments or []) - len(visible))
-        except Exception:
-            self.panel.set_comments(comments)
+        # 絞り込み失敗時は全件表示になるが、ログと状態表示で知らせる
+        visible = self._visible_comments_or_notify(comments)
+        self.panel.set_comments(
+            visible, hidden_count=len(comments or []) - len(visible))
         self.panel.switch_to_comment_tab()
 
         self.current_pos = None
@@ -3839,10 +3930,7 @@ class NicoPlayerWindow(QMainWindow):
             self.time_label.setText(f"00:00 / {dm:02d}:{ds:02d}")
 
         # 前回の復帰処理で設定した start が残っていないようにリセットする
-        try:
-            self.player["start"] = "none"
-        except Exception:
-            pass
+        self._set_player_start("none", "読み込み完了時のリセット")
         self.player["sub-files"] = [ass_path]
         self.player.sub_visibility = self.danmaku_btn.isChecked()
         # 再生 URL は yt_dlp（Python ライブラリ）で解決する（バックグラウンド）
@@ -4167,13 +4255,10 @@ class NicoPlayerWindow(QMainWindow):
             self.current_url = url
             self._set_playback_title(detail.get("title", ""))
             self.panel.set_video_detail(detail)
-            try:
-                visible = self.visible_comments(comments)
-                self.panel.set_comments(
-                    visible,
-                    hidden_count=len(comments or []) - len(visible))
-            except Exception:
-                self.panel.set_comments(comments or [])
+            visible = self._visible_comments_or_notify(comments)
+            self.panel.set_comments(
+                visible,
+                hidden_count=len(comments or []) - len(visible))
             self.panel.switch_to_comment_tab()
             self.duration_sec = float(detail.get("duration") or 0.0)
             self.current_pos = None
@@ -4200,10 +4285,9 @@ class NicoPlayerWindow(QMainWindow):
         resume_from = float(resume_pos or 0.0)
         if resume_from <= 2.0:
             resume_from = 0.0
-        try:
-            self.player["start"] = f"{resume_from:.2f}" if resume_from > 0 else "none"
-        except Exception:
-            pass
+        self._set_player_start(
+            f"{resume_from:.2f}" if resume_from > 0 else "none",
+            "一括読込の再開位置")
         self.player["sub-files"] = [self._play_ass_path]
         self.player.sub_visibility = self.danmaku_btn.isChecked()
         # 新しく開く動画なので、前の動画の低 fps 用 vf を外してから再生する
@@ -4225,17 +4309,14 @@ class NicoPlayerWindow(QMainWindow):
         def after_open():
             try:
                 if self._wait_until_playing_current(generation):
-                    self.player.sid = 1
-            except Exception:
-                pass
+                    self._select_danmaku_sid("一括読込後")
+            except Exception as e:
+                _log(f"[danmaku] 一括読込後の字幕選択に失敗: {e}")
             finally:
                 # start が残ると次の再生も途中から始まってしまうので戻す
                 # （世代が変わっていたら新動画側には触らない）
                 if generation == self._playback_generation():
-                    try:
-                        self.player["start"] = "none"
-                    except Exception:
-                        pass
+                    self._set_player_start("none", "一括読込後のリセット")
 
         threading.Thread(target=after_open, daemon=True).start()
 
@@ -4502,7 +4583,7 @@ class NicoPlayerWindow(QMainWindow):
         try:
             self.toggle_pause()
         except Exception as e:
-            print(f"[click] 再生/一時停止の切り替えに失敗: {e}")
+            _log(f"[click] 再生/一時停止の切り替えに失敗: {e}")
 
     def eventFilter(self, obj, event):
         if obj is self.video_container:
@@ -4647,9 +4728,22 @@ class NicoPlayerWindow(QMainWindow):
         """下操作バーの再生速度コンボが変わったとき"""
         try:
             value = self.speed_combo.itemData(index)
-        except Exception:
-            return
+        except Exception as e:
+            _log(f"[speed] 再生速度コンボの値取得に失敗: {e}")
+            value = None
         if value is None:
+            # 表示だけ変わって速度が変わらない状態にしない
+            try:
+                idx = self.speed_combo.findData(
+                    getattr(self, "playback_speed", None))
+                if idx >= 0:
+                    self.speed_combo.blockSignals(True)
+                    try:
+                        self.speed_combo.setCurrentIndex(idx)
+                    finally:
+                        self.speed_combo.blockSignals(False)
+            except Exception as e:
+                _log(f"[speed] 再生速度コンボの表示を戻せませんでした: {e}")
             return
         self.set_playback_speed(value)
 
@@ -4663,7 +4757,8 @@ class NicoPlayerWindow(QMainWindow):
             _log(f"[speed] 再生速度の変更に失敗: {e}")
         if persist:
             self.config["playback_speed"] = speed
-            nico_api.save_config(self.config)
+            if nico_api.save_config(self.config) is False:
+                _notify_config_save_failed(self)
 
     def toggle_repeat(self, checked: bool):
         """リピート再生のオン／オフ（mpv の loop-file を切り替える）
@@ -4672,8 +4767,22 @@ class NicoPlayerWindow(QMainWindow):
         """
         try:
             self.player["loop-file"] = "inf" if checked else "no"
-        except Exception:
-            pass
+        except Exception as e:
+            # トグルだけ ON のままリピートが効かない状態にしない。
+            # 表示を元の状態へ戻し（信号を止めて再帰させない）、知らせる
+            _log(f"[repeat] リピート設定に失敗: {e}")
+            checked = not checked
+            try:
+                self.repeat_btn.blockSignals(True)
+                self.repeat_btn.setChecked(checked)
+            except Exception:
+                pass
+            finally:
+                try:
+                    self.repeat_btn.blockSignals(False)
+                except Exception:
+                    pass
+            _notify_comment_status(self, "リピート設定に失敗しました")
         try:
             color = nico_icons.icon_color(self._icon_theme, accent=bool(checked))
             self.repeat_btn.setIcon(nico_icons.make_icon("repeat", color, 20))
@@ -4760,7 +4869,9 @@ class NicoPlayerWindow(QMainWindow):
         try:
             summary = self.cmd_panel.summary()
             commands = self.cmd_panel.commands()
-        except Exception:
+        except Exception as e:
+            # 実際は設定済みでも「なし」に見えるので理由を残す
+            _log(f"[comment] コマンド要約の取得に失敗: {e}")
             summary, commands = "", []
         self.cmd_summary_lbl.setText(summary)
         self.cmd_summary_lbl.setToolTip(
@@ -4965,10 +5076,8 @@ class NicoPlayerWindow(QMainWindow):
                 title=getattr(self, "_overlay_title", "") or "",
             )
             nico_stream.apply_to_player(self.player, source, log=_log)
-            try:
-                self.player["start"] = f"{sec:.2f}"
-            except Exception:
-                pass
+            self._set_player_start(f"{sec:.2f}", "連結シーク",
+                                   log_fn=self._concat_log)
             self.player.play(source.video_url)
             self.player.pause = False
         except Exception as e:
@@ -4988,21 +5097,23 @@ class NicoPlayerWindow(QMainWindow):
             generation = self._playback_generation()
         if not self._wait_until_playing_current(generation):
             return
-        try:
-            self.player["start"] = "none"
-        except Exception:
-            pass
+        self._set_player_start("none", "連結シーク後のリセット",
+                               log_fn=self._concat_log)
         if generation != self._playback_generation():
             return
         try:
             cur = self.player.time_pos
+        except Exception as e:
+            self._concat_log(f"[concat-seek] 再生位置の確認に失敗: {e}")
+            return
+        try:
             if cur is not None and abs(float(cur) - sec) > 5.0:
                 self._concat_log(
                     f"[concat-seek] 再生位置が {float(cur):.1f}s で目標 "
                     f"{sec:.1f}s とずれているためシークで寄せる")
                 self.player.seek(sec, reference="absolute")
-        except Exception:
-            pass
+        except Exception as e:
+            self._concat_log(f"[concat-seek] 位置ずれ補正シークに失敗: {e}")
 
     def on_seek_start(self):
         self.is_seeking = True

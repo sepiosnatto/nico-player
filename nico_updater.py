@@ -348,13 +348,28 @@ def startup_update_action(manual: bool, frozen: bool, auto_enabled: bool,
     return STARTUP_ACTION_AUTO
 
 
+_runtime_compat_warned = False
+
+
 def installed_runtime_compat() -> str:
-    """手元のアプリの土台世代（nico_api があればそちらに任せる）"""
+    """手元のアプリの土台世代（nico_api があればそちらに任せる）
+
+    読めない場合は "" を返し、更新アセット選択は安全側（フル版 zip）に
+    倒れる。なぜ軽量更新にならなかったか追えるよう、理由を一度だけ出す。
+    """
+    global _runtime_compat_warned
     try:
         import nico_api
 
         return nico_api.load_installed_runtime_compat()
-    except Exception:
+    except Exception as e:
+        if not _runtime_compat_warned:
+            _runtime_compat_warned = True
+            try:
+                print(f"[update] 土台世代を読み取れませんでした"
+                      f"（フル版zipで更新します）: {e}", flush=True)
+            except Exception:
+                pass
         return ""
 
 

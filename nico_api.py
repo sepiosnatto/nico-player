@@ -5,6 +5,7 @@ import json
 import re
 import html
 import time
+import traceback
 import requests
 from collections import OrderedDict
 from urllib.parse import urlsplit
@@ -29,22 +30,65 @@ DEFAULT_CONFIG = {
 }
 
 
+def _log(line: str):
+    """コンソールを持たない起動でも落ちないように出す（失敗の記録用）"""
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+
+
+def _backup_corrupt_file(path: str, label: str):
+    """読めなかったファイルを .bak へ退避する（次回保存で上書き消失させない）
+
+    既に .bak がある場合は .bak.1、.bak.2 … とずらして、古い退避を消さない。
+    退避自体に失敗してもアプリは止めず、理由だけログに残す。
+    """
+    if not os.path.isfile(path):
+        _log(f"[{label}] 退避対象がファイルではありません: {path}")
+        return
+    bak = path + ".bak"
+    n = 1
+    while os.path.exists(bak):
+        bak = f"{path}.bak.{n}"
+        n += 1
+    try:
+        os.replace(path, bak)
+        _log(f"[{label}] 読めなかったファイルを退避しました: {bak}")
+    except Exception as e:
+        _log(f"[{label}] 読めなかったファイルの退避にも失敗: {path}: {e}")
+
+
 def load_config() -> dict:
     cfg = {}
-    if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-        except Exception:
-            cfg = {}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        cfg = {}  # 初回起動など、ファイルが無いのは正常
+    except Exception as e:
+        # 破損・権限問題で無言で既定値に戻ると、次回保存で元の設定が消える。
+        # 理由を残し、元ファイルは .bak へ退避してから既定値で続行する。
+        _log(f"[config] 設定ファイルを読み込めませんでした: {CONFIG_PATH}: {e}")
+        _backup_corrupt_file(CONFIG_PATH, "config")
+        cfg = {}
     if not isinstance(cfg, dict):
+        _log(f"[config] 設定ファイルの形式が想定と違います: {CONFIG_PATH}")
+        _backup_corrupt_file(CONFIG_PATH, "config")
         cfg = {}
     merged = dict(DEFAULT_CONFIG)
     merged.update(cfg)
     return merged
 
 
-def save_config(cfg: dict):
+def save_config(cfg: dict) -> bool:
+    """設定を保存する。成功したら True、失敗したら False（例外は投げない）
+
+    以前は失敗を握りつぶしていたため、保存できたつもりで次回起動時に
+    設定が戻る事故に気づけなかった。失敗はここでログに残し、呼び出し側は
+    戻り値を見て利用者へ知らせる（例外にしないのは、保存の失敗で
+    アプリ自体を落とさないため）。
+    """
     try:
         # 既定値のキーが抜けていても、ファイルには全部書いておく
         if isinstance(cfg, dict):
@@ -52,8 +96,10 @@ def save_config(cfg: dict):
                 cfg.setdefault(key, value)
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    except Exception as e:
+        _log(f"[config] 設定を保存できませんでした: {CONFIG_PATH}: {e}")
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -453,8 +499,10 @@ def check_login_status() -> str:
             return "normal"
         if res.status_code == 200:
             return "normal"
-    except Exception:
-        pass
+    except Exception as e:
+        # Cookie があるのに確認できなかった場合。guest と同じ表示になるので、
+        # 「未ログイン」と誤認しないよう理由だけは残す
+        _log(f"[login] ログイン状態を確認できませんでした: {e}")
 
     return "guest"
 
@@ -906,7 +954,10 @@ def _fetch_comments(sess, w4) -> list:
         )
         c_res.raise_for_status()
         threads = _list_or_empty(_dig(c_res.json(), "data", "threads"))
-    except Exception:
+    except Exception as e:
+        # 「コメントが無い動画」と区別できるよう、取得失敗は記録する
+        # （再生自体はコメント無しで続ける）
+        _log(f"[comment] コメントを取得できませんでした: {e}")
         return []
 
     comments = []
@@ -967,7 +1018,9 @@ def fetch_video_detail_and_comments(watch_url: str):
     if m:
         try:
             data = json.loads(html.unescape(m.group(1)))
-        except Exception:
+        except Exception as e:
+            # サイト構造変更の兆候を検知できる場所なので記録する
+            _log(f"[watch] server-response を解析できませんでした: {e}")
             data = None
         w4 = _dict_or_empty(
             _dig(data, "data", "response", "$watchV4", "data"))
@@ -976,6 +1029,9 @@ def fetch_video_detail_and_comments(watch_url: str):
     try:
         detail = _parse_watch_page_detail(w4)
     except Exception:
+        # 空の詳細で続行するが、タイトル・動画IDが空になる影響があるため
+        # トレースバック付きで残す
+        _log("[watch] 動画詳細の解析に失敗しました:\n" + traceback.format_exc())
         detail = _empty_video_detail()
 
     # シリーズ（前後の動画）。取れなくても詳細表示は続ける
@@ -1161,7 +1217,8 @@ def fetch_watch_history(page: int = 1, page_size: int = 50) -> list:
         res = sess.get(url_v2, headers=headers, timeout=15)
         res.raise_for_status()
         raw_items = res.json().get("data", {}).get("items", [])
-    except Exception:
+    except Exception as e:
+        _log(f"[history] 履歴API v2 に失敗したため v1 で再試行: {e}")
         url_v1 = f"https://nvapi.nicovideo.jp/v1/users/me/watch/history?page={page}&pageSize={page_size}"
         res = sess.get(url_v1, headers=headers, timeout=15)
         res.raise_for_status()
@@ -1319,7 +1376,7 @@ def search_videos(query: str, is_tag: bool = False, sort_key: str = "-viewCounte
     try:
         return _search_videos_nvapi(query, is_tag, sort_key, page)
     except Exception as e:
-        print(f"[search] nvapi 検索に失敗したため Snapshot API で再試行: {e}")
+        _log(f"[search] nvapi 検索に失敗したため Snapshot API で再試行: {e}")
         return _search_videos_snapshot(query, is_tag, sort_key, page)
 
 
@@ -1999,16 +2056,27 @@ def history_entry_from_detail(detail: dict) -> dict:
 
 
 def load_history_entries(path: str = "", limit: int = 0) -> list:
-    """ローカル履歴を新しい順で読む（壊れていても空リストで返す）"""
+    """ローカル履歴を新しい順で読む（壊れていても空リストで返す）
+
+    ファイルが無い（初回）は正常。破損している場合は、この後の記録で
+    1件だけの履歴に上書きされて全消失しないよう、ログを残して
+    元ファイルを .bak へ退避してから空リストで返す。
+    """
     path = path or HISTORY_PATH
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except Exception:
+    except FileNotFoundError:
+        return []
+    except Exception as e:
+        _log(f"[history] ローカル履歴を読み込めませんでした: {path}: {e}")
+        _backup_corrupt_file(path, "history")
         return []
     if isinstance(data, dict):
         data = data.get("items") or []
     if not isinstance(data, list):
+        _log(f"[history] ローカル履歴の形式が想定と違います: {path}")
+        _backup_corrupt_file(path, "history")
         return []
     items = [e for e in data if isinstance(e, dict) and e.get("id")]
     if limit:
@@ -2032,5 +2100,5 @@ def record_watch_history(detail: dict, path: str = "") -> list:
             json.dump(entries, f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
     except Exception as e:
-        print(f"[history] ローカル履歴の保存に失敗: {e}")
+        _log(f"[history] ローカル履歴の保存に失敗: {e}")
     return entries

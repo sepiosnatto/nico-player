@@ -862,8 +862,17 @@ def _aes_decrypt_backend():
             if _aes128_cbc_decrypt_fast(
                     _AES_TEST_KEY, _AES_TEST_IV, _AES_TEST_CIPHER) == _AES_TEST_PLAIN:
                 backend = _aes128_cbc_decrypt_fast
+                kind = "純Python（fast）"
             else:  # pragma: no cover - 実装バグ時の最後の砦
                 backend = _aes128_cbc_decrypt_slow
+                kind = "純Python（slow）"
+            # 候補ごとの失敗は通常ケースだが、全滅して純Pythonに落ちると
+            # 復号が遅くなりうるので、そのことだけ一度記録する
+            try:
+                print(f"[hls-proxy] ネイティブAESが使えないため{kind}で復号します",
+                      flush=True)
+            except Exception:
+                pass
         _AES_BACKEND = backend
         return backend
 
@@ -966,7 +975,7 @@ def _parse_range_header(value: Optional[str]):
     return (start, end)
 
 
-def _patch_init_durations(data: bytes, total_seconds: float) -> bytes:
+def _patch_init_durations(data: bytes, total_seconds: float, log=None) -> bytes:
     """init セグメントの尺（mvhd / tkhd / mehd の 0）をプレイリストの合計尺で埋める
 
     fMP4 の init は尺が 0 のことが多く、そのままだと mpv が全体の長さを
@@ -974,6 +983,8 @@ def _patch_init_durations(data: bytes, total_seconds: float) -> bytes:
     プレイリストの ``#EXTINF`` 合計が正確な尺なので、moov 内の尺フィールド
     （0 のものだけ）をその値で書き換えたコピーを返す。パースできない・
     書き換える場所が無い場合は元のデータをそのまま返す。
+    書き換えに失敗した場合は log（渡された場合）に理由を残す
+    （再生は続くがシークバーが効かなくなるため）。
     """
     if not data or not total_seconds or total_seconds <= 0:
         return data
@@ -1037,7 +1048,9 @@ def _patch_init_durations(data: bytes, total_seconds: float) -> bytes:
                     else:
                         write_duration(payload + 4, 4, timescale)
         return bytes(buf)
-    except Exception:
+    except Exception as e:
+        if log is not None:
+            log(f"[hls-proxy] init の尺の書き換えに失敗: {type(e).__name__}: {e}")
         return data
 
 
@@ -1134,7 +1147,8 @@ class _ConcatReader:
         data = b""
         if self._init_url:
             _, _, data = self._fetch_all(self._init_url)
-        data = _patch_init_durations(data, self.total_seconds)
+        data = _patch_init_durations(data, self.total_seconds,
+                                     log=self._proxy._log)
         with self._lock:
             if self._init_plain is None:
                 self._init_plain = data
@@ -1557,9 +1571,15 @@ class HlsProxy:
                 data = response.read()
             finally:
                 response.close()
-        except Exception:
+        except Exception as e:
+            # 呼び出し元が例外化するので失敗自体は表面化するが、
+            # HTTPステータス等の原因が消えないようここで残す
+            self._log(f"[hls-proxy:err] 暗号鍵の取得に失敗 track={track}: "
+                      f"{type(e).__name__}: {e} {redact_url(info['url'])}")
             return None
         if len(data) != 16:
+            self._log(f"[hls-proxy:err] 暗号鍵の長さが想定と違います "
+                      f"track={track}: {len(data)} bytes {redact_url(info['url'])}")
             return None
         with stream.lock:
             stream.key_bytes[track] = data
@@ -1743,8 +1763,10 @@ class HlsProxy:
                 try:
                     with open(path + ".dec-head", "wb") as fh:
                         fh.write(plain)
-                except Exception:
-                    pass
+                except Exception as e:
+                    self._log(f"[hls-proxy:err] ダンプ補助ファイル"
+                              f"（.dec-head）の保存に失敗: "
+                              f"{type(e).__name__}: {e}")
                 # 全体を復号したファイルも残す（実プレイヤーでの再現検証用）
                 try:
                     full = self._decrypt_dump_full(stream, info, data)
@@ -1755,8 +1777,10 @@ class HlsProxy:
                         with open(path + ".dec", "wb") as fh:
                             fh.write(full)
                         suffix += " decfull=yes"
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        self._log(f"[hls-proxy:err] ダンプ補助ファイル"
+                                  f"（.dec）の保存に失敗: "
+                                  f"{type(e).__name__}: {e}")
         line = (f"[hls-proxy:dump] track={track} {label} size={len(data)} "
                 f"boxes={boxes} saved={path}{suffix}")
         if partial:
@@ -1934,15 +1958,20 @@ class HlsProxy:
             except Exception:
                 pass
 
-    @staticmethod
-    def _copy_range_headers(response, handler: _ProxyHandler):
+    def _copy_range_headers(self, response, handler: _ProxyHandler) -> bool:
+        """Range 系の応答ヘッダを写す。206 から Content-Range が欠けると
+        シークが壊れうるので、送れなかったヘッダは名前をログに残す"""
+        ok = True
         for name in ("Content-Range", "Accept-Ranges", "Last-Modified", "ETag"):
             value = response.headers.get(name)
             if value:
                 try:
                     handler.send_header(name, value)
-                except Exception:
-                    pass
+                except Exception as e:
+                    ok = False
+                    self._log(f"[hls-proxy:err] 応答ヘッダ {name} を"
+                              f"送れませんでした: {type(e).__name__}: {e}")
+        return ok
 
     # --- 連結配信 ---------------------------------------------------------
     def _ensure_catalog(self, stream: _Stream, track: str) -> bool:
